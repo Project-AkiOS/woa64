@@ -368,6 +368,8 @@ static UCHAR ProbeIn(PDEVICE_CONTEXT Ctx, ULONG64 Lowest, ULONG64 Highest)
 #define PTE_RW                  (1ULL << 6)
 #define PTE_RO                  (3ULL << 6)
 #define PTE_NX                  (1ULL << 54)
+#define PTE_SH_OS               (2ULL << 8)     /* outer shareable, as Linux maps a Mali's pages: the tiler and the
+                                                 * shader cores then see each other's writes (AkIOS found) */
 #define PTE_ADDR                0x000000fffffff000ULL
 #define ATTR_CACHED             0
 #define ATTR_NON_CACHEABLE      5
@@ -1059,6 +1061,7 @@ static VOID FwState(PDEVICE_CONTEXT Ctx)
     }
     TRACE("GST4", PACK(Rd(Ctx, GPU_STATUS), Rd(Ctx, MCU_STATUS)),
           PACK(Rd(Ctx, AS1 + AS_FAULTSTATUS), Rd(Ctx, AS0 + AS_FAULTSTATUS)));
+    TRACE("GST5", PACK((ULONG)Rd64(Ctx, TILER_READY), (ULONG)Rd64(Ctx, SHADER_READY)), Rd(Ctx, MMU_IRQ_RAWSTAT));
 }
 
 /*
@@ -1331,7 +1334,10 @@ typedef struct _GPU_CLIENT {
     ULONG64 NextVa;
     ULONG Bytes;
     BOOLEAN Made;
+    W64GPU_HEAP Heap;               /* (Chunks 0: none) */
 } GPU_CLIENT, *PGPU_CLIENT;
+
+#define BO_KERNEL               0x80000000u     /* the driver's in a client's space (a heap): not in its process */
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(GPU_CLIENT, GetClient)
 
 static PGPU_CLIENT gBound;          /* whose tables AS1 has (NULL: the driver's own, gLevel1) */
@@ -1473,15 +1479,17 @@ static NTSTATUS BoCreate(PDEVICE_CONTEXT Ctx, PGPU_CLIENT C, const W64GPU_BO_CRE
         BoRelease(B);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    __try {
-        B->UserVa = MmMapLockedPagesSpecifyCache(B->Mdl, UserMode, MmWriteCombined, NULL, FALSE,
-                                                 NormalPagePriority | MdlMappingNoExecute);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        B->UserVa = NULL;
-    }
-    if (B->UserVa == NULL) {
-        BoRelease(B);
-        return STATUS_INSUFFICIENT_RESOURCES;
+    if (!(In->Flags & BO_KERNEL)) {
+        __try {
+            B->UserVa = MmMapLockedPagesSpecifyCache(B->Mdl, UserMode, MmWriteCombined, NULL, FALSE,
+                                                     NormalPagePriority | MdlMappingNoExecute);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            B->UserVa = NULL;
+        }
+        if (B->UserVa == NULL) {
+            BoRelease(B);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
     }
     B->GpuVa = C->NextVa;
     B->Bytes = Bytes;
@@ -1500,7 +1508,7 @@ static NTSTATUS BoCreate(PDEVICE_CONTEXT Ctx, PGPU_CLIENT C, const W64GPU_BO_CRE
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         *E = ((ULONG64)Pfn[i] << 12 & PTE_ADDR) | ((In->Flags & W64GPU_BO_EXECUTE) ? PTE_RO : PTE_RW | PTE_NX) |
-             (ULONG64)ATTR_CACHED << 2 | PTE_AF | PTE_VALID_TABLE;
+             (ULONG64)ATTR_CACHED << 2 | PTE_SH_OS | PTE_AF | PTE_VALID_TABLE;
     }
     __dsb(_ARM64_BARRIER_SY);
     C->NextVa += ((ULONG64)Bytes + 0x1fffff) & ~0x1fffffULL;    /* (each at a 2 MiB boundary, a gap after it) */
@@ -1510,6 +1518,63 @@ static NTSTATUS BoCreate(PDEVICE_CONTEXT Ctx, PGPU_CLIENT C, const W64GPU_BO_CRE
     Out->UserVa = (ULONG64)(ULONG_PTR)B->UserVa;
     Out->Bytes = Bytes;
     Out->Reserved = 0;
+    return STATUS_SUCCESS;
+}
+
+/* the client's tiler heap (AkIOS' akita_mali_heap_new, after Linux's panthor_heap.c): a context page and Chunks
+ * chunks, each at an address that is a multiple of its size (buffer objects are at 2 MiB boundaries), the newest
+ * the list's head */
+static NTSTATUS HeapCreate(PDEVICE_CONTEXT Ctx, PGPU_CLIENT C, const W64GPU_HEAP_CREATE *In, W64GPU_HEAP *Out)
+{
+    W64GPU_BO_CREATE Make;
+    W64GPU_BO Bo;
+    ULONG64 Last = 0;
+    NTSTATUS Status;
+    ULONG i, Slot;
+
+    if (C->Heap.Chunks != 0) {
+        return STATUS_OBJECT_NAME_COLLISION;
+    }
+    RtlZeroMemory(&Make, sizeof(Make));
+    Make.Bytes = GPU_PAGE;
+    Make.Flags = BO_KERNEL;
+    Status = BoCreate(Ctx, C, &Make, &Bo);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+    C->Heap.ContextVa = Bo.GpuVa;
+    C->Heap.ChunkBytes = In->ChunkBytes;
+    Make.Bytes = In->ChunkBytes;
+    for (i = 0; i < In->Chunks; i++) {
+        volatile ULONG64 *Header;
+
+        Status = BoCreate(Ctx, C, &Make, &Bo);
+        if (!NT_SUCCESS(Status)) {
+            break;                                  /* (what was made stays the client's until it closes) */
+        }
+        for (Slot = 0; C->Bos[Slot].GpuVa != Bo.GpuVa || C->Bos[Slot].Mdl == NULL; Slot++) {
+        }
+        /* the chunk's header written through a mapping of its first page's */
+        Header = (volatile ULONG64 *)MmMapLockedPagesSpecifyCache(C->Bos[Slot].Mdl, KernelMode, MmWriteCombined, NULL,
+                                                                  FALSE, NormalPagePriority | MdlMappingNoExecute);
+        if (Header == NULL) {
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+            break;
+        }
+        Header[0] = Last == 0 ? 0 : (Last & ~0xfffULL) | (In->ChunkBytes >> 12);
+        __dsb(_ARM64_BARRIER_SY);
+        MmUnmapLockedPages((PVOID)Header, C->Bos[Slot].Mdl);
+        Last = Bo.GpuVa;
+        C->Heap.Chunks = i + 1;
+    }
+    if (C->Heap.Chunks == 0) {
+        return Status;
+    }
+    C->Heap.FirstChunkVa = Last;
+    if (gBound == C && Ctx->Kept) {
+        (void)ClientBind(Ctx, C, TRUE);
+    }
+    *Out = C->Heap;
     return STATUS_SUCCESS;
 }
 
@@ -1822,6 +1887,7 @@ VOID GpuIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLength, size_t InLen
             I->Restarts = Ctx->Restarts;
             if (Ctx->Kept) {
                 I->GpuId = Rd(Ctx, GPU_ID);
+                I->TilerFeatures = Rd(Ctx, 0x0c);
                 I->CsfId = Rd(Ctx, CSF_ID);
                 I->GlbVersion = gIface[GLB_VERSION_W];
                 I->ShaderPresent = Rd64(Ctx, SHADER_PRESENT);
@@ -1899,7 +1965,8 @@ VOID GpuInCallerContext(WDFDEVICE Device, WDFREQUEST Request)
     WDF_REQUEST_PARAMETERS_INIT(&P);
     WdfRequestGetParameters(Request, &P);
     Code = P.Type == WdfRequestTypeDeviceControl ? P.Parameters.DeviceIoControl.IoControlCode : 0;
-    if (Code != IOCTL_W64GPU_BO_CREATE && Code != IOCTL_W64GPU_BO_FREE && Code != IOCTL_W64GPU_SUBMIT) {
+    if (Code != IOCTL_W64GPU_BO_CREATE && Code != IOCTL_W64GPU_BO_FREE && Code != IOCTL_W64GPU_SUBMIT &&
+        Code != IOCTL_W64GPU_HEAP) {
         Status = WdfDeviceEnqueueRequest(Device, Request);
         if (!NT_SUCCESS(Status)) {
             WdfRequestComplete(Request, Status);
@@ -1929,6 +1996,26 @@ VOID GpuInCallerContext(WDFDEVICE Device, WDFREQUEST Request)
                 }
             }
         }
+    } else if (Code == IOCTL_W64GPU_HEAP) {
+        Status = WdfRequestRetrieveInputBuffer(Request, sizeof(W64GPU_HEAP_CREATE), &InBuf, NULL);
+        if (NT_SUCCESS(Status)) {
+            Status = WdfRequestRetrieveOutputBuffer(Request, sizeof(W64GPU_HEAP), &OutBuf, NULL);
+        }
+        if (NT_SUCCESS(Status)) {
+            W64GPU_HEAP_CREATE In = *(const W64GPU_HEAP_CREATE *)InBuf;
+
+            if (In.Version != W64GPU_VERSION || In.ChunkBytes < 0x20000 || In.ChunkBytes > 0x200000 ||
+                (In.ChunkBytes & (In.ChunkBytes - 1)) != 0 || In.Chunks == 0 || In.Chunks > W64GPU_HEAP_CHUNKS_MOST) {
+                Status = STATUS_INVALID_PARAMETER;
+            } else {
+                (void)KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+                Status = HeapCreate(Ctx, C, &In, (W64GPU_HEAP *)OutBuf);
+                (void)KeReleaseMutex(&Ctx->Lock, FALSE);
+                if (NT_SUCCESS(Status)) {
+                    Info = sizeof(W64GPU_HEAP);
+                }
+            }
+        }
     } else if (Code == IOCTL_W64GPU_BO_FREE) {
         Status = WdfRequestRetrieveInputBuffer(Request, sizeof(W64GPU_BO_FREE), &InBuf, NULL);
         if (NT_SUCCESS(Status)) {
@@ -1937,7 +2024,7 @@ VOID GpuInCallerContext(WDFDEVICE Device, WDFREQUEST Request)
             Status = STATUS_NOT_FOUND;
             (void)KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
             for (i = 0; i < W64GPU_BOS_MOST; i++) {
-                if (C->Bos[i].Mdl != NULL && C->Bos[i].GpuVa == Va) {
+                if (C->Bos[i].Mdl != NULL && C->Bos[i].GpuVa == Va && !(C->Bos[i].Flags & BO_KERNEL)) {
                     BoFree(Ctx, C, &C->Bos[i]);
                     Status = STATUS_SUCCESS;
                     break;
@@ -1959,7 +2046,7 @@ VOID GpuInCallerContext(WDFDEVICE Device, WDFREQUEST Request)
             for (i = 0; i < W64GPU_BOS_MOST && In.Version == W64GPU_VERSION && In.StreamBytes != 0 &&
                         (In.StreamBytes & 7) == 0 && In.StreamBytes <= W64GPU_STREAM_MOST && (In.StreamVa & 7) == 0 &&
                         In.TimeoutMs != 0 && In.TimeoutMs <= 5000; i++) {
-                if (C->Bos[i].Mdl != NULL && In.StreamVa >= C->Bos[i].GpuVa &&
+                if (C->Bos[i].Mdl != NULL && !(C->Bos[i].Flags & BO_KERNEL) && In.StreamVa >= C->Bos[i].GpuVa &&
                     In.StreamVa - C->Bos[i].GpuVa <= C->Bos[i].Bytes - In.StreamBytes) {
                     Status = STATUS_SUCCESS;
                     break;

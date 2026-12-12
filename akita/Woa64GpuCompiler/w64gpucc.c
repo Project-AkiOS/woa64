@@ -80,6 +80,14 @@ copy_info(struct w64gpucc_info *o, const struct pan_shader_info *i, const nir_sh
          o->fau[w].offset = i->fau.words[w].relocation.offset;
       }
    }
+   if (i->stage == MESA_SHADER_VERTEX) {
+      o->vs_idvs = i->vs.idvs;
+      o->vs_needs_extended_fifo = i->vs.needs_extended_fifo;
+      o->vs_secondary_enable = i->vs.secondary_enable;
+      o->vs_secondary_offset = i->vs.secondary_offset;
+      o->vs_secondary_work_reg_count = i->vs.secondary_work_reg_count;
+      o->vs_secondary_preload = i->vs.secondary_preload;
+   }
    if (i->stats.isa == PAN_STAT_VALHALL) {
       o->instructions = i->stats.valhall.instrs;
       o->threads = i->stats.valhall.threads;
@@ -126,6 +134,144 @@ w64gpucc_compile_nir(struct nir_shader *nir, uint64_t gpu_id, unsigned fau_reser
    free(info);
    ralloc_free(nir);
    return ret;
+}
+
+/* -- draws: a vertex and a fragment shader ------------------------------------------------------------------------- */
+
+static unsigned
+attribute_slots(const struct glsl_type *type, bool bindless)
+{
+   (void)bindless;
+   return glsl_count_attribute_slots(type, false);
+}
+
+/* What the compiler leaves to the driver in a draw's shaders, as immediates: the viewport of a size x size target
+ * (y down in memory), first vertex and base instance 0. */
+static bool
+lower_draw_sysvals(nir_builder *b, nir_intrinsic_instr *in, void *data)
+{
+   const float n = (float)*(const unsigned *)data;
+   nir_def *value;
+
+   b->cursor = nir_before_instr(&in->instr);
+   switch (in->intrinsic) {
+   case nir_intrinsic_load_viewport_scale:
+      value = nir_imm_vec3(b, n / 2, -n / 2, 1.0f);
+      break;
+   case nir_intrinsic_load_viewport_offset:
+      value = nir_imm_vec3(b, n / 2, n / 2, 0.0f);
+      break;
+   case nir_intrinsic_load_first_vertex:
+   case nir_intrinsic_load_base_instance:
+      value = nir_imm_int(b, 0);
+      break;
+   default:
+      return false;
+   }
+   nir_def_replace(&in->def, value);
+   return true;
+}
+
+/* A vertex or fragment shader through the compiler, in the order Mesa fixes (pan_compiler.h): the stage's variables
+ * to I/O intrinsics after the preprocessing, the varying layout (built from the vertex shader, given to the fragment
+ * shader), the postprocessing, then the system values. Takes ownership of nir. */
+static int
+compile_draw(nir_shader *nir, uint64_t gpu_id, unsigned size, struct pan_varying_layout *varyings,
+             struct w64gpucc_result *out)
+{
+   memset(out, 0, sizeof(*out));
+   struct pan_compile_inputs inputs = {
+      .gpu_id = gpu_id,
+      .fau = { .reserved = 0 },
+      .varying_layout = varyings,
+      .trust_varying_flat_highp_types = true,
+   };
+   struct pan_shader_info *info = calloc(1, sizeof(*info));
+   if (!info) {
+      ralloc_free(nir);
+      return -1;
+   }
+
+   pan_preprocess_nir(nir, gpu_id);
+   nir_assign_io_var_locations(nir, nir_var_shader_in);
+   nir_assign_io_var_locations(nir, nir_var_shader_out);
+   NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out, attribute_slots,
+            nir_lower_io_use_interpolated_input_intrinsics);
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   if (nir->info.stage == MESA_SHADER_VERTEX) {
+      pan_varying_collect_formats(varyings, nir, gpu_id, true, false);
+      pan_build_varying_layout_compact(varyings, nir, gpu_id);
+   }
+   pan_postprocess_nir(nir, &inputs, info);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_draw_sysvals, nir_metadata_control_flow, &size);
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   NIR_PASS(_, nir, nir_opt_dce);
+
+   struct util_dynarray binary;
+   util_dynarray_init(&binary, NULL);
+   pan_shader_compile(nir, &inputs, &binary, info);
+
+   int ret = -1;
+   if (binary.size) {
+      out->code = malloc(binary.size);
+      if (out->code) {
+         memcpy(out->code, binary.data, binary.size);
+         out->size = binary.size;
+         copy_info(&out->info, info, nir);
+         out->info.varying_bytes = varyings->generic_size_B;
+         ret = 0;
+      }
+   }
+   util_dynarray_fini(&binary);
+   free(info);
+   ralloc_free(nir);
+   return ret;
+}
+
+int
+w64gpucc_test_draw(unsigned size, const float rgba[4], struct w64gpucc_result *vs, struct w64gpucc_result *fs)
+{
+   const uint64_t gpu_id = W64GPUCC_GPU_ID_G715;
+   struct pan_varying_layout *varyings = calloc(1, sizeof(*varyings));
+   nir_variable *var;
+   nir_builder b;
+
+   memset(vs, 0, sizeof(*vs));
+   memset(fs, 0, sizeof(*fs));
+   if (!varyings)
+      return -1;
+
+   /* (-0.5,-0.5) (0.5,-0.5) (0,0.5) by the vertex's number */
+   b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, w64gpucc_nir_options(gpu_id, MESA_SHADER_VERTEX),
+                                      "w64gpucc_draw_vs");
+   {
+      nir_def *id = nir_load_vertex_id(&b);
+      nir_def *x = nir_bcsel(&b, nir_ieq_imm(&b, id, 0), nir_imm_float(&b, -0.5f),
+                             nir_bcsel(&b, nir_ieq_imm(&b, id, 1), nir_imm_float(&b, 0.5f), nir_imm_float(&b, 0.0f)));
+      nir_def *y = nir_bcsel(&b, nir_ieq_imm(&b, id, 2), nir_imm_float(&b, 0.5f), nir_imm_float(&b, -0.5f));
+
+      var = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "position");
+      var->data.location = VARYING_SLOT_POS;
+      nir_store_var(&b, var, nir_vec4(&b, x, y, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)), 0xf);
+   }
+   if (compile_draw(b.shader, gpu_id, size, varyings, vs)) {
+      free(varyings);
+      return -1;
+   }
+
+   b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, w64gpucc_nir_options(gpu_id, MESA_SHADER_FRAGMENT),
+                                      "w64gpucc_draw_fs");
+   b.shader->info.fs.origin_upper_left = true;
+   var = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "color");
+   var->data.location = FRAG_RESULT_DATA0;
+   nir_store_var(&b, var, nir_imm_vec4(&b, rgba[0], rgba[1], rgba[2], rgba[3]), 0xf);
+   int ret = compile_draw(b.shader, gpu_id, size, varyings, fs);
+   free(varyings);
+   if (ret) {
+      w64gpucc_free(vs);
+      return -1;
+   }
+   return 0;
 }
 
 void
@@ -241,6 +387,36 @@ w64gpucc_selftest(FILE *log)
               (unsigned long long)res.info.preload, res.info.fau_reserved, res.info.fau_count);
       w64gpucc_disassemble(log, res.code, res.size);
       w64gpucc_free(&res);
+   }
+   /* a draw's shaders */
+   {
+      static const float colour[4] = {1.0f, 0.5f, 0.25f, 1.0f};
+      struct w64gpucc_result vs, fs;
+
+      if (w64gpucc_test_draw(256, colour, &vs, &fs)) {
+         fprintf(log, "FAIL: the draw's shaders did not compile\n");
+         ok = 0;
+      } else {
+         fprintf(log, "vertex shader: %zu bytes, idvs %u, secondary %u at %u, extended fifo %u, regs %u, preload "
+                 "0x%llx, tls %u, fau %u/%u, varying bytes %u\n", vs.size, vs.info.vs_idvs,
+                 vs.info.vs_secondary_enable, vs.info.vs_secondary_offset, vs.info.vs_needs_extended_fifo,
+                 vs.info.work_reg_count, (unsigned long long)vs.info.preload, vs.info.tls_size,
+                 vs.info.fau_reserved, vs.info.fau_count, vs.info.varying_bytes);
+         for (unsigned w = 0; w < vs.info.fau_count; ++w)
+            fprintf(log, "  vs fau %u: %s %08x\n", w, vs.info.fau[w].is_const ? "const" : "ubo", vs.info.fau[w].value);
+         w64gpucc_disassemble(log, vs.code, vs.size);
+         fprintf(log, "fragment shader: %zu bytes, regs %u, preload 0x%llx, tls %u, fau %u/%u, early z %u, discard %u, "
+                 "writes depth %u\n", fs.size, fs.info.work_reg_count, (unsigned long long)fs.info.preload,
+                 fs.info.tls_size, fs.info.fau_reserved, fs.info.fau_count, fs.info.fs_can_early_z,
+                 fs.info.fs_can_discard, fs.info.fs_writes_depth);
+         for (unsigned w = 0; w < fs.info.fau_count; ++w)
+            fprintf(log, "  fs fau %u: %s %08x\n", w, fs.info.fau[w].is_const ? "const" : "ubo", fs.info.fau[w].value);
+         w64gpucc_disassemble(log, fs.code, fs.size);
+         if (!vs.info.vs_idvs || vs.info.tls_size || fs.info.tls_size)
+            ok = 0;
+         w64gpucc_free(&vs);
+         w64gpucc_free(&fs);
+      }
    }
    fprintf(log, "%s\n", ok ? "PASS" : "FAIL");
    w64gpucc_finish();

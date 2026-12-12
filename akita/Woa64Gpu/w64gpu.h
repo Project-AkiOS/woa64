@@ -13,6 +13,11 @@
  *   IOCTL_W64GPU_BO_CREATE in:  W64GPU_BO_CREATE; out: W64GPU_BO (zeroed pages, write-combined for the caller)
  *   IOCTL_W64GPU_BO_FREE   in:  W64GPU_BO_FREE
  *   IOCTL_W64GPU_SUBMIT    in:  W64GPU_SUBMIT; out: W64GPU_RESULT
+ *   IOCTL_W64GPU_HEAP      in:  W64GPU_HEAP_CREATE; out: W64GPU_HEAP. The client's tiler heap (one): a zeroed context
+ *                               page the firmware keeps its state in and chunks in a list (each chunk's first word
+ *                               the next one's address | its size >> 12, the last 0), in the client's address space
+ *                               but not in its process. It lives until the handle closes; it is not grown yet (a
+ *                               pass that runs out of chunks ends as a timeout).
  *
  * The first interface, kept (a job in the driver's own regions, copied in and out):
  *
@@ -35,7 +40,10 @@
 #define IOCTL_W64GPU_BO_FREE    CTL_CODE(W64GPU_DEVICE_TYPE, 0x803, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 #define IOCTL_W64GPU_SUBMIT     CTL_CODE(W64GPU_DEVICE_TYPE, 0x804, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 
-#define W64GPU_VERSION          4u
+#define IOCTL_W64GPU_HEAP       CTL_CODE(W64GPU_DEVICE_TYPE, 0x805, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+
+#define W64GPU_VERSION          5u
+#define W64GPU_HEAP_CHUNKS_MOST 16u
 #define W64GPU_CLIENT_VA        0x100000000ULL  /* a client's buffer objects are at and above this GPU address */
 #define W64GPU_BO_MOST          0x1000000u      /* bytes of one buffer object */
 #define W64GPU_BOS_MOST         64u             /* buffer objects of a client */
@@ -54,7 +62,7 @@ typedef struct _W64GPU_INFO {
     ULONG Ready;                /* 1: jobs can be given */
     ULONG Jobs;                 /* given so far */
     ULONG Restarts;             /* the GPU brought up again after a job that did not finish */
-    ULONG Reserved;
+    ULONG TilerFeatures;        /* the TILER_FEATURES register (bits 8-11: hierarchy levels) */
 } W64GPU_INFO;
 
 typedef struct _W64GPU_COMPUTE {
@@ -84,6 +92,19 @@ typedef struct _W64GPU_BO {
 typedef struct _W64GPU_BO_FREE {
     ULONG64 GpuVa;
 } W64GPU_BO_FREE;
+
+typedef struct _W64GPU_HEAP_CREATE {
+    ULONG Version;              /* W64GPU_VERSION */
+    ULONG ChunkBytes;           /* a power of two, 0x20000..0x200000 */
+    ULONG Chunks;               /* 1..W64GPU_HEAP_CHUNKS_MOST */
+    ULONG Reserved;
+} W64GPU_HEAP_CREATE;
+
+typedef struct _W64GPU_HEAP {
+    ULONG64 ContextVa;          /* the heap context */
+    ULONG64 FirstChunkVa;       /* the head of the chunk list */
+    ULONG ChunkBytes, Chunks;
+} W64GPU_HEAP;
 
 typedef struct _W64GPU_SUBMIT {
     ULONG Version;              /* W64GPU_VERSION */

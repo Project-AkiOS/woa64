@@ -51,6 +51,11 @@ struct w64gpucc_info {
    unsigned fs_reads_frag_coord, fs_sidefx, fs_can_early_z, fs_can_fpk;
    /* statistics (Valhall) */
    unsigned instructions, threads;
+   /* vertex shaders: the binary holds the position shader at 0 and, with vs_secondary_enable, the varying shader
+    * at vs_secondary_offset (IDVS) */
+   unsigned vs_idvs, vs_needs_extended_fifo, vs_secondary_enable, vs_secondary_offset, vs_secondary_work_reg_count;
+   uint64_t vs_secondary_preload;
+   unsigned varying_bytes;      /* a vertex's varyings (the draw's VARY_SIZE) */
 };
 
 struct w64gpucc_result {
@@ -79,6 +84,12 @@ void w64gpucc_disassemble(FILE *fp, const void *code, size_t size);
  * kind 0: *(uint32_t *)A = value; kind 1: ((uint32_t *)A)[x] = x * x + value, x the global invocation id's first
  * component. Call between w64gpucc_init and w64gpucc_finish. Returns 0 on success (out as w64gpucc_compile_nir). */
 int w64gpucc_test_shader(unsigned kind, uint32_t value, struct w64gpucc_result *out);
+
+/* A draw's test shaders for a size x size target (the viewport is compiled in, y down in memory): a vertex shader
+ * placing vertices 0..2 at (-0.5,-0.5) (0.5,-0.5) (0,0.5) with no inputs, a fragment shader storing rgba to colour
+ * output 0. No reserved FAU words: info.fau[0..fau_count) are constants for each stage's FAU buffer. Between
+ * w64gpucc_init and w64gpucc_finish; 0 on success. */
+int w64gpucc_test_draw(unsigned size, const float rgba[4], struct w64gpucc_result *vs, struct w64gpucc_result *fs);
 
 /* The self-test: builds a compute shader that stores 0x600DF00D at the 64-bit address in FAU words 0-1, compiles it
  * for the G715, dumps and disassembles it to log. Returns 0 if it compiled. */
