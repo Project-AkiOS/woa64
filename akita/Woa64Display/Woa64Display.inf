@@ -32,9 +32,12 @@ FeatureScore = F9
 CopyFiles = Woa64Display_Files
 AddReg = Woa64Display_Software
 
-; the full miniport mode: dxgkrnl refuses to start a full adapter whose driver key names no user-mode driver
+; the full miniport mode: dxgkrnl refuses to start a full adapter whose driver key names no user-mode driver. The
+; system's software rasterizer is that driver (our miniport speaks its kernel protocol). The entries are indexed by
+; runtime: [0] D3D9, [1] D3D10, [2] D3D11. D3D9 gets it too: it is the D3D9 UMD dxgkrnl itself names for the
+; system's software adapter (its D3D9 entry point exists), and a placeholder name would only fail D3D9 apps later.
 [Woa64Display_Software]
-HKR,, UserModeDriverName, %REG_MULTI_SZ%, "Woa64GpuUmd.dll"
+HKR,, UserModeDriverName, %REG_MULTI_SZ%, "d3d10warp.dll", "d3d10warp.dll", "d3d10warp.dll"
 
 [Woa64Display_Files]
 Woa64Display.sys

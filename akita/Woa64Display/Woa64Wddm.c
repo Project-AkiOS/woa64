@@ -3,13 +3,20 @@
  *
  * SPDX-License-Identifier: BSD-2-Clause-Patent
  *
- * No GPU and no user-mode driver: everything dxgkrnl needs so that CPU-side presents reach the panel.
+ * No GPU: everything dxgkrnl needs so that CPU-side presents reach the panel, and the kernel half of the protocol of
+ * the system's software rasterizer UMD (d3d10warp.dll, named in the INF), so that D3D10/11 (dwm.exe) renders on the
+ * CPU into our allocations. The protocol is described in re\gpu\warpkm\PROTOCOL.md (WDDM 1.3 variant only).
  *
- * - Memory: segment 1 is an aperture (DMA and paging buffers, and surfaces wrapping system memory: GDI's
- *   EXISTINGSYSMEM and cross-adapter surfaces); its "page table" is an array of PFNs filled by the paging
- *   MAP/UNMAP_APERTURE_SEGMENT operations. Segment 2 is CPU-visible "video memory": a physically contiguous carve-out
- *   allocated at AddDevice (128 MiB, halved on failure down to 32 MiB). Primary, shadow, staging and the other GDI
- *   surfaces live there, so the CPU reaches any of them at CarveVa + segment address.
+ * - Memory: segment 1 is an aperture (DMA and paging buffers, surfaces wrapping system memory: GDI's EXISTINGSYSMEM
+ *   and cross-adapter surfaces, and every allocation the UMD creates); its "page table" is an array of PFNs filled by
+ *   the paging MAP/UNMAP_APERTURE_SEGMENT operations. Segment 2 is CPU-visible "video memory": a physically contiguous
+ *   carve-out allocated at AddDevice (128 MiB, halved on failure down to 32 MiB). Primary, shadow, staging and the
+ *   other GDI surfaces live there, so the CPU reaches any of them at CarveVa + segment address.
+ * - UMD protocol: escapes register the UMD's command buffer and answer its probes; Render turns its "wait for my CPU
+ *   rendering" command into a SYNC packet: the worker signals the UMD's start event, then waits (in slices, bounded)
+ *   for its finish event before anything later on the timeline runs. A redirected blt whose command buffer carries
+ *   the UMD's present header is answered with the present data and becomes a SYNC packet too (the UMD copies).
+ *   Event objects live in a fixed slot table (SyncLock), never in DMA buffers: a packet names a slot and its id.
  * - Scheduling: one node, one engine. Present/BuildPagingBuffer write our own packets into the DMA buffer; Patch
  *   fills in segment addresses; SubmitCommand (DISPATCH_LEVEL) only queues; a system thread executes the packets on
  *   the CPU, then reports DMA_COMPLETED in submission order (DxgkCbSynchronizeExecution -> DxgkCbNotifyInterrupt ->
@@ -21,7 +28,8 @@
  *
  * Nothing in this file is pageable: SubmitCommand, PreemptCommand, SetVidPnSourceAddress, the timer, the DPC and the
  * notify routine run at DISPATCH_LEVEL or above. Lock order: ExecMutex (worker, reset) before QueueLock; FakeIsrLock
- * is taken alone. Nothing allocates at raised IRQL.
+ * and SyncLock are taken alone. Nothing allocates at raised IRQL. User memory (the UMD's command buffer and present
+ * data) is touched only in the calling process (checked), probed, under __try.
  *
  * Trace tags (TRACE_FEW = first 4 calls of the site, TRACE_ONCE = first call):
  *
@@ -86,11 +94,39 @@
  *   CNT1  every ~10 s when changed: Blt<<32 | Fill, Flip<<32 | Submit
  *   CNT2  Complete<<32 | Vsync, LastCompleted<<32 | LastSubmitted
  *   CNT3  Sva<<32 | PagingPackets, Preempt<<32 | Reset
+ *   CNT4  Render<<32 | Escape, UmPresent<<32 | Sync
+ *   CNT5  SyncTimeout<<32 | SyncDropped, slots in use<<32 | live UMD allocations
+ *
+ *   Software rasterizer UMD protocol (first 4 of each, unless said otherwise)
+ *   QUMP  QueryAdapterInfo UMDRIVERPRIVATE: OutputDataSize, version answered
+ *   ESC0  escape 0 (register command buffer): buffer, size<<32 | status    ESCK  escape 0 keep-alive (refused), once
+ *   ESC1  escape 1 (preferred node): size, status                         ESC3  escape 3 (revision): size, status
+ *   ESC4  escape 4 (context command buffer): buffer, size<<32 | status
+ *   ESCW  escape code of the WDDM2 protocol (refused): code, size; once per site
+ *   ESCU  unknown escape code, first time each (up to 16): code, size<<32 | flags
+ *   CUMA  CreateAllocation from UMD data: W<<32 | H, Flags<<32 | DXGI format
+ *   CUMX  UMD allocation data refused: reason, line
+ *   RSYN  Render SYNC: start<<1 | finish present, slot<<32 | status     ROPF  Render OPFE (no events): handle, 0
+ *   RNDU  unknown Render command, first time each (up to 16): magic, CommandLength
+ *   RNDX  Render refused: status, line
+ *   UPRS  present answered for the UMD (redirected blt): SubRectCnt, slot<<32 | status
+ *   UPRN  present header seen but not answered (kernel blt instead): reason, line
+ *   WSYN  SYNC executed: slot<<32 | id, waited ms<<32 | outcome (0 finished, 1 timeout, 2 process exiting, 3 abort)
+ *   WSYS  stale SYNC packet (slot reused or dropped): slot, id
+ *   SYFL  sync slot table full: device, 0 (once)
+ *   SYDR  slots dropped without execution (device destroyed, reset): count, 0
  */
 
 #include "Woa64Display.h"
 
 NTKERNELAPI PCHAR PsGetProcessImageFileName(_In_ PEPROCESS Process);
+NTKERNELAPI NTSTATUS PsGetProcessExitStatus(_In_ PEPROCESS Process);
+/* ntifs.h, which a miniport does not include */
+NTSYSAPI NTSTATUS NTAPI ZwAllocateVirtualMemory(_In_ HANDLE ProcessHandle, _Inout_ PVOID *BaseAddress,
+                                                _In_ ULONG_PTR ZeroBits, _Inout_ PSIZE_T RegionSize,
+                                                _In_ ULONG AllocationType, _In_ ULONG Protect);
+NTSYSAPI NTSTATUS NTAPI ZwFreeVirtualMemory(_In_ HANDLE ProcessHandle, _Inout_ PVOID *BaseAddress,
+                                            _Inout_ PSIZE_T RegionSize, _In_ ULONG FreeType);
 
 #define W64_SEG_APERTURE        1u
 #define W64_SEG_MEMORY          2u
@@ -98,7 +134,7 @@ NTKERNELAPI PCHAR PsGetProcessImageFileName(_In_ PEPROCESS Process);
 #define W64_SEGSET_MEMORY       (1u << (W64_SEG_MEMORY - 1))
 #define W64_APERTURE_BASE       0xC0000000ULL           /* GPU logical base of the aperture: any constant */
 #define W64_APERTURE_CPU        0xFFFFFFFE00000000ULL   /* never used, but a CPU-visible aperture needs one */
-#define W64_APERTURE_SIZE       (128u << 20)
+#define W64_APERTURE_SIZE       (1024u << 20)           /* every UMD surface lives here; 2 MiB of PFN table */
 #define W64_CARVE_MAX           (128u << 20)
 #define W64_CARVE_MIN           (32u << 20)
 #define W64_DMA_SIZE            (64u << 10)
@@ -125,6 +161,49 @@ NTKERNELAPI PCHAR PsGetProcessImageFileName(_In_ PEPROCESS Process);
 #define W64_OP_FILL             2u
 #define W64_OP_PAGE_FILL        3u
 #define W64_OP_PAGE_TRANSFER    4u
+#define W64_OP_SYNC             5u      /* wait for the UMD's CPU work: signal a start event, wait for a finish event */
+
+/*
+ * The software rasterizer UMD's side of the wire (PROTOCOL.md). Command-buffer headers are FourCCs as dwords.
+ */
+#define W64_UM_VERSION          0x1300u                 /* UMDRIVERPRIVATE: speak the WDDM 1.3 protocol */
+#define W64_UM_REVISION         2u
+#define W64_UM_SYNC             TAG4('S', 'Y', 'N', 'C')
+#define W64_UM_SYNC_ACK         TAG4('S', 'Y', 'A', 'K')
+#define W64_UM_FLIP_EVENTS      TAG4('O', 'P', 'F', 'E')
+#define W64_UM_PRESENT          TAG4('P', 'R', 'S', 'T')
+#define W64_UM_PRESENT_ACK      TAG4('P', 'R', 'A', 'K')
+#define W64_UM_SYNC_SIZE        0x18u
+#define W64_UM_PRESENT_SIZE     0x20u
+#define W64_UM_PDATA_MIN        0x130u                  /* present data: without / with the flags and colour */
+#define W64_UM_PDATA_FULL       0x138u
+#define W64_UM_PDATA_INLINE     16u                     /* rectangles stored in the present data itself */
+#define W64_UM_MAX_RECTS        4096u
+#define W64_UM_ALLOC_DATA_SIZE  0x60u
+#define W64_UM_CMDBUF_MIN       0x40u
+#define W64_UM_CMDBUF_MAX       (16u << 20)
+
+/* escape codes (dword 0 of the escape data) and their sizes */
+#define W64_ESC_REGISTER        0u      /* device command buffer; size 4 with no device: the UMD's keep-alive */
+#define W64_ESC_REGISTER_SIZE   0x38u
+#define W64_ESC_NODE            1u
+#define W64_ESC_NODE_SIZE       0x10u
+#define W64_ESC_REVISION        3u
+#define W64_ESC_REVISION_SIZE   8u
+#define W64_ESC_CTX_REGISTER    4u
+#define W64_ESC_CTX_SIZE        0x20u
+
+/* allocation data flags the UMD (or a kernel standard allocation of that format) sets */
+#define W64_UMF_KERNEL_PRIMARY  0x0001u
+#define W64_UMF_PRIMARY         0x0010u
+#define W64_UMF_ROTATED         0x0100u
+#define W64_UMF_UNCACHED        0x0A00u
+
+/* SYNC: slots, wait slices and limits */
+#define W64_SYNC_SLOTS          256u
+#define W64_SYNC_SLICE_MS       8u
+#define W64_SYNC_LIMIT_MS       1000u   /* below dxgkrnl's 2 s TDR delay */
+#define W64_SYNC_STALLED_MS     50u     /* for a process whose last wait timed out */
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 
@@ -154,10 +233,48 @@ typedef struct _W64_RES_INFO {
     ULONG   Reserved;
 } W64_RES_INFO;
 
+/* the software rasterizer UMD's allocation private data (0x60 bytes, PROTOCOL.md section 3) */
+typedef struct _W64_UM_ALLOC_DATA {
+    ULONG           Dimension;      /* 1 buffer, 2/3/4 texture 1D/2D/3D, 5 cube */
+    ULONG           Width;
+    ULONG           Height;
+    ULONG           Depth;
+    ULONG           DxgiFormat;
+    ULONG           Pitch;          /* bytes, first subresource */
+    ULONG           Size;           /* bytes, all subresources */
+    ULONG           ArraySize;
+    ULONG           MipLevels;
+    ULONG           Usage;
+    ULONG           BindFlags;
+    ULONG           SampleCount;
+    ULONG           SampleQuality;
+    D3DDDI_RATIONAL Refresh;        /* primaries */
+    ULONG           Rotation;       /* primaries */
+    ULONG           VidPnSourceId;  /* primaries */
+    ULONG           Reserved0;
+    ULONG64         EventA;         /* UMD primaries: handles of two UMD events (unused here) */
+    ULONG64         EventB;
+    ULONG           Flags;          /* W64_UMF_* */
+    ULONG           Reserved1;
+} W64_UM_ALLOC_DATA;
+
+C_ASSERT(sizeof(W64_UM_ALLOC_DATA) == W64_UM_ALLOC_DATA_SIZE);
+C_ASSERT(FIELD_OFFSET(W64_UM_ALLOC_DATA, Refresh) == 0x34);
+C_ASSERT(FIELD_OFFSET(W64_UM_ALLOC_DATA, EventA) == 0x48);
+C_ASSERT(FIELD_OFFSET(W64_UM_ALLOC_DATA, Flags) == 0x58);
+C_ASSERT(sizeof(W64_ALLOC_INFO) != W64_UM_ALLOC_DATA_SIZE);
+
+#define W64_KIND_STANDARD       0u      /* described by GetStandardAllocationDriverData */
+#define W64_KIND_UMD            1u      /* described by the UMD's allocation data */
+
 typedef struct _W64_ALLOC {         /* DXGK_ALLOCATIONINFO.hAllocation */
     ULONG           Magic;
-    ULONG           Reserved;
+    ULONG           Kind;           /* W64_KIND_* */
     W64_ALLOC_INFO  Info;
+    ULONG           UmFlags;        /* UMD kind: W64_UMF_* */
+    ULONG           DxgiFormat;
+    ULONG           Rotation;
+    ULONG           Samples;
 } W64_ALLOC;
 
 typedef struct _W64_RESOURCE {      /* DXGKARG_CREATEALLOCATION.hResource */
@@ -170,6 +287,10 @@ typedef struct _W64_DEVICE {
     ULONG           Flags;
     PWOA64_DISPLAY  Dev;
     HANDLE          hRtDevice;
+    PEPROCESS       Process;        /* referenced: the process the device belongs to */
+    PUCHAR          CmdBuf;         /* the UMD's command buffer (user address in Process), from escape 0 */
+    ULONG           CmdSize;
+    ULONG           UmFlags;        /* escape 0 flags (bit 0: mobile core) */
 } W64_DEVICE;
 
 typedef struct _W64_OPENALLOC {     /* DXGK_OPENALLOCATIONINFO.hDeviceSpecificAllocation */
@@ -185,6 +306,8 @@ typedef struct _W64_CONTEXT {
     ULONG           Reserved;
     W64_DEVICE     *Device;
     PWOA64_DISPLAY  Dev;
+    PUCHAR          CmdBuf;         /* escape 4: a command buffer of this context, preferred over the device's */
+    ULONG           CmdSize;
 } W64_CONTEXT;
 
 /*
@@ -228,6 +351,46 @@ typedef struct _W64_PKT_PRESENT {
 
 #define W64_PKT_PRESENT_SIZE(n) ((ULONG)((FIELD_OFFSET(W64_PKT_PRESENT, Rects) + (n) * sizeof(RECT) + 7) & ~7u))
 
+/* wait for the UMD: the events are in sync slot Slot while its Id still matches */
+typedef struct _W64_PKT_SYNC {
+    W64_PKT_HDR Hdr;
+    ULONG       Slot;
+    ULONG       Id;
+} W64_PKT_SYNC;
+
+C_ASSERT((sizeof(W64_PKT_SYNC) & 7) == 0);
+
+typedef struct _W64_SYNC {
+    ULONG       Id;                 /* 0 = free */
+    ULONG       Reserved;
+    W64_DEVICE *Owner;              /* compared only, never dereferenced from the table */
+    PKEVENT     Start;              /* referenced, may be NULL */
+    PKEVENT     Finish;             /* referenced, may be NULL */
+    PEPROCESS   Process;            /* referenced */
+} W64_SYNC;
+
+/* the UMD's present header in its command buffer, and the present data it points to */
+typedef struct _W64_UM_PRESENT_HDR {
+    ULONG       Magic;
+    ULONG       Size;
+    ULONG64     StartEvent;
+    ULONG64     FinishEvent;
+    ULONG64     PresentData;        /* user address */
+} W64_UM_PRESENT_HDR;
+
+typedef struct _W64_UM_PRESENT_DATA {
+    ULONG64     Rects;              /* user address of the rectangles */
+    RECT        SrcRect;
+    RECT        DstRect;
+    ULONG       NumRects;
+    RECT        Inline[W64_UM_PDATA_INLINE];
+} W64_UM_PRESENT_DATA;
+
+C_ASSERT(sizeof(W64_UM_PRESENT_HDR) == W64_UM_PRESENT_SIZE);
+C_ASSERT(FIELD_OFFSET(W64_UM_PRESENT_DATA, NumRects) == 0x28);
+C_ASSERT(FIELD_OFFSET(W64_UM_PRESENT_DATA, Inline) == 0x2C);
+C_ASSERT(sizeof(W64_UM_PRESENT_DATA) <= W64_UM_PDATA_MIN);
+
 /* BuildPagingBuffer FILL / TRANSFER */
 typedef struct _W64_PKT_PAGING {
     W64_PKT_HDR Hdr;
@@ -270,7 +433,17 @@ typedef struct _W64_COUNTERS {
     volatile LONG Paging;           /* paging packets written */
     volatile LONG Preempt;
     volatile LONG Reset;
+    volatile LONG Render;           /* Render calls that emitted a SYNC */
+    volatile LONG Escape;           /* escapes answered successfully */
+    volatile LONG UmPresent;        /* presents answered for the UMD */
+    volatile LONG Sync;             /* SYNC packets executed */
+    volatile LONG SyncTimeout;      /* waits given up: timeout, process exiting, abort */
+    volatile LONG SyncDropped;      /* slots freed without execution */
+    volatile LONG SyncSlots;        /* slots in use */
+    volatile LONG UmAllocs;         /* live allocations described by the UMD */
 } W64_COUNTERS;
+
+#define W64_NCOUNTERS 18
 
 struct _W64_FULL {
     PWOA64_DISPLAY      Dev;
@@ -318,8 +491,16 @@ struct _W64_FULL {
 
     PUCHAR              Scratch;        /* worker only: a submission's packets, copied out of the DMA buffer */
     W64_SURF            Committed;      /* the primary of the last CommitVidPn */
+
+    /* UMD synchronisation: slots under SyncLock */
+    KSPIN_LOCK          SyncLock;
+    W64_SYNC            Sync[W64_SYNC_SLOTS];
+    ULONG               SyncNextId;
+    volatile LONG       AbortWait;      /* reset/stop: give up the SYNC wait in progress */
+    PEPROCESS           Stalled;        /* under ExecMutex, compared only: the process whose last wait timed out */
+
     W64_COUNTERS        Cnt;
-    LONG                Dumped[10];
+    LONG                Dumped[W64_NCOUNTERS];
 };
 
 typedef struct _W64_NOTIFY {
@@ -342,6 +523,8 @@ static volatile ULONG64 gWddmDiag[11] = { 0x314D444457343657ULL, 0, 0, 0, 0, 0, 
 static volatile LONG    gQaiSeen;
 static volatile LONG    gGsatSeen[5];
 static volatile LONG    gBpopSeen;
+static volatile LONG    gEscSeen[16];   /* unknown escape codes already traced (code + 1) */
+static volatile LONG    gRndSeen[16];   /* unknown Render magics already traced */
 
 static DXGKDDI_NOTIFY_ACPI_EVENT                W64NotifyAcpiEvent;
 static DXGKDDI_CREATEDEVICE                     W64CreateDevice;
@@ -456,6 +639,229 @@ static W64_ALLOC *AllocFromListEntry(HANDLE h)
         return AllocFromHandle(O->Alloc);
     }
     return AllocFromHandle(h);
+}
+
+/* TRUE the first time Value (non-zero) is seen in the small table Seen; a full table sees nothing new */
+static BOOLEAN FirstSighting(volatile LONG *Seen, ULONG Count, LONG Value)
+{
+    ULONG i;
+
+    for (i = 0; i < Count; i++) {
+        LONG Cur = Seen[i];
+        if (Cur == Value) {
+            return FALSE;
+        }
+        if (Cur == 0) {
+            Cur = InterlockedCompareExchange(&Seen[i], Value, 0);
+            if (Cur == 0) {
+                return TRUE;
+            }
+            if (Cur == Value) {
+                return FALSE;
+            }
+        }
+    }
+    return FALSE;
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+/* UMD synchronisation slots                                                                                        */
+
+/*
+ * Park referenced events (and the process) in a free slot; on success the slot owns the references and Slot/Id name
+ * it. On failure the caller still owns them.
+ */
+static BOOLEAN SyncPark(W64_FULL *F, W64_DEVICE *Owner, PKEVENT Start, PKEVENT Finish, PEPROCESS Process,
+                        ULONG *Slot, ULONG *Id)
+{
+    KIRQL OldIrql;
+    ULONG i;
+    BOOLEAN Done = FALSE;
+
+    KeAcquireSpinLock(&F->SyncLock, &OldIrql);
+    for (i = 0; i < W64_SYNC_SLOTS; i++) {
+        W64_SYNC *S = &F->Sync[i];
+        if (S->Id == 0) {
+            if (++F->SyncNextId == 0) {
+                F->SyncNextId = 1;
+            }
+            S->Id = F->SyncNextId;
+            S->Owner = Owner;
+            S->Start = Start;
+            S->Finish = Finish;
+            S->Process = Process;
+            *Slot = i;
+            *Id = S->Id;
+            Done = TRUE;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&F->SyncLock, OldIrql);
+    if (Done) {
+        InterlockedIncrement(&F->Cnt.SyncSlots);
+    } else {
+        TRACE_ONCE("SYFL", Owner, 0);
+    }
+    return Done;
+}
+
+/* take slot Slot out of the table if it still holds Id: the caller gets its references */
+static BOOLEAN SyncTake(W64_FULL *F, ULONG Slot, ULONG Id, W64_SYNC *Out)
+{
+    KIRQL OldIrql;
+    BOOLEAN Got = FALSE;
+
+    if (Slot >= W64_SYNC_SLOTS || Id == 0) {
+        return FALSE;
+    }
+    KeAcquireSpinLock(&F->SyncLock, &OldIrql);
+    if (F->Sync[Slot].Id == Id) {
+        *Out = F->Sync[Slot];
+        RtlZeroMemory(&F->Sync[Slot], sizeof(F->Sync[Slot]));
+        Got = TRUE;
+    }
+    KeReleaseSpinLock(&F->SyncLock, OldIrql);
+    if (Got) {
+        InterlockedDecrement(&F->Cnt.SyncSlots);
+    }
+    return Got;
+}
+
+/* drop the references a slot held; a start event is signalled first so that the UMD's waiting work goes on */
+static VOID SyncRelease(const W64_SYNC *S, BOOLEAN SignalStart)
+{
+    if (S->Start != NULL) {
+        if (SignalStart) {
+            (VOID)KeSetEvent(S->Start, 0, FALSE);
+        }
+        ObDereferenceObject(S->Start);
+    }
+    if (S->Finish != NULL) {
+        ObDereferenceObject(S->Finish);
+    }
+    if (S->Process != NULL) {
+        ObDereferenceObject(S->Process);
+    }
+}
+
+/* free, without executing, every slot of Owner (NULL: every slot); IRQL <= APC_LEVEL */
+static VOID SyncDrop(W64_FULL *F, const W64_DEVICE *Owner)
+{
+    LONG Dropped = 0;
+
+    for (;;) {
+        W64_SYNC S = { 0 };
+        KIRQL OldIrql;
+        ULONG i;
+        BOOLEAN Got = FALSE;
+
+        KeAcquireSpinLock(&F->SyncLock, &OldIrql);
+        for (i = 0; i < W64_SYNC_SLOTS; i++) {
+            if (F->Sync[i].Id != 0 && (Owner == NULL || F->Sync[i].Owner == Owner)) {
+                S = F->Sync[i];
+                RtlZeroMemory(&F->Sync[i], sizeof(F->Sync[i]));
+                Got = TRUE;
+                break;
+            }
+        }
+        KeReleaseSpinLock(&F->SyncLock, OldIrql);
+        if (!Got) {
+            break;
+        }
+        InterlockedDecrement(&F->Cnt.SyncSlots);
+        SyncRelease(&S, TRUE);
+        Dropped++;
+    }
+    if (Dropped != 0) {
+        InterlockedAdd(&F->Cnt.SyncDropped, Dropped);
+        TRACE_FEW("SYDR", Dropped, 0);
+    }
+}
+
+/* reference a UMD event handle of the current process; 0 = no event */
+static NTSTATUS RefUserEvent(ULONG64 Handle, PKEVENT *Event)
+{
+    *Event = NULL;
+    if (Handle == 0) {
+        return STATUS_SUCCESS;
+    }
+    return ObReferenceObjectByHandle((HANDLE)(ULONG_PTR)Handle, EVENT_MODIFY_STATE, *ExEventObjectType, UserMode,
+                                     (PVOID *)Event, NULL);
+}
+
+/* reference both events and park them with the current process; on failure nothing stays referenced */
+static NTSTATUS SyncCreate(W64_FULL *F, W64_DEVICE *D, ULONG64 hStart, ULONG64 hFinish, ULONG *Slot, ULONG *Id)
+{
+    PKEVENT Start, Finish;
+    NTSTATUS Status;
+
+    Status = RefUserEvent(hStart, &Start);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+    Status = RefUserEvent(hFinish, &Finish);
+    if (!NT_SUCCESS(Status)) {
+        if (Start != NULL) {
+            ObDereferenceObject(Start);
+        }
+        return Status;
+    }
+    ObReferenceObject(D->Process);
+    if (!SyncPark(F, D, Start, Finish, D->Process, Slot, Id)) {
+        W64_SYNC S;
+        RtlZeroMemory(&S, sizeof(S));
+        S.Start = Start;
+        S.Finish = Finish;
+        S.Process = D->Process;
+        SyncRelease(&S, FALSE);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    return STATUS_SUCCESS;
+}
+
+/* the UMD command buffer the calling process registered for this context (or its device); NULL if none */
+static PUCHAR UmCmdBuf(const W64_CONTEXT *C, ULONG *Size)
+{
+    const W64_DEVICE *D = C->Device;
+
+    *Size = 0;
+    if (D == NULL || D->Magic != W64_MAGIC_DEVICE || D->Process != PsGetCurrentProcess()) {
+        return NULL;
+    }
+    if (C->CmdBuf != NULL) {
+        *Size = C->CmdSize;
+        return C->CmdBuf;
+    }
+    *Size = D->CmdSize;
+    return D->CmdBuf;
+}
+
+/* DXGI_FORMAT of the UMD's allocation data -> D3DDDIFORMAT and bytes a pixel (0: not something we copy) */
+static D3DDDIFORMAT DxgiToDdi(ULONG DxgiFormat, ULONG *Bpp)
+{
+    *Bpp = 4;
+    switch (DxgiFormat) {
+    case 87: case 90: case 91:          /* B8G8R8A8 UNORM, TYPELESS, UNORM_SRGB */
+        return D3DDDIFMT_A8R8G8B8;
+    case 88: case 92: case 93:          /* B8G8R8X8 UNORM, TYPELESS, UNORM_SRGB */
+        return D3DDDIFMT_X8R8G8B8;
+    case 27: case 28: case 29:          /* R8G8B8A8 TYPELESS, UNORM, UNORM_SRGB */
+        return D3DDDIFMT_A8B8G8R8;
+    case 23: case 24:                   /* R10G10B10A2 TYPELESS, UNORM */
+        return D3DDDIFMT_A2B10G10R10;
+    case 85:                            /* B5G6R5 */
+        *Bpp = 0;
+        return D3DDDIFMT_R5G6B5;
+    case 86:                            /* B5G5R5A1 */
+        *Bpp = 0;
+        return D3DDDIFMT_A1R5G5B5;
+    case 10:                            /* R16G16B16A16 FLOAT */
+        *Bpp = 0;
+        return D3DDDIFMT_A16B16G16R16F;
+    default:
+        *Bpp = 0;
+        return D3DDDIFMT_UNKNOWN;
+    }
 }
 
 /* ---------------------------------------------------------------------------------------------------------------- */
@@ -634,7 +1040,9 @@ static VOID ScanoutFull(W64_FULL *F)
     RECT R;
     PUCHAR Va;
 
-    if (!F->Cur.Valid || F->Cur.Seg != W64_SEG_MEMORY || !SurfCoversDesk(Dev, &F->Cur.Surf)) {
+    /* segment 2 (standard primaries) or the aperture (primaries of the UMD) */
+    if (!F->Cur.Valid || (F->Cur.Seg != W64_SEG_MEMORY && F->Cur.Seg != W64_SEG_APERTURE) ||
+        !SurfCoversDesk(Dev, &F->Cur.Surf)) {
         TRACE_FEW("WSKP", F->Cur.Seg, ((ULONG64)F->Cur.Surf.Width << 32) | F->Cur.Surf.Height);
         return;
     }
@@ -868,6 +1276,53 @@ static VOID ExecPaging(W64_FULL *F, const W64_PKT_PAGING *P)
     UnmapPagingSide(P->SrcSeg, P->Src, &Ms, SrcMapped);
 }
 
+/*
+ * SYNC: let the UMD's CPU work start, then hold the timeline until it says it is done. ExecMutex is held (APC_LEVEL):
+ * the wait is sliced so that flips keep reaching the panel and a reset or stop is noticed, and it is bounded so that
+ * a frozen or dying process cannot stall the adapter into a TDR.
+ */
+static VOID ExecSync(W64_FULL *F, const W64_PKT_SYNC *P)
+{
+    W64_SYNC S;
+    LARGE_INTEGER Slice;
+    ULONG Waited = 0, Limit, Outcome = 0;
+
+    if (!SyncTake(F, P->Slot, P->Id, &S)) {
+        TRACE_FEW("WSYS", P->Slot, P->Id);
+        return;
+    }
+    if (S.Start != NULL) {
+        (VOID)KeSetEvent(S.Start, 0, FALSE);
+    }
+    Limit = (S.Process == F->Stalled) ? W64_SYNC_STALLED_MS : W64_SYNC_LIMIT_MS;
+    Slice.QuadPart = -(LONGLONG)W64_SYNC_SLICE_MS * 10000;
+    while (S.Finish != NULL) {
+        if (KeWaitForSingleObject(S.Finish, Executive, KernelMode, FALSE, &Slice) == STATUS_SUCCESS) {
+            if (F->Stalled == S.Process) {
+                F->Stalled = NULL;
+            }
+            break;
+        }
+        Waited += W64_SYNC_SLICE_MS;
+        ProcessScanout(F);
+        if (F->AbortWait || F->StopWorker) {
+            Outcome = 3;
+        } else if (PsGetProcessExitStatus(S.Process) != STATUS_PENDING) {
+            Outcome = 2;
+        } else if (Waited >= Limit) {
+            Outcome = 1;
+            F->Stalled = S.Process;
+        }
+        if (Outcome != 0) {
+            InterlockedIncrement(&F->Cnt.SyncTimeout);
+            break;
+        }
+    }
+    InterlockedIncrement(&F->Cnt.Sync);
+    TRACE_FEW("WSYN", ((ULONG64)P->Slot << 32) | P->Id, ((ULONG64)Waited << 32) | Outcome);
+    SyncRelease(&S, FALSE);
+}
+
 static VOID ExecSubmission(W64_FULL *F, const W64_SUBMISSION *S)
 {
     PUCHAR P, End;
@@ -914,6 +1369,13 @@ static VOID ExecSubmission(W64_FULL *F, const W64_SUBMISSION *S)
                 return;
             }
             ExecPaging(F, (const W64_PKT_PAGING *)H);
+            break;
+        case W64_OP_SYNC:
+            if (H->Size < sizeof(W64_PKT_SYNC)) {
+                TRACE_FEW("WPKX", H->Op, __LINE__);
+                return;
+            }
+            ExecSync(F, (const W64_PKT_SYNC *)H);
             break;
         default:
             TRACE_FEW("WPKX", H->Op, __LINE__);
@@ -989,7 +1451,7 @@ static VOID HandlePreempt(W64_FULL *F)
 static VOID DumpCounters(W64_FULL *F)
 {
     W64_COUNTERS *C = &F->Cnt;
-    LONG Now[10];
+    LONG Now[W64_NCOUNTERS];
     ULONG i;
     BOOLEAN Changed = FALSE;
 
@@ -1003,7 +1465,15 @@ static VOID DumpCounters(W64_FULL *F)
     Now[7] = C->Paging;
     Now[8] = C->Preempt;
     Now[9] = C->Reset;
-    for (i = 0; i < 10; i++) {
+    Now[10] = C->Render;
+    Now[11] = C->Escape;
+    Now[12] = C->UmPresent;
+    Now[13] = C->Sync;
+    Now[14] = C->SyncTimeout;
+    Now[15] = C->SyncDropped;
+    Now[16] = C->SyncSlots;
+    Now[17] = C->UmAllocs;
+    for (i = 0; i < W64_NCOUNTERS; i++) {
         if (Now[i] != F->Dumped[i]) {
             Changed = TRUE;
         }
@@ -1019,6 +1489,8 @@ static VOID DumpCounters(W64_FULL *F)
     TRACE("CNT1", ((ULONG64)(ULONG)Now[0] << 32) | (ULONG)Now[1], ((ULONG64)(ULONG)Now[2] << 32) | (ULONG)Now[4]);
     TRACE("CNT2", ((ULONG64)(ULONG)Now[5] << 32) | (ULONG)Now[6], gWddmDiag[8]);
     TRACE("CNT3", ((ULONG64)(ULONG)Now[3] << 32) | (ULONG)Now[7], ((ULONG64)(ULONG)Now[8] << 32) | (ULONG)Now[9]);
+    TRACE("CNT4", ((ULONG64)(ULONG)Now[10] << 32) | (ULONG)Now[11], ((ULONG64)(ULONG)Now[12] << 32) | (ULONG)Now[13]);
+    TRACE("CNT5", ((ULONG64)(ULONG)Now[14] << 32) | (ULONG)Now[15], ((ULONG64)(ULONG)Now[16] << 32) | (ULONG)Now[17]);
 }
 
 static VOID W64Worker(PVOID Context)
@@ -1110,6 +1582,7 @@ NTSTATUS Woa64FullAdd(PWOA64_DISPLAY Dev)
     F->Dev = Dev;
     KeInitializeSpinLock(&F->QueueLock);
     KeInitializeSpinLock(&F->FakeIsrLock);
+    KeInitializeSpinLock(&F->SyncLock);
     ExInitializeFastMutex(&F->ExecMutex);
     KeInitializeEvent(&F->WorkEvent, SynchronizationEvent, FALSE);
     KeInitializeDpc(&F->WakeDpc, W64WakeDpc, F);
@@ -1178,6 +1651,8 @@ NTSTATUS Woa64FullStart(PWOA64_DISPLAY Dev, PDXGK_START_INFO StartInfo)
     F->PreemptPending = FALSE;
     F->VsyncOn = 0;
     F->StopWorker = 0;
+    F->AbortWait = 0;
+    F->Stalled = NULL;
     RtlZeroMemory(&F->Cur, sizeof(F->Cur));
     F->Cur.Gen = F->Pending.Gen;
 
@@ -1242,6 +1717,8 @@ VOID Woa64FullStop(PWOA64_DISPLAY Dev)
     F->Head = 0;
     F->PreemptPending = FALSE;
     KeReleaseSpinLock(&F->QueueLock, OldIrql);
+    /* nothing executes any more: release the UMD's waiting work */
+    SyncDrop(F, NULL);
 }
 
 VOID Woa64FullRemove(PWOA64_DISPLAY Dev)
@@ -1353,7 +1830,7 @@ static NTSTATUS QaiDriverCaps(const DXGKARG_QUERYADAPTERINFO *Q)
     RtlZeroMemory(&Caps, sizeof(Caps));
     Caps.HighestAcceptableAddress.QuadPart = -1;
     Caps.MaxAllocationListSlotId = 0xFFFF;
-    Caps.ApertureSegmentCommitLimit = W64_APERTURE_SIZE;
+    Caps.ApertureSegmentCommitLimit = W64_APERTURE_SIZE;     /* the UMD's allocations all live in the aperture */
     Caps.PresentationCaps.SupportKernelModeCommandBuffer = 0;
     Caps.PresentationCaps.SupportSoftwareDeviceBitmaps = 1;
     Caps.PresentationCaps.NoScreenToScreenBlt = 1;
@@ -1498,8 +1975,20 @@ NTSTATUS Woa64FullQueryAdapterInfo(PWOA64_DISPLAY Dev, const DXGKARG_QUERYADAPTE
         RtlZeroMemory(Q->pOutputData, Q->OutputDataSize);
         Status = STATUS_SUCCESS;
         break;
+    case DXGKQAITYPE_UMDRIVERPRIVATE:
+        /* the software rasterizer UMD: {revision, protocol version, flags (bit 0: WDDM2 protocol)} */
+        if (Q->pOutputData == NULL || Q->OutputDataSize < 2 * sizeof(ULONG)) {
+            Status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        RtlZeroMemory(Q->pOutputData, Q->OutputDataSize);
+        ((ULONG *)Q->pOutputData)[0] = W64_UM_REVISION;
+        ((ULONG *)Q->pOutputData)[1] = W64_UM_VERSION;
+        TRACE_FEW("QUMP", Q->OutputDataSize, W64_UM_VERSION);
+        Status = STATUS_SUCCESS;
+        break;
     default:
-        /* UMDRIVERPRIVATE (no UMD), PHYSICALADAPTERCAPS, GPUMMUCAPS, UEFI ranges, ... */
+        /* PHYSICALADAPTERCAPS, GPUMMUCAPS, UEFI ranges, ... */
         Status = STATUS_NOT_SUPPORTED;
         break;
     }
@@ -1538,10 +2027,14 @@ static NTSTATUS APIENTRY W64CreateDevice(IN_CONST_HANDLE hAdapter, INOUT_PDXGKAR
     if (D == NULL) {
         return STATUS_NO_MEMORY;
     }
+    RtlZeroMemory(D, sizeof(*D));
     D->Magic = W64_MAGIC_DEVICE;
     D->Flags = Flags;
     D->Dev = (PWOA64_DISPLAY)hAdapter;
     D->hRtDevice = pCreateDevice->hDevice;
+    /* the UMD protocol only ever touches user memory of this process; released at DestroyDevice */
+    D->Process = PsGetCurrentProcess();
+    ObReferenceObject(D->Process);
     pCreateDevice->hDevice = D;
     TRACE_FEW("CDEV", Flags, ProcessName8());
     return STATUS_SUCCESS;
@@ -1555,7 +2048,16 @@ static NTSTATUS APIENTRY W64DestroyDevice(IN_CONST_HANDLE hDevice)
     if (D == NULL || D->Magic != W64_MAGIC_DEVICE) {
         return STATUS_INVALID_PARAMETER;
     }
+    /* SYNCs this device rendered but that never ran (process exit, discarded buffers): release the UMD's events */
+    if (D->Dev != NULL && D->Dev->Full != NULL) {
+        SyncDrop(D->Dev->Full, D);
+    }
     D->Magic = W64_DEAD;
+    D->CmdBuf = NULL;
+    if (D->Process != NULL) {
+        ObDereferenceObject(D->Process);
+        D->Process = NULL;
+    }
     ExFreePoolWithTag(D, WOA64_TAG);
     return STATUS_SUCCESS;
 }
@@ -1713,28 +2215,80 @@ static NTSTATUS APIENTRY W64GetStandardAllocationDriverData(IN_CONST_HANDLE hAda
     return Status;
 }
 
-static VOID FreeAllocations(const DXGKARG_CREATEALLOCATION *p, ULONG Count)
+static VOID FreeAlloc(W64_FULL *F, W64_ALLOC *A)
+{
+    if (A->Kind == W64_KIND_UMD && F != NULL) {
+        InterlockedDecrement(&F->Cnt.UmAllocs);
+    }
+    A->Magic = W64_DEAD;
+    ExFreePoolWithTag(A, WOA64_TAG);
+}
+
+static VOID FreeAllocations(W64_FULL *F, const DXGKARG_CREATEALLOCATION *p, ULONG Count)
 {
     ULONG i;
 
     for (i = 0; i < Count; i++) {
         W64_ALLOC *A = AllocFromHandle(p->pAllocationInfo[i].hAllocation);
         if (A != NULL) {
-            A->Magic = W64_DEAD;
-            ExFreePoolWithTag(A, WOA64_TAG);
+            FreeAlloc(F, A);
         }
         p->pAllocationInfo[i].hAllocation = NULL;
     }
+}
+
+/*
+ * The UMD's allocation data (any process may send anything): the allocation it asks for, in the aperture. The
+ * surface description we keep is only used by our own blts and scanout, which check it again (SurfUsable).
+ */
+static NTSTATUS DescribeUmAlloc(const W64_UM_ALLOC_DATA *U, W64_ALLOC *A)
+{
+    ULONG Bpp;
+
+    if (U->Size == 0 || U->Size > W64_APERTURE_SIZE) {
+        TRACE_FEW("CUMX", U->Size, __LINE__);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (U->Dimension == 1) {
+        if (U->Height != 1 || U->Depth != 1) {
+            TRACE_FEW("CUMX", U->Dimension, __LINE__);
+            return STATUS_INVALID_PARAMETER;
+        }
+    } else if (U->Width - 1 > 0x7FFFFFu || U->Height - 1 > 0x7FFFFFu || U->Depth - 1 > 0x7FFu) {
+        TRACE_FEW("CUMX", ((ULONG64)U->Width << 32) | U->Height, __LINE__);
+        return STATUS_INVALID_PARAMETER;
+    }
+    RtlZeroMemory(&A->Info, sizeof(A->Info));
+    A->Info.Magic = W64_MAGIC_ALLOCINFO;
+    A->Info.SegmentSet = W64_SEGSET_APERTURE;
+    A->Info.Format = DxgiToDdi(U->DxgiFormat, &Bpp);
+    A->Info.Surf.Width = U->Width;
+    A->Info.Surf.Height = U->Height;
+    A->Info.Surf.Pitch = U->Pitch;
+    /* only a plain 2D texture of 32-bit pixels is something our blts and the scanout copy may touch */
+    A->Info.Surf.Bpp = (U->Dimension == 3 && U->SampleCount <= 1) ? Bpp : 0;
+    A->Info.Surf.Size = ((ULONG64)U->Size + PAGE_SIZE - 1) & ~(ULONG64)(PAGE_SIZE - 1);
+    A->UmFlags = U->Flags;
+    A->DxgiFormat = U->DxgiFormat;
+    A->Samples = U->SampleCount != 0 ? U->SampleCount : 1;
+    A->Rotation = D3DDDI_ROTATION_IDENTITY;
+    if (U->Flags & (W64_UMF_PRIMARY | W64_UMF_KERNEL_PRIMARY)) {
+        A->Info.VidPnSourceId = U->VidPnSourceId;
+        A->Info.Refresh = U->Refresh;
+        if (U->Rotation >= D3DDDI_ROTATION_IDENTITY && U->Rotation <= D3DDDI_ROTATION_270) {
+            A->Rotation = U->Rotation;
+        }
+    }
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS APIENTRY W64CreateAllocation(IN_CONST_HANDLE hAdapter,
                                              INOUT_PDXGKARG_CREATEALLOCATION pCreateAllocation)
 {
     DXGKARG_CREATEALLOCATION *p = pCreateAllocation;
+    W64_FULL *F = ((PWOA64_DISPLAY)hAdapter)->Full;
     W64_RESOURCE *Res = NULL;
     ULONG i;
-
-    UNREFERENCED_PARAMETER(hAdapter);
 
     if (p == NULL || p->NumAllocations == 0 || p->pAllocationInfo == NULL) {
         TRACE_FEW("CALX", STATUS_INVALID_PARAMETER, __LINE__);
@@ -1744,23 +2298,72 @@ static NTSTATUS APIENTRY W64CreateAllocation(IN_CONST_HANDLE hAdapter,
         DXGK_ALLOCATIONINFO *Ai = &p->pAllocationInfo[i];
         const W64_ALLOC_INFO *I = (const W64_ALLOC_INFO *)Ai->pPrivateDriverData;
         W64_ALLOC *A;
+        NTSTATUS Status;
 
-        /* only what GetStandardAllocationDriverData described: there is no user-mode driver to describe more */
+        if (Ai->pPrivateDriverData != NULL && Ai->PrivateDriverDataSize == W64_UM_ALLOC_DATA_SIZE) {
+            /* described by the software rasterizer UMD: lockable system memory behind the aperture */
+            const W64_UM_ALLOC_DATA *U = (const W64_UM_ALLOC_DATA *)Ai->pPrivateDriverData;
+
+            A = (W64_ALLOC *)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*A), WOA64_TAG);
+            if (A == NULL) {
+                TRACE_FEW("CALX", STATUS_NO_MEMORY, __LINE__);
+                FreeAllocations(F, p, i);
+                return STATUS_NO_MEMORY;
+            }
+            RtlZeroMemory(A, sizeof(*A));
+            Status = DescribeUmAlloc(U, A);
+            if (!NT_SUCCESS(Status)) {
+                ExFreePoolWithTag(A, WOA64_TAG);
+                FreeAllocations(F, p, i);
+                return Status;
+            }
+            A->Magic = W64_MAGIC_ALLOC;
+            A->Kind = W64_KIND_UMD;
+            if (F != NULL) {
+                InterlockedIncrement(&F->Cnt.UmAllocs);
+            }
+            Ai->Alignment = PAGE_SIZE;
+            Ai->Size = (SIZE_T)A->Info.Surf.Size;
+            Ai->PitchAlignedSize = 0;
+            Ai->HintedBank.Value = 0;
+            Ai->PreferredSegment.Value = 0;
+            Ai->PreferredSegment.SegmentId0 = (A->Info.SegmentSet == W64_SEGSET_APERTURE) ? W64_SEG_APERTURE :
+                                                                                            W64_SEG_MEMORY;
+            Ai->SupportedReadSegmentSet = A->Info.SegmentSet;
+            Ai->SupportedWriteSegmentSet = A->Info.SegmentSet;
+            Ai->EvictionSegmentSet = 0;
+            Ai->MaximumRenamingListLength = 0;
+            Ai->hAllocation = A;
+            Ai->Flags.Value = 0;
+            Ai->Flags.CpuVisible = 1;                   /* the UMD keeps every allocation locked and draws into it */
+            /* a primary is shared and flipped: CPU visible only because it stays in the aperture, and never cached */
+            Ai->Flags.Cached = (U->Flags & (W64_UMF_UNCACHED | W64_UMF_PRIMARY | W64_UMF_KERNEL_PRIMARY)) == 0;
+            Ai->pAllocationUsageHint = NULL;
+            Ai->AllocationPriority = (U->Flags & (W64_UMF_PRIMARY | W64_UMF_KERNEL_PRIMARY)) ?
+                                     D3DDDI_ALLOCATIONPRIORITY_HIGH : D3DDDI_ALLOCATIONPRIORITY_NORMAL;
+            TRACE_FEW("CUMA", ((ULONG64)U->Width << 32) | U->Height, ((ULONG64)U->Flags << 32) | U->DxgiFormat);
+            continue;
+        }
+
+        /* else only what GetStandardAllocationDriverData described */
         if (I == NULL || Ai->PrivateDriverDataSize != sizeof(W64_ALLOC_INFO) || I->Magic != W64_MAGIC_ALLOCINFO ||
             I->Surf.Size == 0) {
             TRACE_FEW("CALX", ((ULONG64)Ai->PrivateDriverDataSize << 32) | (I != NULL ? I->Magic : 0), __LINE__);
-            FreeAllocations(p, i);
+            FreeAllocations(F, p, i);
             return STATUS_INVALID_PARAMETER;
         }
         A = (W64_ALLOC *)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*A), WOA64_TAG);
         if (A == NULL) {
             TRACE_FEW("CALX", STATUS_NO_MEMORY, __LINE__);
-            FreeAllocations(p, i);
+            FreeAllocations(F, p, i);
             return STATUS_NO_MEMORY;
         }
+        RtlZeroMemory(A, sizeof(*A));
         A->Magic = W64_MAGIC_ALLOC;
-        A->Reserved = 0;
+        A->Kind = W64_KIND_STANDARD;
         A->Info = *I;
+        A->Samples = 1;
+        A->Rotation = D3DDDI_ROTATION_IDENTITY;
 
         Ai->Alignment = PAGE_SIZE;
         Ai->Size = (SIZE_T)I->Surf.Size;
@@ -1795,7 +2398,7 @@ static NTSTATUS APIENTRY W64CreateAllocation(IN_CONST_HANDLE hAdapter,
         Res = (W64_RESOURCE *)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*Res), WOA64_TAG);
         if (Res == NULL) {
             TRACE_FEW("CALX", STATUS_NO_MEMORY, __LINE__);
-            FreeAllocations(p, p->NumAllocations);
+            FreeAllocations(F, p, p->NumAllocations);
             return STATUS_NO_MEMORY;
         }
         Res->Magic = W64_MAGIC_RESOURCE;
@@ -1809,9 +2412,8 @@ static NTSTATUS APIENTRY W64DestroyAllocation(IN_CONST_HANDLE hAdapter,
                                               IN_CONST_PDXGKARG_DESTROYALLOCATION pDestroyAllocation)
 {
     const DXGKARG_DESTROYALLOCATION *p = pDestroyAllocation;
+    W64_FULL *F = ((PWOA64_DISPLAY)hAdapter)->Full;
     ULONG i;
-
-    UNREFERENCED_PARAMETER(hAdapter);
 
     if (p == NULL) {
         return STATUS_INVALID_PARAMETER;
@@ -1820,8 +2422,7 @@ static NTSTATUS APIENTRY W64DestroyAllocation(IN_CONST_HANDLE hAdapter,
     for (i = 0; i < p->NumAllocations && p->pAllocationList != NULL; i++) {
         W64_ALLOC *A = AllocFromHandle(p->pAllocationList[i]);
         if (A != NULL) {
-            A->Magic = W64_DEAD;
-            ExFreePoolWithTag(A, WOA64_TAG);
+            FreeAlloc(F, A);
         }
     }
     if (p->Flags.DestroyResource && p->hResource != NULL) {
@@ -1851,12 +2452,18 @@ static NTSTATUS APIENTRY W64DescribeAllocation(IN_CONST_HANDLE hAdapter,
     }
     pDescribeAllocation->Width = A->Info.Surf.Width;
     pDescribeAllocation->Height = A->Info.Surf.Height;
+    /* a pre-rotated UMD primary is stored rotated: describe it in the mode's orientation */
+    if ((A->UmFlags & W64_UMF_ROTATED) &&
+        (A->Rotation == D3DDDI_ROTATION_90 || A->Rotation == D3DDDI_ROTATION_270)) {
+        pDescribeAllocation->Width = A->Info.Surf.Height;
+        pDescribeAllocation->Height = A->Info.Surf.Width;
+    }
     pDescribeAllocation->Format = A->Info.Format;
-    pDescribeAllocation->MultisampleMethod.NumSamples = 1;
+    pDescribeAllocation->MultisampleMethod.NumSamples = A->Samples;
     pDescribeAllocation->MultisampleMethod.NumQualityLevels = 0;
     pDescribeAllocation->RefreshRate = A->Info.Refresh;
     pDescribeAllocation->PrivateDriverFormatAttribute = 0;
-    pDescribeAllocation->Rotation = D3DDDI_ROTATION_IDENTITY;
+    pDescribeAllocation->Rotation = (D3DDDI_ROTATION)A->Rotation;
     TRACE_FEW("DSAL", ((ULONG64)A->Info.Surf.Width << 32) | A->Info.Surf.Height, A->Info.Format);
     return STATUS_SUCCESS;
 }
@@ -1958,6 +2565,8 @@ static NTSTATUS APIENTRY W64CreateContext(IN_CONST_HANDLE hDevice, INOUT_PDXGKAR
     C->Reserved = 0;
     C->Device = D;
     C->Dev = D->Dev;
+    C->CmdBuf = NULL;
+    C->CmdSize = 0;
 
     Ci = &pCreateContext->ContextInfo;
     RtlZeroMemory(Ci, sizeof(*Ci));
@@ -2034,6 +2643,152 @@ static W64_DMA_PRIV *DmaPriv(PVOID PrivData, UINT PrivSize, PVOID pDmaBuffer, UI
     return Priv;
 }
 
+/* append a SYNC packet for slot Slot/Id to the DMA buffer being written (room checked by the caller) */
+static VOID EmitSync(W64_DMA_PRIV *Priv, PVOID *pDmaBuffer, ULONG Slot, ULONG Id)
+{
+    W64_PKT_SYNC *Pkt = (W64_PKT_SYNC *)*pDmaBuffer;
+
+    RtlZeroMemory(Pkt, sizeof(*Pkt));
+    Pkt->Hdr.Magic = W64_MAGIC_PACKET;
+    Pkt->Hdr.Op = W64_OP_SYNC;
+    Pkt->Hdr.Size = sizeof(*Pkt);
+    Pkt->Slot = Slot;
+    Pkt->Id = Id;
+    *pDmaBuffer = (PUCHAR)*pDmaBuffer + sizeof(*Pkt);
+    Priv->Cursor += sizeof(*Pkt);
+}
+
+/* overwrite the first dword of the UMD's command buffer (a header we must never answer twice) */
+static VOID UmCmdConsume(PUCHAR Cmd)
+{
+    ULONG Zero = 0;
+
+    __try {
+        ProbeForWrite(Cmd, sizeof(Zero), sizeof(UCHAR));
+        RtlCopyMemory(Cmd, &Zero, sizeof(Zero));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        NOTHING;
+    }
+}
+
+/*
+ * The UMD's redirected blt: its command buffer holds {PRST, 0x20, start event, finish event, present data}. Answer
+ * with the rectangles in the present data and PRAK, and emit a SYNC: the UMD copies on the CPU once the timeline
+ * reaches us, and the timeline goes on once it has. Returns STATUS_SUCCESS (done), STATUS_GRAPHICS_INSUFFICIENT_DMA_
+ * BUFFER (start a new buffer), or anything else: not answered, do the blt in the kernel (the UMD then drops its copy).
+ */
+static NTSTATUS UmPresent(W64_FULL *F, W64_CONTEXT *C, DXGKARG_PRESENT *p, W64_DMA_PRIV *Priv)
+{
+    W64_UM_PRESENT_HDR Hdr;
+    W64_UM_PRESENT_DATA *Data;
+    PUCHAR Cmd;
+    PVOID Rects = NULL;
+    SIZE_T RectBytes = 0;
+    ULONG CmdSize, DataSize = 0, Count, Slot = 0, Id = 0, Ack[2], Line;
+    NTSTATUS Status;
+
+    Cmd = UmCmdBuf(C, &CmdSize);
+    if (Cmd == NULL || CmdSize < sizeof(Hdr)) {
+        return STATUS_NOT_FOUND;
+    }
+    __try {
+        ProbeForRead(Cmd, sizeof(Hdr), sizeof(UCHAR));
+        RtlCopyMemory(&Hdr, Cmd, sizeof(Hdr));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return STATUS_NOT_FOUND;
+    }
+    if (Hdr.Magic != W64_UM_PRESENT || Hdr.Size != W64_UM_PRESENT_SIZE) {
+        return STATUS_NOT_FOUND;
+    }
+    if (p->DmaSize < sizeof(W64_PKT_SYNC)) {
+        if (Priv->Cursor != 0) {
+            return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;       /* header left for the next buffer */
+        }
+        Line = __LINE__;
+        goto NotAnswered;
+    }
+
+    /* from here on the header is consumed whatever happens: a stale one must never be answered later */
+    Count = p->SubRectCnt;
+    Data = (W64_UM_PRESENT_DATA *)(ULONG_PTR)Hdr.PresentData;
+    if (Count > W64_UM_MAX_RECTS || Data == NULL) {
+        Line = __LINE__;
+        goto NotAnswered;
+    }
+    __try {
+        ProbeForWrite(Data, W64_UM_PDATA_MIN, sizeof(UCHAR));
+        DataSize = *(volatile ULONG *)Data;          /* the UMD stores the size it has room for */
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        DataSize = 0;
+    }
+    if (DataSize < W64_UM_PDATA_MIN || DataSize > PAGE_SIZE) {
+        Line = __LINE__;
+        goto NotAnswered;
+    }
+    if (Count > W64_UM_PDATA_INLINE) {
+        /* more than fit inline: in the process's own memory, which the UMD releases */
+        RectBytes = (SIZE_T)Count * sizeof(RECT);
+        Status = ZwAllocateVirtualMemory(ZwCurrentProcess(), &Rects, 0, &RectBytes, MEM_COMMIT | MEM_RESERVE,
+                                         PAGE_READWRITE);
+        if (!NT_SUCCESS(Status)) {
+            Rects = NULL;
+            Line = __LINE__;
+            goto NotAnswered;
+        }
+    }
+    Status = SyncCreate(F, C->Device, Hdr.StartEvent, Hdr.FinishEvent, &Slot, &Id);
+    if (!NT_SUCCESS(Status)) {
+        Line = __LINE__;
+        goto NotAnswered;
+    }
+    Status = STATUS_SUCCESS;
+    __try {
+        RECT *To = (Count > W64_UM_PDATA_INLINE) ? (RECT *)Rects : Data->Inline;
+
+        if (DataSize >= W64_UM_PDATA_FULL) {
+            ULONG Extra[2];
+            ProbeForWrite(Data, W64_UM_PDATA_FULL, sizeof(UCHAR));
+            Extra[0] = p->Flags.Value;
+            Extra[1] = p->Color;
+            RtlCopyMemory((PUCHAR)Data + W64_UM_PDATA_MIN, Extra, sizeof(Extra));
+        }
+        Data->SrcRect = p->SrcRect;
+        Data->DstRect = p->DstRect;
+        Data->NumRects = Count;
+        if (Count != 0) {
+            RtlCopyMemory(To, p->pDstSubRects, (SIZE_T)Count * sizeof(RECT));
+        }
+        Data->Rects = (ULONG64)(ULONG_PTR)To;
+        Ack[0] = W64_UM_PRESENT_ACK;
+        Ack[1] = DataSize >= W64_UM_PDATA_FULL ? DataSize : W64_UM_PDATA_MIN;
+        ProbeForWrite(Cmd, sizeof(Ack), sizeof(UCHAR));
+        RtlCopyMemory(Cmd, Ack, sizeof(Ack));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Status = (NTSTATUS)GetExceptionCode();
+    }
+    if (!NT_SUCCESS(Status)) {
+        W64_SYNC S;
+        if (SyncTake(F, Slot, Id, &S)) {
+            SyncRelease(&S, FALSE);
+        }
+        Line = __LINE__;
+        goto NotAnswered;
+    }
+    EmitSync(Priv, &p->pDmaBuffer, Slot, Id);
+    InterlockedIncrement(&F->Cnt.UmPresent);
+    TRACE_FEW("UPRS", Count, ((ULONG64)Slot << 32) | (ULONG)Status);
+    return STATUS_SUCCESS;
+
+NotAnswered:
+    if (Rects != NULL) {
+        RectBytes = 0;
+        (VOID)ZwFreeVirtualMemory(ZwCurrentProcess(), &Rects, &RectBytes, MEM_RELEASE);
+    }
+    UmCmdConsume(Cmd);
+    TRACE_FEW("UPRN", DataSize, Line);
+    return STATUS_NOT_FOUND;
+}
+
 static NTSTATUS APIENTRY W64Present(IN_CONST_HANDLE hContext, INOUT_PDXGKARG_PRESENT pPresent)
 {
     W64_CONTEXT *C = (W64_CONTEXT *)hContext;
@@ -2068,17 +2823,24 @@ static NTSTATUS APIENTRY W64Present(IN_CONST_HANDLE hContext, INOUT_PDXGKARG_PRE
         TRACE_FEW("PRSX", STATUS_INVALID_PARAMETER, __LINE__);
         return STATUS_INVALID_PARAMETER;
     }
+    Priv = DmaPriv(p->pDmaBufferPrivateData, p->DmaBufferPrivateDataSize, p->pDmaBuffer, p->DmaSize, 0, FALSE);
+    if (Priv == NULL) {
+        TRACE_FEW("PRSX", p->DmaBufferPrivateDataSize, __LINE__);
+        return STATUS_INVALID_PARAMETER;
+    }
+    /* a redirected blt of the UMD: it copies itself, ordered on our timeline */
+    if (Blt && p->MultipassOffset == 0) {
+        NTSTATUS Status = UmPresent(F, C, p, Priv);
+        if (Status == STATUS_SUCCESS || Status == STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER) {
+            return Status;
+        }
+    }
     Dst = AllocFromListEntry(p->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation);
     if (Blt) {
         Src = AllocFromListEntry(p->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation);
     }
     if (Dst == NULL || (Blt && Src == NULL)) {
         TRACE_FEW("PRSX", ((ULONG64)(Src != NULL) << 1) | (Dst != NULL), __LINE__);
-        return STATUS_INVALID_PARAMETER;
-    }
-    Priv = DmaPriv(p->pDmaBufferPrivateData, p->DmaBufferPrivateDataSize, p->pDmaBuffer, p->DmaSize, 0, FALSE);
-    if (Priv == NULL) {
-        TRACE_FEW("PRSX", p->DmaBufferPrivateDataSize, __LINE__);
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -2409,6 +3171,8 @@ static VOID DrainQueue(W64_FULL *F)
 {
     KIRQL OldIrql;
 
+    /* a SYNC wait in progress gives up at its next slice instead of holding the reset */
+    InterlockedExchange(&F->AbortWait, 1);
     ExAcquireFastMutex(&F->ExecMutex);
     KeAcquireSpinLock(&F->QueueLock, &OldIrql);
     F->Count = 0;
@@ -2416,6 +3180,10 @@ static VOID DrainQueue(W64_FULL *F)
     F->PreemptPending = FALSE;
     InterlockedExchange(&F->LastCompleted, F->LastSubmitted);
     KeReleaseSpinLock(&F->QueueLock, OldIrql);
+    /* what was dropped never runs: let the UMD's waiting work go on */
+    SyncDrop(F, NULL);
+    F->Stalled = NULL;
+    InterlockedExchange(&F->AbortWait, 0);
     ExReleaseFastMutex(&F->ExecMutex);
     InterlockedIncrement(&F->Cnt.Reset);
 }
@@ -2494,19 +3262,261 @@ static NTSTATUS APIENTRY W64ResetEngine(IN_CONST_HANDLE hAdapter, INOUT_PDXGKARG
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS APIENTRY W64Escape(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_ESCAPE pEscape)
+/* a command buffer address and size from the UMD: inside its user space, writable; IRQL PASSIVE, its process */
+static BOOLEAN UmBufferOk(ULONG64 Address, ULONG Size)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
-    TRACE_FEW("ESCP", pEscape != NULL ? pEscape->PrivateDriverDataSize : 0, pEscape != NULL ? pEscape->Flags.Value : 0);
-    return STATUS_NOT_SUPPORTED;
+    if (Address == 0 || Size < W64_UM_CMDBUF_MIN || Size > W64_UM_CMDBUF_MAX ||
+        Address + Size < Address || Address + Size > (ULONG64)MM_USER_PROBE_ADDRESS) {
+        return FALSE;
+    }
+    __try {
+        ProbeForWrite((PVOID)(ULONG_PTR)Address, Size, sizeof(UCHAR));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return FALSE;
+    }
+    return TRUE;
 }
 
-/* no user-mode driver, so no command buffer can be ours: refuse without touching anything */
+/* escape 0: {code, +8 UMD cookie, +10 command buffer, +18 size, +30 flags}; we answer +1C = 1, +20 = 0 */
+static NTSTATUS EscRegister(const DXGKARG_ESCAPE *p, UCHAR *Buf)
+{
+    W64_DEVICE *D = (W64_DEVICE *)p->hDevice;
+    ULONG64 Address;
+    ULONG Size, Flags, One = 1, Zero = 0;
+
+    if (D == NULL || D->Magic != W64_MAGIC_DEVICE || D->Process != PsGetCurrentProcess()) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    RtlCopyMemory(&Address, Buf + 0x10, sizeof(Address));
+    RtlCopyMemory(&Size, Buf + 0x18, sizeof(Size));
+    RtlCopyMemory(&Flags, Buf + 0x30, sizeof(Flags));
+    if (!UmBufferOk(Address, Size)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    D->CmdSize = Size;
+    D->UmFlags = Flags;
+    D->CmdBuf = (PUCHAR)(ULONG_PTR)Address;
+    RtlCopyMemory(Buf + 0x1C, &One, sizeof(One));
+    RtlCopyMemory(Buf + 0x20, &Zero, sizeof(Zero));
+    return STATUS_SUCCESS;
+}
+
+/* escape 4: {code, +8 UMD cookie, +10 command buffer, +18 size} for one context */
+static NTSTATUS EscRegisterContext(const DXGKARG_ESCAPE *p, const UCHAR *Buf)
+{
+    W64_CONTEXT *C = (W64_CONTEXT *)p->hContext;
+    ULONG64 Address;
+    ULONG Size;
+
+    if (C == NULL || C->Magic != W64_MAGIC_CONTEXT || C->Device == NULL || C->Device->Magic != W64_MAGIC_DEVICE ||
+        C->Device->Process != PsGetCurrentProcess()) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    RtlCopyMemory(&Address, Buf + 0x10, sizeof(Address));
+    RtlCopyMemory(&Size, Buf + 0x18, sizeof(Size));
+    if (!UmBufferOk(Address, Size)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    C->CmdSize = Size;
+    C->CmdBuf = (PUCHAR)(ULONG_PTR)Address;
+    return STATUS_SUCCESS;
+}
+
+/*
+ * The UMD's escapes (PROTOCOL.md section 2). The data is worked on in a local copy; it is copied back only on
+ * success, and through probing if dxgkrnl ever handed us a user address.
+ */
+static NTSTATUS APIENTRY W64Escape(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_ESCAPE pEscape)
+{
+    PWOA64_DISPLAY Dev = (PWOA64_DISPLAY)hAdapter;
+    const DXGKARG_ESCAPE *p = pEscape;
+    UCHAR Buf[W64_ESC_REGISTER_SIZE];
+    ULONG Code = 0, Size;
+    BOOLEAN User;
+    NTSTATUS Status;
+
+    if (p == NULL || Dev->Full == NULL || p->pPrivateDriverData == NULL || p->PrivateDriverDataSize < sizeof(ULONG)) {
+        TRACE_FEW("ESCP", p != NULL ? p->PrivateDriverDataSize : 0, p != NULL ? p->Flags.Value : 0);
+        return STATUS_INVALID_PARAMETER;
+    }
+    Size = p->PrivateDriverDataSize;
+    User = (ULONG_PTR)p->pPrivateDriverData < (ULONG_PTR)MmSystemRangeStart;
+    RtlZeroMemory(Buf, sizeof(Buf));
+    __try {
+        if (User) {
+            ProbeForWrite(p->pPrivateDriverData, Size, sizeof(UCHAR));
+        }
+        RtlCopyMemory(Buf, p->pPrivateDriverData, min(Size, (ULONG)sizeof(Buf)));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        TRACE_FEW("ESCP", Size, __LINE__);
+        return STATUS_INVALID_PARAMETER;
+    }
+    RtlCopyMemory(&Code, Buf, sizeof(Code));
+
+    switch (Code) {
+    case W64_ESC_REGISTER:
+        if (Size == W64_ESC_REGISTER_SIZE && p->hDevice != NULL) {
+            Status = EscRegister(p, Buf);
+            TRACE_FEW("ESC0", *(ULONG64 *)(Buf + 0x10), ((ULONG64)*(ULONG *)(Buf + 0x18) << 32) | (ULONG)Status);
+        } else {
+            /* the UMD's keep-alive while it waits for a start event: failing it lets the UMD go on by itself */
+            Status = STATUS_INVALID_PARAMETER;
+            TRACE_ONCE("ESCK", Size, p->hDevice != NULL);
+        }
+        break;
+    case W64_ESC_NODE:
+        if (Size == W64_ESC_NODE_SIZE) {
+            ULONG NodeAffinity[2] = { 0, 1 };       /* our only node, engine 0 */
+            RtlCopyMemory(Buf + 8, NodeAffinity, sizeof(NodeAffinity));
+            Status = STATUS_SUCCESS;
+        } else {
+            Status = STATUS_INVALID_PARAMETER;
+        }
+        TRACE_FEW("ESC1", Size, Status);
+        break;
+    case W64_ESC_REVISION:
+        if (Size == W64_ESC_REVISION_SIZE) {
+            ULONG Revision = W64_UM_REVISION;
+            RtlCopyMemory(Buf + 4, &Revision, sizeof(Revision));
+            Status = STATUS_SUCCESS;
+        } else {
+            Status = STATUS_INVALID_PARAMETER;
+        }
+        TRACE_FEW("ESC3", Size, Status);
+        break;
+    case W64_ESC_CTX_REGISTER:
+        if (Size == W64_ESC_CTX_SIZE && p->hContext != NULL) {
+            Status = EscRegisterContext(p, Buf);
+        } else {
+            Status = STATUS_INVALID_PARAMETER;
+        }
+        TRACE_FEW("ESC4", *(ULONG64 *)(Buf + 0x10), ((ULONG64)*(ULONG *)(Buf + 0x18) << 32) | (ULONG)Status);
+        break;
+    case 5:
+    case 6:
+    case 7:
+        /* the WDDM2 protocol (virtual DMA buffers): we offer only 1.3 */
+        Status = STATUS_NOT_SUPPORTED;
+        TRACE_ONCE("ESCW", Code, Size);
+        break;
+    default:
+        Status = STATUS_NOT_SUPPORTED;
+        if (FirstSighting(gEscSeen, ARRAYSIZE(gEscSeen), (LONG)(Code + 1))) {
+            TRACE("ESCU", Code, ((ULONG64)Size << 32) | p->Flags.Value);
+        }
+        break;
+    }
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+    __try {
+        RtlCopyMemory(p->pPrivateDriverData, Buf, min(Size, (ULONG)sizeof(Buf)));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    InterlockedIncrement(&Dev->Full->Cnt.Escape);
+    return STATUS_SUCCESS;
+}
+
+/*
+ * The UMD's Render: one command in its command buffer (a user address of this process). SYNC becomes a SYNC packet
+ * and is acknowledged in place; OPFE (flip events of a kernel shared primary) has nothing to give here.
+ */
 static NTSTATUS APIENTRY W64Render(IN_CONST_HANDLE hContext, INOUT_PDXGKARG_RENDER pRender)
 {
-    UNREFERENCED_PARAMETER(hContext);
-    TRACE_FEW("REND", pRender != NULL ? pRender->CommandLength : 0, pRender != NULL ? pRender->DmaSize : 0);
-    return STATUS_INVALID_PARAMETER;
+    W64_CONTEXT *C = (W64_CONTEXT *)hContext;
+    DXGKARG_RENDER *p = pRender;
+    W64_DEVICE *D;
+    W64_FULL *F;
+    W64_DMA_PRIV *Priv;
+    PUCHAR Cmd;
+    ULONG Head[2], Ack[2], Slot = 0, Id = 0;
+    ULONG64 Events[2];
+    NTSTATUS Status;
+
+    if (p == NULL || C == NULL || C->Magic != W64_MAGIC_CONTEXT || C->Dev->Full == NULL || C->Device == NULL ||
+        C->Device->Magic != W64_MAGIC_DEVICE) {
+        TRACE_FEW("RNDX", STATUS_INVALID_PARAMETER, __LINE__);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (p->CommandLength == 0) {
+        return STATUS_SUCCESS;
+    }
+    F = C->Dev->Full;
+    D = C->Device;
+    Cmd = (PUCHAR)p->pCommand;
+    if (D->Process != PsGetCurrentProcess() || Cmd == NULL || p->CommandLength < sizeof(Head)) {
+        TRACE_FEW("RNDX", p->CommandLength, __LINE__);
+        return STATUS_INVALID_PARAMETER;
+    }
+    __try {
+        ProbeForRead(Cmd, sizeof(Head), sizeof(UCHAR));
+        RtlCopyMemory(Head, Cmd, sizeof(Head));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        TRACE_FEW("RNDX", Cmd, __LINE__);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if (Head[0] == W64_UM_FLIP_EVENTS) {
+        /* only kernel shared primaries have flip events (PROTOCOL.md 5): no reply, as for any other allocation */
+        Status = (Head[1] == W64_UM_SYNC_SIZE && p->CommandLength >= W64_UM_SYNC_SIZE) ? STATUS_SUCCESS :
+                 STATUS_INVALID_PARAMETER;
+        TRACE_FEW("ROPF", p->AllocationListSize != 0 && p->pAllocationList != NULL ?
+                  p->pAllocationList[0].hDeviceSpecificAllocation : NULL, Status);
+        return Status;
+    }
+    if (Head[0] != W64_UM_SYNC) {
+        if (FirstSighting(gRndSeen, ARRAYSIZE(gRndSeen), Head[0] != 0 ? (LONG)Head[0] : 1)) {
+            TRACE("RNDU", Head[0], p->CommandLength);
+        }
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    /* SYNC: {SYNC, 0x18, start event (may be 0), finish event} */
+    if (Head[1] != W64_UM_SYNC_SIZE || p->CommandLength < W64_UM_SYNC_SIZE) {
+        TRACE_FEW("RNDX", Head[1], __LINE__);
+        return STATUS_INVALID_PARAMETER;
+    }
+    Priv = DmaPriv(p->pDmaBufferPrivateData, p->DmaBufferPrivateDataSize, p->pDmaBuffer, p->DmaSize, 0, FALSE);
+    if (Priv == NULL) {
+        TRACE_FEW("RNDX", p->DmaBufferPrivateDataSize, __LINE__);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (p->DmaSize < sizeof(W64_PKT_SYNC)) {
+        return Priv->Cursor != 0 ? STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER : STATUS_INVALID_PARAMETER;
+    }
+    __try {
+        ProbeForRead(Cmd, W64_UM_SYNC_SIZE, sizeof(UCHAR));
+        RtlCopyMemory(Events, Cmd + sizeof(Head), sizeof(Events));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        TRACE_FEW("RNDX", Cmd, __LINE__);
+        return STATUS_INVALID_PARAMETER;
+    }
+    Status = SyncCreate(F, D, Events[0], Events[1], &Slot, &Id);
+    if (NT_SUCCESS(Status)) {
+        /* the acknowledgement the UMD checks before it schedules the work that sets the finish event */
+        Ack[0] = W64_UM_SYNC_ACK;
+        Ack[1] = 8;
+        __try {
+            ProbeForWrite(Cmd, sizeof(Ack), sizeof(UCHAR));
+            RtlCopyMemory(Cmd, Ack, sizeof(Ack));
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Status = STATUS_INVALID_PARAMETER;
+        }
+        if (!NT_SUCCESS(Status)) {
+            W64_SYNC S;
+            if (SyncTake(F, Slot, Id, &S)) {
+                SyncRelease(&S, FALSE);
+            }
+        }
+    }
+    TRACE_FEW("RSYN", ((Events[0] != 0) << 1) | (Events[1] != 0), ((ULONG64)Slot << 32) | (ULONG)Status);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+    EmitSync(Priv, &p->pDmaBuffer, Slot, Id);
+    InterlockedIncrement(&F->Cnt.Render);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS APIENTRY W64RenderKm(IN_CONST_HANDLE hContext, INOUT_PDXGKARG_RENDER pRender)
