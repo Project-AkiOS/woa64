@@ -1341,7 +1341,12 @@ static NTSTATUS GpuJob(PDEVICE_CONTEXT Ctx, const W64GPU_COMPUTE *Job, const UCH
     for (i = 0; i < 0x100 / 4; i++) {
         D[i] = 0;
     }
-    D[0] = 8 | 1 << 4;                              /* shader program: type shader, stage compute */
+    D[0] = 8 | 1 << 4;                              /* shader program: type shader, stage compute ... */
+    if (Job->WorkRegisters != 0 && Job->WorkRegisters <= 32) {
+        D[0] |= 2u << 30;                           /* ... register allocation: 32 a thread (0: 64) */
+    }
+    D[1] = Job->Preload;                            /* preloaded registers r48..r63 (r110: without it a shader
+                                                     * reading its invocation id in r60 stored anywhere and hung) */
     D[2] = (ULONG)CODE_VA;
     D[3] = (ULONG)(CODE_VA >> 32);
     D[0x40 / 4 + 1] = 31;                           /* local storage: no workgroup memory */
@@ -1532,7 +1537,7 @@ VOID GpuIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLength, size_t InLen
                 J->PushQwords > W64GPU_PUSH_MOST || J->InBytes > W64GPU_DATA_MOST || J->OutBytes > W64GPU_DATA_MOST ||
                 J->Groups[0] == 0 || J->Groups[1] == 0 || J->Groups[2] == 0 || J->Groups[0] > W64GPU_GROUPS_MOST ||
                 J->Groups[1] > W64GPU_GROUPS_MOST || J->Groups[2] > W64GPU_GROUPS_MOST || J->TimeoutMs == 0 ||
-                J->TimeoutMs > 5000 ||
+                J->TimeoutMs > 5000 || J->Preload > 0xffff || J->WorkRegisters > 64 ||
                 InLength < sizeof(*J) + J->ShaderBytes + J->PushQwords * 8ULL + J->InBytes ||
                 OutLength < sizeof(W64GPU_RESULT) + (ULONG64)J->OutBytes) {
                 Status = STATUS_INVALID_PARAMETER;
@@ -1555,10 +1560,10 @@ VOID GpuIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLength, size_t InLen
                     Status = GpuJob(Ctx, &Copy, Shader, Push, (UCHAR *)(Push + Copy.PushQwords),
                                     (UCHAR *)OutBuf + sizeof(W64GPU_RESULT), (W64GPU_RESULT *)OutBuf);
                     if (WdfRequestGetRequestorMode(Request) == UserMode) {
-                        /* a user-mode client's job: counted, the first two traced (process, status, time, word 0) */
+                        /* a user-mode client's job: counted, the first six traced (process, status, time, word 0) */
                         const W64GPU_RESULT *R = (const W64GPU_RESULT *)OutBuf;
 
-                        if (Ctx->UserJobs++ < 2) {
+                        if (Ctx->UserJobs++ < 6) {
                             TRACE("GIOU", PACK((ULONG)(ULONG_PTR)PsGetCurrentProcessId(), Status | R->Status),
                                   PACK(R->Microseconds, Copy.OutBytes >= 4 ? *(const ULONG *)(R + 1) : 0));
                         }

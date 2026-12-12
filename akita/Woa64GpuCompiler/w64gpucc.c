@@ -142,9 +142,10 @@ w64gpucc_disassemble(FILE *fp, const void *code, size_t size)
    disassemble_valhall(fp, code, size, false);
 }
 
-/* *(uint32_t *)push[0..1] = 0x600DF00D, one invocation per 1x1x1 workgroup. */
+/* kind 0: *(uint32_t *)push[0..1] = value. kind 1: ((uint32_t *)push[0..1])[x] = x * x + value, x the invocation's
+ * global id along the first axis. One invocation per 1x1x1 workgroup. */
 static nir_shader *
-build_test_shader(uint64_t gpu_id)
+build_test_shader(uint64_t gpu_id, unsigned kind, uint32_t value)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, w64gpucc_nir_options(gpu_id, MESA_SHADER_COMPUTE),
                                                   "w64gpucc_selftest");
@@ -153,7 +154,13 @@ build_test_shader(uint64_t gpu_id)
    b.shader->info.workgroup_size[2] = 1;
 
    nir_def *addr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0), .base = 0, .range = 0);
-   nir_store_global(&b, nir_imm_int(&b, 0x600DF00D), addr, .write_mask = 0x1, .align_mul = 4);
+   if (kind == 0) {
+      nir_store_global(&b, nir_imm_int(&b, value), addr, .write_mask = 0x1, .align_mul = 4);
+   } else {
+      nir_def *x = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *at = nir_iadd(&b, addr, nir_ishl_imm(&b, nir_u2u64(&b, x), 2));
+      nir_store_global(&b, nir_iadd_imm(&b, nir_imul(&b, x, x), value), at, .write_mask = 0x1, .align_mul = 4);
+   }
    return b.shader;
 }
 
@@ -162,6 +169,14 @@ static const uint8_t reference[32] = {
    0x80, 0x00, 0x00, 0x00, 0x00, 0xc2, 0x91, 0x00, 0x81, 0x00, 0x00, 0x00, 0x00, 0xc3, 0x91, 0x00,
    0xc0, 0x0d, 0xf0, 0x0d, 0x60, 0xc0, 0x10, 0x01, 0x42, 0x00, 0x00, 0x18, 0x02, 0x40, 0x61, 0x78,
 };
+
+int
+w64gpucc_test_shader(unsigned kind, uint32_t value, struct w64gpucc_result *out)
+{
+   const uint64_t gpu_id = W64GPUCC_GPU_ID_G715;
+
+   return w64gpucc_compile_nir(build_test_shader(gpu_id, kind, value), gpu_id, 2, out);
+}
 
 int
 w64gpucc_selftest(FILE *log)
@@ -173,7 +188,7 @@ w64gpucc_selftest(FILE *log)
    if (w64gpucc_init())
       return 1;
 
-   if (w64gpucc_compile_nir(build_test_shader(gpu_id), gpu_id, 2, &res)) {
+   if (w64gpucc_compile_nir(build_test_shader(gpu_id, 0, 0x600DF00D), gpu_id, 2, &res)) {
       fprintf(log, "FAIL: compilation failed\n");
       w64gpucc_finish();
       return 1;
@@ -215,8 +230,19 @@ w64gpucc_selftest(FILE *log)
    }
 
    int ok = code > 0 && res.size % 8 == 0 && res.info.fau_count >= 2 && has_imm;
-   fprintf(log, "%s\n", ok ? "PASS" : "FAIL");
    w64gpucc_free(&res);
+
+   /* the second test shader (a store per invocation, indexed by its global id) */
+   if (w64gpucc_test_shader(1, 0x1000, &res)) {
+      fprintf(log, "FAIL: the indexed shader did not compile\n");
+      ok = 0;
+   } else {
+      fprintf(log, "indexed shader: %zu bytes, preload 0x%llx, fau %u/%u\n", res.size,
+              (unsigned long long)res.info.preload, res.info.fau_reserved, res.info.fau_count);
+      w64gpucc_disassemble(log, res.code, res.size);
+      w64gpucc_free(&res);
+   }
+   fprintf(log, "%s\n", ok ? "PASS" : "FAIL");
    w64gpucc_finish();
    return ok ? 0 : 1;
 }

@@ -75,6 +75,11 @@ const void *w64gpucc_nir_options(uint64_t gpu_id, unsigned stage);
 /* Mesa's Valhall disassembler. */
 void w64gpucc_disassemble(FILE *fp, const void *code, size_t size);
 
+/* Test shaders (compute, one invocation per 1x1x1 workgroup; FAU words 0-1 hold a 64-bit address A):
+ * kind 0: *(uint32_t *)A = value; kind 1: ((uint32_t *)A)[x] = x * x + value, x the global invocation id's first
+ * component. Call between w64gpucc_init and w64gpucc_finish. Returns 0 on success (out as w64gpucc_compile_nir). */
+int w64gpucc_test_shader(unsigned kind, uint32_t value, struct w64gpucc_result *out);
+
 /* The self-test: builds a compute shader that stores 0x600DF00D at the 64-bit address in FAU words 0-1, compiles it
  * for the G715, dumps and disassembles it to log. Returns 0 if it compiled. */
 int w64gpucc_selftest(FILE *log);

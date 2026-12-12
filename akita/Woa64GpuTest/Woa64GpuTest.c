@@ -1,77 +1,31 @@
 /*
  * Woa64GpuTest: a user-mode client of \\.\Woa64Gpu, for test images. A service of its own process (LocalSystem,
- * started at boot by the service control manager): it waits for the kept GPU, asks for its INFO, runs the driver's
- * small compute shader a few times through IOCTL_W64GPU_COMPUTE and writes what came back to
- * C:\Data\Users\Public\Documents\Woa64Gpu.log (Device Portal's file API reads it from PublicDocuments). Then it stops.
- *
- * No C runtime: ntdll for files and the device, the service API for the three calls a service must make.
+ * started at boot by the service control manager): it waits for the kept GPU, then compiles test shaders here, on the
+ * phone, with Woa64GpuCompiler (w64gpucc) and runs them through IOCTL_W64GPU_COMPUTE:
+ *   1. a store of a constant chosen at run time (so the code cannot have come from anywhere else);
+ *   2. a store per invocation indexed by its global id, x * x + a constant, over 16 and then 256 workgroups;
+ *   3. the driver's own hand-assembled shader.
+ * What came back goes to C:\Data\Users\Public\Documents\Woa64Gpu.log (Device Portal's file API reads PublicDocuments).
+ * Then it stops.
  *
  * SPDX-License-Identifier: BSD-2-Clause-Patent
  */
 #include <windows.h>
+#include <winsvc.h>
 #include <winternl.h>
 #include <winioctl.h>
-#include "..\Woa64Gpu\w64gpu.h"
+#include <stdio.h>
+#include <string.h>
+#include "w64gpucc.h"
+#include "w64gpu.h"
 
-NTSYSAPI NTSTATUS NTAPI NtWriteFile(HANDLE, HANDLE, PVOID, PVOID, PIO_STATUS_BLOCK, PVOID, ULONG, PLARGE_INTEGER, PULONG);
 NTSYSAPI NTSTATUS NTAPI NtDelayExecution(BOOLEAN, PLARGE_INTEGER);
-NTSYSAPI NTSTATUS NTAPI NtTerminateProcess(HANDLE, NTSTATUS);
-
-#pragma function(memset)
-void *memset(void *Dst, int Value, size_t Count)
-{
-    unsigned char *D = (unsigned char *)Dst;
-
-    while (Count--) {
-        *D++ = (unsigned char)Value;
-    }
-    return Dst;
-}
 
 static SERVICE_STATUS_HANDLE gService;
-static HANDLE gLog;
+static FILE *gLog;
 static WCHAR gName[] = L"Woa64GpuTest";
-
-static HANDLE Open(const WCHAR *Path, ACCESS_MASK Access, ULONG Disposition, NTSTATUS *Status)
-{
-    UNICODE_STRING Name;
-    OBJECT_ATTRIBUTES Oa;
-    IO_STATUS_BLOCK Io;
-    HANDLE File = NULL;
-
-    RtlInitUnicodeString(&Name, Path);
-    InitializeObjectAttributes(&Oa, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
-    *Status = NtCreateFile(&File, Access | SYNCHRONIZE, &Oa, &Io, NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
-                           Disposition, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
-    return NT_SUCCESS(*Status) ? File : NULL;
-}
-
-/* a line: the text, then each value in hexadecimal */
-static void Say(const char *Text, ULONG Count, const ULONG64 *Values)
-{
-    char Line[200];
-    ULONG N = 0, i;
-    int Shift;
-    IO_STATUS_BLOCK Io;
-
-    if (gLog == NULL) {
-        return;
-    }
-    while (*Text != 0 && N < 100) {
-        Line[N++] = *Text++;
-    }
-    for (i = 0; i < Count && N < sizeof(Line) - 20; i++) {
-        Line[N++] = ' ';
-        for (Shift = 60; Shift > 0 && ((Values[i] >> Shift) & 15) == 0; Shift -= 4) {
-        }
-        for (; Shift >= 0; Shift -= 4) {
-            Line[N++] = "0123456789abcdef"[(Values[i] >> Shift) & 15];
-        }
-    }
-    Line[N++] = '\r';
-    Line[N++] = '\n';
-    (void)NtWriteFile(gLog, NULL, NULL, NULL, &Io, Line, N, NULL, NULL);
-}
+static UCHAR gIn[sizeof(W64GPU_COMPUTE) + W64GPU_SHADER_MOST + 8];
+static UCHAR gOut[sizeof(W64GPU_RESULT) + 4096];
 
 static void SleepMs(ULONG Ms)
 {
@@ -93,10 +47,46 @@ static void Report(DWORD State)
 
 static DWORD WINAPI Control(DWORD Code, DWORD Type, LPVOID Data, LPVOID Context)
 {
-    UNREFERENCED_PARAMETER(Type);
-    UNREFERENCED_PARAMETER(Data);
-    UNREFERENCED_PARAMETER(Context);
+    (void)Type;
+    (void)Data;
+    (void)Context;
     return Code == SERVICE_CONTROL_INTERROGATE ? NO_ERROR : ERROR_CALL_NOT_IMPLEMENTED;
+}
+
+/* a job: Code over Groups x 1 x 1 workgroups on a buffer of OutBytes (zeroed); the buffer's words in gOut after the
+ * result. TRUE if the job ran. */
+static BOOL Job(HANDLE Gpu, const char *What, const void *Code, ULONG CodeBytes, const struct w64gpucc_info *Info,
+                ULONG Groups, ULONG OutBytes)
+{
+    W64GPU_COMPUTE *J = (W64GPU_COMPUTE *)gIn;
+    W64GPU_RESULT *R = (W64GPU_RESULT *)gOut;
+    IO_STATUS_BLOCK Io;
+    NTSTATUS Status;
+
+    if (CodeBytes > W64GPU_SHADER_MOST || OutBytes > sizeof(gOut) - sizeof(*R)) {
+        fprintf(gLog, "%s: too big (%lu bytes of code)\n", What, CodeBytes);
+        return FALSE;
+    }
+    memset(gIn, 0, sizeof(gIn));
+    memset(gOut, 0, sizeof(gOut));
+    J->Version = W64GPU_VERSION;
+    J->ShaderBytes = CodeBytes;
+    J->InBytes = 8;
+    J->OutBytes = OutBytes;
+    J->Groups[0] = Groups;
+    J->Groups[1] = 1;
+    J->Groups[2] = 1;
+    J->TimeoutMs = 1000;
+    if (Info != NULL) {
+        J->Preload = (ULONG)(Info->preload >> 48);
+        J->WorkRegisters = Info->work_reg_count;
+    }
+    memcpy(J + 1, Code, CodeBytes);
+    Status = NtDeviceIoControlFile(Gpu, NULL, NULL, NULL, &Io, IOCTL_W64GPU_COMPUTE, gIn,
+                                   sizeof(*J) + CodeBytes + 8, gOut, sizeof(*R) + OutBytes);
+    fprintf(gLog, "%s: %lu bytes of code, preload %lx, %lu groups: status %08lx, job %08lx, %lu us, word 0 %08lx\n", What, CodeBytes,
+            J->Preload, Groups, (ULONG)Status, (ULONG)R->Status, R->Microseconds, *(ULONG *)(R + 1));
+    return NT_SUCCESS(Status) && R->Status == 0;
 }
 
 static void Test(void)
@@ -106,31 +96,30 @@ static void Test(void)
         0x80, 0x00, 0x00, 0x00, 0x00, 0xc2, 0x91, 0x00, 0x81, 0x00, 0x00, 0x00, 0x00, 0xc3, 0x91, 0x00,
         0xc0, 0x0d, 0xf0, 0x0d, 0x60, 0xc0, 0x10, 0x01, 0x42, 0x00, 0x00, 0x18, 0x02, 0x40, 0x61, 0x78,
     };
-    /* the same shader as Woa64GpuCompiler (Mesa's compiler) makes it from NIR: the store takes its address straight
-     * from push constant 0. Odd runs use it. */
-    static const UCHAR Compiled[16] = {
-        0xc0, 0x0d, 0xf0, 0x0d, 0x60, 0xc0, 0x10, 0x01, 0x80, 0x00, 0x00, 0x18, 0x02, 0x40, 0x61, 0x78,
-    };
-    UCHAR In[sizeof(W64GPU_COMPUTE) + sizeof(Shader) + 8];
-    UCHAR Out[sizeof(W64GPU_RESULT) + 16];
-    W64GPU_COMPUTE *J = (W64GPU_COMPUTE *)In;
-    W64GPU_RESULT *R = (W64GPU_RESULT *)Out;
+    const ULONG *Words = (const ULONG *)(gOut + sizeof(W64GPU_RESULT));
+    struct w64gpucc_result Res;
     W64GPU_INFO Info;
     IO_STATUS_BLOCK Io;
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES Oa;
+    LARGE_INTEGER T0, T1, Freq;
     NTSTATUS Status = 0;
     HANDLE Gpu = NULL;
-    ULONG64 V[4];
-    ULONG Try, Run, Good = 0, i;
-    const UCHAR *Code;
+    ULONG Try, Value, i, Bad, Passed = 0, Groups;
 
     memset(&Info, 0, sizeof(Info));
+    RtlInitUnicodeString(&Name, L"\\??\\Woa64Gpu");
+    InitializeObjectAttributes(&Oa, &Name, OBJ_CASE_INSENSITIVE, NULL, NULL);
     /* the driver's run takes its time after boot (the firmware is read from Android's vendor partition) */
     for (Try = 0; Try < 90; Try++) {
         if (Gpu == NULL) {
-            Gpu = Open(L"\\??\\Woa64Gpu", GENERIC_READ | GENERIC_WRITE, FILE_OPEN, &Status);
+            Status = NtCreateFile(&Gpu, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, &Oa, &Io, NULL, 0, 0, FILE_OPEN,
+                                  FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+            if (!NT_SUCCESS(Status)) {
+                Gpu = NULL;
+            }
         }
         if (Gpu != NULL) {
-            memset(&Info, 0, sizeof(Info));
             Status = NtDeviceIoControlFile(Gpu, NULL, NULL, NULL, &Io, IOCTL_W64GPU_INFO, NULL, 0, &Info, sizeof(Info));
             if (NT_SUCCESS(Status) && Info.Ready) {
                 break;
@@ -138,75 +127,101 @@ static void Test(void)
         }
         SleepMs(2000);
     }
-    V[0] = Try;
-    V[1] = (ULONG)Status;
-    V[2] = Gpu != NULL;
-    Say("open: tries, status, opened", 3, V);
+    fprintf(gLog, "open: %lu tries, status %08lx, gpu id %08lx, glb %08lx, jobs %lu, restarts %lu\n", Try, (ULONG)Status,
+            Info.GpuId, Info.GlbVersion, Info.Jobs, Info.Restarts);
     if (Gpu == NULL || !NT_SUCCESS(Status) || !Info.Ready) {
         return;
     }
-    V[0] = Info.GpuId;
-    V[1] = Info.GlbVersion;
-    V[2] = Info.Jobs;
-    V[3] = Info.Restarts;
-    Say("info: gpu id, glb version, jobs, restarts", 4, V);
-    for (Run = 0; Run < 8; Run++) {
-        memset(In, 0, sizeof(In));
-        memset(Out, 0, sizeof(Out));
-        J->Version = W64GPU_VERSION;
-        Code = (Run & 1) ? Compiled : Shader;
-        J->ShaderBytes = (Run & 1) ? sizeof(Compiled) : sizeof(Shader);
-        J->InBytes = 8;
-        J->OutBytes = 16;
-        J->Groups[0] = 1u << (Run % 4);
-        J->Groups[1] = 1;
-        J->Groups[2] = 1;
-        J->TimeoutMs = 1000;
-        for (i = 0; i < J->ShaderBytes; i++) {
-            In[sizeof(*J) + i] = Code[i];
-        }
-        for (i = 0; i < 8; i++) {
-            In[sizeof(*J) + J->ShaderBytes + i] = 0x55;
-        }
-        Status = NtDeviceIoControlFile(Gpu, NULL, NULL, NULL, &Io, IOCTL_W64GPU_COMPUTE, In,
-                                       sizeof(*J) + J->ShaderBytes + 8, Out, sizeof(Out));
-        V[0] = (ULONG)Status;
-        V[1] = (ULONG)R->Status;
-        V[2] = R->Microseconds;
-        V[3] = *(ULONG *)(Out + sizeof(*R));
-        Say("job: status, job status, microseconds, word", 4, V);
-        Good += NT_SUCCESS(Status) && R->Status == 0 && V[3] == 0x600df00d;
+    QueryPerformanceFrequency(&Freq);
+    QueryPerformanceCounter(&T0);
+    Value = 0xc0de0000u | (T0.LowPart & 0xffff);    /* (a constant no shader built elsewhere could hold) */
+    if (w64gpucc_init() != 0) {
+        fprintf(gLog, "w64gpucc_init failed\n");
+        NtClose(Gpu);
+        return;
     }
-    V[0] = Good;
-    V[1] = Run;
-    Say("done: good jobs, of", 2, V);
+
+    /* 1: a constant store, compiled here */
+    QueryPerformanceCounter(&T0);
+    i = (ULONG)w64gpucc_test_shader(0, Value, &Res);
+    QueryPerformanceCounter(&T1);
+    fprintf(gLog, "compile 1: result %lu, %lu us\n", i, (ULONG)((T1.QuadPart - T0.QuadPart) * 1000000 / Freq.QuadPart));
+    if (i == 0) {
+        w64gpucc_disassemble(gLog, Res.code, Res.size);
+        if (Job(Gpu, "job 1 (constant)", Res.code, (ULONG)Res.size, &Res.info, 1, 16) && Words[0] == Value) {
+            Passed |= 1;
+        }
+        fprintf(gLog, "  expected %08lx\n", Value);
+        w64gpucc_free(&Res);
+    }
+
+    /* 2: a store per invocation, compiled here: 16 and 256 workgroups */
+    QueryPerformanceCounter(&T0);
+    i = (ULONG)w64gpucc_test_shader(1, Value, &Res);
+    QueryPerformanceCounter(&T1);
+    fprintf(gLog, "compile 2: result %lu, %lu us\n", i, (ULONG)((T1.QuadPart - T0.QuadPart) * 1000000 / Freq.QuadPart));
+    if (i == 0) {
+        w64gpucc_disassemble(gLog, Res.code, Res.size);
+        for (Groups = 16; Groups <= 256; Groups *= 16) {
+            Bad = Groups;
+            if (Job(Gpu, "job 2 (indexed)", Res.code, (ULONG)Res.size, &Res.info, Groups, Groups * 4)) {
+                for (Bad = 0, i = 0; i < Groups; i++) {
+                    Bad += Words[i] != i * i + Value;
+                }
+            }
+            fprintf(gLog, "  %lu of %lu words wrong; words 1..3 %08lx %08lx %08lx\n", Bad, Groups, Words[1], Words[2],
+                    Words[3]);
+            if (Bad == 0) {
+                Passed |= Groups == 16 ? 2 : 4;
+            }
+        }
+        w64gpucc_free(&Res);
+    }
+    w64gpucc_finish();
+
+    /* 3: the hand-assembled shader */
+    if (Job(Gpu, "job 3 (hand-assembled)", Shader, sizeof(Shader), NULL, 1, 16) && Words[0] == 0x600df00d) {
+        Passed |= 8;
+    }
+    fprintf(gLog, "passed: %lx of f\n", Passed);
+
+    /* the verdict where the monitor's trace has it too: a last job whose word is 0x7e570000 | Passed (the driver
+     * traces a user-mode job's first word) */
+    if (w64gpucc_init() == 0) {
+        if (w64gpucc_test_shader(0, 0x7e570000u | Passed, &Res) == 0) {
+            (void)Job(Gpu, "verdict", Res.code, (ULONG)Res.size, &Res.info, 1, 16);
+            w64gpucc_free(&Res);
+        }
+        w64gpucc_finish();
+    }
     NtClose(Gpu);
 }
 
 static VOID WINAPI ServiceMain(DWORD Argc, LPWSTR *Argv)
 {
-    NTSTATUS Status;
-
-    UNREFERENCED_PARAMETER(Argc);
-    UNREFERENCED_PARAMETER(Argv);
+    (void)Argc;
+    (void)Argv;
     gService = RegisterServiceCtrlHandlerExW(gName, Control, NULL);
     if (gService == NULL) {
         return;
     }
     Report(SERVICE_RUNNING);
-    gLog = Open(L"\\??\\C:\\Data\\Users\\Public\\Documents\\Woa64Gpu.log", FILE_GENERIC_WRITE, FILE_OVERWRITE_IF, &Status);
-    Say("Woa64GpuTest", 0, NULL);
-    Test();
+    gLog = fopen("C:\\Data\\Users\\Public\\Documents\\Woa64Gpu.log", "w");
+    if (gLog == NULL) {
+        gLog = fopen("NUL", "w");
+    }
     if (gLog != NULL) {
-        NtClose(gLog);
+        fprintf(gLog, "Woa64GpuTest\n");
+        Test();
+        fclose(gLog);
     }
     Report(SERVICE_STOPPED);
 }
 
-void Start(void)
+int main(void)
 {
     static SERVICE_TABLE_ENTRYW Table[] = { { gName, ServiceMain }, { NULL, NULL } };
 
     (void)StartServiceCtrlDispatcherW(Table);
-    (void)NtTerminateProcess((HANDLE)(LONG_PTR)-1, 0);
+    return 0;
 }

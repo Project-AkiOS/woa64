@@ -20,7 +20,7 @@
 #define IOCTL_W64GPU_INFO       CTL_CODE(W64GPU_DEVICE_TYPE, 0x800, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define IOCTL_W64GPU_COMPUTE    CTL_CODE(W64GPU_DEVICE_TYPE, 0x801, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 
-#define W64GPU_VERSION          1u
+#define W64GPU_VERSION          2u
 #define W64GPU_SHADER_MOST      0x4000u         /* bytes of code */
 #define W64GPU_PUSH_MOST        15u             /* the caller's push constants (64-bit) after the buffer's address */
 #define W64GPU_DATA_MOST        0x10000u        /* the data buffer */
@@ -41,6 +41,9 @@ typedef struct _W64GPU_COMPUTE {
     ULONG ShaderBytes, PushQwords, InBytes, OutBytes;
     ULONG Groups[3];
     ULONG TimeoutMs;            /* 1..5000 */
+    ULONG Preload;              /* the registers r48..r63 the shader wants preloaded, bit n for r(48 + n): the
+                                 * compiler's preload mask >> 48 (r60..r62: the global invocation id) */
+    ULONG WorkRegisters;        /* registers the shader uses: 32 or fewer, or up to 64 (0: 64) */
 } W64GPU_COMPUTE;
 
 typedef struct _W64GPU_RESULT {
