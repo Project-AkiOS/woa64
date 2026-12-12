@@ -328,7 +328,8 @@ static void FauFill(ULONG *Fau, const struct w64gpucc_info *Info)
     }
 }
 
-static ULONG TestDraw(OBJECT_ATTRIBUTES *Oa, ULONG TilerFeatures)
+static ULONG TestDraw(OBJECT_ATTRIBUTES *Oa, ULONG TilerFeatures, ULONG ChunkBytes, ULONG Chunks, ULONG Vertices,
+                      ULONG Passes, ULONG Bit)
 {
     static const float Colour[4] = { 1.0f, 0.5f, 0.25f, 1.0f };
     const ULONG Clear = 0xff402010;                     /* R 0x10, G 0x20, B 0x40, A 0xff */
@@ -342,7 +343,7 @@ static ULONG TestDraw(OBJECT_ATTRIBUTES *Oa, ULONG TilerFeatures)
     IO_STATUS_BLOCK Io;
     HANDLE Gpu = NULL;
     NTSTATUS S[5];
-    ULONG Passed = 0, N = 0, i, Inside = 0, Outside = 0, Other = 0, Levels = (TilerFeatures >> 8) & 0xf;
+    ULONG Passed = 0, N = 0, i, Inside = 0, Outside = 0, Other = 0, Levels = (TilerFeatures >> 8) & 0xf, Pass, Good = 0;
     ULONG *W, VsFau, FsFau;
     ULONG64 *Cmd, Dv;
     const ULONG *Pixels;
@@ -372,8 +373,8 @@ static ULONG TestDraw(OBJECT_ATTRIBUTES *Oa, ULONG TilerFeatures)
         S[3] = Ioctl(Gpu, IOCTL_W64GPU_BO_CREATE, &Make, sizeof(Make), &T, sizeof(T));
         memset(&HeapMake, 0, sizeof(HeapMake));
         HeapMake.Version = W64GPU_VERSION;
-        HeapMake.ChunkBytes = 0x200000;
-        HeapMake.Chunks = 2;
+        HeapMake.ChunkBytes = ChunkBytes;
+        HeapMake.Chunks = Chunks;
         S[4] = Ioctl(Gpu, IOCTL_W64GPU_HEAP, &HeapMake, sizeof(HeapMake), &Heap, sizeof(Heap));
     } else {
         Gpu = NULL;
@@ -390,7 +391,6 @@ static ULONG TestDraw(OBJECT_ATTRIBUTES *Oa, ULONG TilerFeatures)
     Dv = D.GpuVa;
     memcpy((UCHAR *)(ULONG_PTR)X.UserVa, Vs.code, Vs.size);
     memcpy((UCHAR *)(ULONG_PTR)X.UserVa + X_FRAG, Fs.code, Fs.size);
-    memset((void *)(ULONG_PTR)T.UserVa, 0x55, DRAW_SIZE * DRAW_SIZE * 4);  /* (neither colour: a pixel never written) */
 
     /* the tiler heap descriptor: a buffer of type tiler heap, the chunk's size, the head chunk, past its header, its end */
     W = (ULONG *)(Dp + D_HEAP);
@@ -399,12 +399,6 @@ static ULONG TestDraw(OBJECT_ATTRIBUTES *Oa, ULONG TilerFeatures)
     *(ULONG64 *)&W[2] = Heap.FirstChunkVa;
     *(ULONG64 *)&W[4] = Heap.FirstChunkVa + 64;
     *(ULONG64 *)&W[6] = Heap.FirstChunkVa + Heap.ChunkBytes;
-    /* the tiler context */
-    W = (ULONG *)(Dp + D_TILER);
-    W[2] = HierarchyMask(Levels) | 1u << 17 | 1u << 18;     /* sample test off, first provoking vertex */
-    W[3] = (DRAW_SIZE - 1) | (DRAW_SIZE - 1) << 16;
-    *(ULONG64 *)&W[6] = Dv + D_HEAP;
-    *(ULONG64 *)&W[8] = (Dv + D_GEOMETRY) | (0x10000 >> 12);
     /* the sample positions: the pixel's centre */
     W = (ULONG *)(Dp + D_SAMPLES);
     W[0] = 0x00800080;
@@ -477,7 +471,7 @@ static ULONG TestDraw(OBJECT_ATTRIBUTES *Oa, ULONG TilerFeatures)
     Cmd[N++] = MOVE48(20, Dv + D_SPD_FRAG);
     Cmd[N++] = MOVE48(24, Dv + D_TLS);
     Cmd[N++] = MOVE32(32, 0);                               /* global attribute offset */
-    Cmd[N++] = MOVE32(33, 3);                               /* three vertices */
+    Cmd[N++] = MOVE32(33, Vertices);                        /* the vertices: every three one triangle */
     Cmd[N++] = MOVE32(34, 1);                               /* one instance */
     Cmd[N++] = MOVE32(35, 0);
     Cmd[N++] = MOVE32(36, 0);
@@ -521,6 +515,16 @@ static ULONG TestDraw(OBJECT_ATTRIBUTES *Oa, ULONG TilerFeatures)
     Cmd[N++] = 11ULL << 56 | 70ULL << 40 | 72ULL << 32 | 1; /* FINISH_FRAGMENT */
     Cmd[N++] = WAIT_ALL;
 
+  for (Pass = 0; Pass < Passes; Pass++) {
+    /* each pass: the tiler context afresh, the picture neither colour (a pixel never written shows) */
+    Inside = Outside = Other = 0;
+    memset((void *)(ULONG_PTR)T.UserVa, 0x55, DRAW_SIZE * DRAW_SIZE * 4);
+    W = (ULONG *)(Dp + D_TILER);
+    memset(W, 0, 0x80);
+    W[2] = HierarchyMask(Levels) | 1u << 17 | 1u << 18;     /* sample test off, first provoking vertex */
+    W[3] = (DRAW_SIZE - 1) | (DRAW_SIZE - 1) << 16;
+    *(ULONG64 *)&W[6] = Dv + D_HEAP;
+    *(ULONG64 *)&W[8] = (Dv + D_GEOMETRY) | (0x10000 >> 12);
     memset(&Submit, 0, sizeof(Submit));
     memset(&R, 0, sizeof(R));
     Submit.Version = W64GPU_VERSION;
@@ -528,14 +532,13 @@ static ULONG TestDraw(OBJECT_ATTRIBUTES *Oa, ULONG TilerFeatures)
     Submit.StreamBytes = N * 8;
     Submit.TimeoutMs = 2000;
     S[0] = Ioctl(Gpu, IOCTL_W64GPU_SUBMIT, &Submit, sizeof(Submit), &R, sizeof(R));
+    if (Pass == 0 || R.Status != 0)
     fprintf(gLog, "draw: submit %lu instructions: status %08lx, job %08lx, %lu us, fault %08lx at %llx, extract %lu\n", N,
             (ULONG)S[0], (ULONG)R.Status, R.Microseconds, R.Fault, R.FaultAddress, R.Extract);
     W = (ULONG *)(Dp + D_TILER);
+    if (Pass == 0)
     fprintf(gLog, "draw: tiler context after: polygon list %08lx%08lx, completed top %08lx%08lx bottom %08lx%08lx\n",
             W[1], W[0], W[11], W[10], W[13], W[12]);
-    if (NT_SUCCESS(S[0]) && R.Status == 0) {
-        Passed |= 0x100;
-    }
     /* the picture: every pixel the clear colour or the shader's (1, 0.5, 0.25, 1 -> ff 80 40 ff, the middle one
      * 7f or 80); the triangle (64,192) (192,192) (128,64) covers 8192 pixels */
     Pixels = (const ULONG *)(ULONG_PTR)T.UserVa;
@@ -550,11 +553,18 @@ static ULONG TestDraw(OBJECT_ATTRIBUTES *Oa, ULONG TilerFeatures)
             Other++;
         }
     }
-    fprintf(gLog, "draw: %lu pixels the triangle's, %lu the clear colour, %lu neither; corner %08lx, centre %08lx, "
-            "(128,70) %08lx, (128,60) %08lx, (70,190) %08lx, (60,190) %08lx\n", Inside, Outside, Other, Pixels[0],
+    fprintf(gLog, "draw: pass %lu, %lu us: %lu pixels the triangle's, %lu the clear colour, %lu neither\n", Pass,
+            R.Microseconds, Inside, Outside, Other);
+    if (NT_SUCCESS(S[0]) && R.Status == 0 && Other == 0 && Inside > 7900 && Inside < 8500 && Pixels[0] == Clear &&
+        Pixels[128 * DRAW_SIZE + 128] != Clear) {
+        Good++;
+    }
+    if (Pass == 0)
+    fprintf(gLog, "draw: corner %08lx, centre %08lx, "
+            "(128,70) %08lx, (128,60) %08lx, (70,190) %08lx, (60,190) %08lx\n", Pixels[0],
             Pixels[128 * DRAW_SIZE + 128], Pixels[70 * DRAW_SIZE + 128], Pixels[60 * DRAW_SIZE + 128],
             Pixels[190 * DRAW_SIZE + 70], Pixels[190 * DRAW_SIZE + 60]);
-    for (i = 32; i < DRAW_SIZE; i += 16) {
+    for (i = 32; i < DRAW_SIZE && Pass == 0 && Vertices == 3; i += 16) {
         /* a row every 16: where the triangle's pixels begin and how many there are */
         ULONG X0 = DRAW_SIZE, Count = 0, Xi;
 
@@ -570,9 +580,11 @@ static ULONG TestDraw(OBJECT_ATTRIBUTES *Oa, ULONG TilerFeatures)
             fprintf(gLog, "  row %lu: %lu pixels from x %lu\n", i, Count, X0);
         }
     }
-    if (Other == 0 && Inside > 7900 && Inside < 8500 && Pixels[0] == Clear &&
-        Pixels[128 * DRAW_SIZE + 128] != Clear) {
-        Passed |= 0x200;
+  }
+    fprintf(gLog, "draw: %lu of %lu passes right (%lu vertices, heap %lu x %lu)\n", Good, Passes, Vertices, Chunks,
+            ChunkBytes);
+    if (Good == Passes) {
+        Passed = Bit;
     }
 Done:
     w64gpucc_free(&Vs);
@@ -672,14 +684,22 @@ static void Test(void)
         w64gpucc_free(&Res);
     }
     Passed |= TestClients(&Oa, Value);
-    Passed |= TestDraw(&Oa, Info.TilerFeatures);
+    Passed |= TestDraw(&Oa, Info.TilerFeatures, 0x200000, 2, 3, 8, 0x300);         /* one triangle, eight passes */
+    Passed |= TestDraw(&Oa, Info.TilerFeatures, 0x20000, 1, 3 * 20000, 2, 0x400);  /* 20000 of them, a small heap */
+    {
+        W64GPU_INFO After;
+
+        memset(&After, 0, sizeof(After));
+        (void)Ioctl(Gpu, IOCTL_W64GPU_INFO, NULL, 0, &After, sizeof(After));
+        fprintf(gLog, "heap chunks given during passes: %lu; restarts %lu\n", After.HeapGrows, After.Restarts);
+    }
     w64gpucc_finish();
 
     /* 3: the hand-assembled shader (the driver's own regions again, after the clients') */
     if (Job(Gpu, "job 3 (hand-assembled)", Shader, sizeof(Shader), NULL, 1, 16) && Words[0] == 0x600df00d) {
         Passed |= 8;
     }
-    fprintf(gLog, "passed: %lx of 3ff\n", Passed);
+    fprintf(gLog, "passed: %lx of 7ff\n", Passed);
 
     /* the verdict where the monitor's trace has it too: a last job whose word is 0x7e570000 | Passed (the driver
      * traces a user-mode job's first word) */

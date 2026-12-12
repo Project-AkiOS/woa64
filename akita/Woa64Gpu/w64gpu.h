@@ -16,8 +16,9 @@
  *   IOCTL_W64GPU_HEAP      in:  W64GPU_HEAP_CREATE; out: W64GPU_HEAP. The client's tiler heap (one): a zeroed context
  *                               page the firmware keeps its state in and chunks in a list (each chunk's first word
  *                               the next one's address | its size >> 12, the last 0), in the client's address space
- *                               but not in its process. It lives until the handle closes; it is not grown yet (a
- *                               pass that runs out of chunks ends as a timeout).
+ *                               but not in its process. It lives until the handle closes. A pass that runs
+ *                               out of chunks is given one more, up to W64GPU_HEAP_CHUNKS_MOST (then it ends as a
+ *                               timeout).
  *
  * The first interface, kept (a job in the driver's own regions, copied in and out):
  *
@@ -42,7 +43,7 @@
 
 #define IOCTL_W64GPU_HEAP       CTL_CODE(W64GPU_DEVICE_TYPE, 0x805, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 
-#define W64GPU_VERSION          5u
+#define W64GPU_VERSION          6u
 #define W64GPU_HEAP_CHUNKS_MOST 16u
 #define W64GPU_CLIENT_VA        0x100000000ULL  /* a client's buffer objects are at and above this GPU address */
 #define W64GPU_BO_MOST          0x1000000u      /* bytes of one buffer object */
@@ -63,6 +64,8 @@ typedef struct _W64GPU_INFO {
     ULONG Jobs;                 /* given so far */
     ULONG Restarts;             /* the GPU brought up again after a job that did not finish */
     ULONG TilerFeatures;        /* the TILER_FEATURES register (bits 8-11: hierarchy levels) */
+    ULONG HeapGrows;            /* chunks given to tiler heaps that ran out during a pass */
+    ULONG Reserved;
 } W64GPU_INFO;
 
 typedef struct _W64GPU_COMPUTE {

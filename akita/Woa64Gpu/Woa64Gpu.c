@@ -453,6 +453,12 @@ static UCHAR ProbeIn(PDEVICE_CONTEXT Ctx, ULONG64 Lowest, ULONG64 Highest)
 #define CS_STATUS_CMD_PTR_LO    0x40
 #define CS_STATUS_WAIT          0x48
 #define CS_STATUS_BLOCKED       0x60
+#define CS_HEAP_START           0x20            /* (input) a chunk for a heap that ran out: address | size >> 12 */
+#define CS_HEAP_END             0x28
+#define CS_HEAP_ADDRESS         0xd0            /* (output) the heap context that ran out */
+#define CS_EVENT_TILER_OOM      (1u << 26)      /* CS_REQ ^ CS_ACK */
+#define CS_EVENT_FAULT          (1u << 30)
+#define CS_EVENT_FATAL          (1u << 31)
 #define CS_FAULT                0x80
 #define CS_FATAL                0x84
 #define CS_STATE_START          1
@@ -1341,7 +1347,7 @@ typedef struct _GPU_CLIENT {
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(GPU_CLIENT, GetClient)
 
 static PGPU_CLIENT gBound;          /* whose tables AS1 has (NULL: the driver's own, gLevel1) */
-static ULONG gClients, gBos, gBinds, gSubmits;
+static ULONG gClients, gBos, gBinds, gSubmits, gHeapGrows, gMmuNoFault;
 
 static ULONG64 *ClientTable(PGPU_CLIENT C)
 {
@@ -1578,6 +1584,26 @@ static NTSTATUS HeapCreate(PDEVICE_CONTEXT Ctx, PGPU_CLIENT C, const W64GPU_HEAP
     return STATUS_SUCCESS;
 }
 
+/* a chunk more for a client's heap: its address | size >> 12 for the firmware, or 0. Ctx->Lock held, the client bound. */
+static ULONG64 HeapGrow(PDEVICE_CONTEXT Ctx, PGPU_CLIENT C)
+{
+    W64GPU_BO_CREATE Make;
+    W64GPU_BO Bo;
+
+    if (C->Heap.Chunks == 0 || C->Heap.Chunks >= W64GPU_HEAP_CHUNKS_MOST) {
+        return 0;
+    }
+    RtlZeroMemory(&Make, sizeof(Make));
+    Make.Bytes = C->Heap.ChunkBytes;
+    Make.Flags = BO_KERNEL;
+    if (!NT_SUCCESS(BoCreate(Ctx, C, &Make, &Bo))) {    /* (zeroed pages: the header's next is 0) */
+        return 0;
+    }
+    C->Heap.Chunks++;
+    (void)ClientBind(Ctx, C, TRUE);                     /* (the new pages' table entries seen) */
+    return (Bo.GpuVa & ~0xfffULL) | (C->Heap.ChunkBytes >> 12);
+}
+
 /* a buffer object gone from the GPU's view (its entries cleared, the MMU's walks dropped if the client is the bound
  * one) and from the caller's, its pages given back. Ctx->Lock held; in the process that made it. */
 static VOID BoFree(PDEVICE_CONTEXT Ctx, PGPU_CLIENT C, GPU_BO *B)
@@ -1637,6 +1663,7 @@ VOID GpuFileCleanup(WDFFILEOBJECT File)
  */
 static VOID GpuRestart(PDEVICE_CONTEXT Ctx);
 static BOOLEAN GpuStream(PDEVICE_CONTEXT Ctx, ULONG64 *Cmd, ULONG N, ULONG Seq, ULONG TimeoutMs, W64GPU_RESULT *Result);
+static ULONG64 HeapGrow(PDEVICE_CONTEXT Ctx, struct _GPU_CLIENT *C);
 
 static NTSTATUS GpuJob(PDEVICE_CONTEXT Ctx, const W64GPU_COMPUTE *Job, const UCHAR *Shader, const ULONG64 *Push,
                        const UCHAR *In, UCHAR *Out, W64GPU_RESULT *Result)
@@ -1766,7 +1793,7 @@ static BOOLEAN GpuStream(PDEVICE_CONTEXT Ctx, ULONG64 *Cmd, ULONG N, ULONG Seq, 
 {
     volatile ULONG *SeqWord = gTarget + SEQ_OFF / 4;
     LARGE_INTEGER Freq, T0, T1;
-    ULONG i, Mmu = 0, Fatal = 0, FaultWas = gUserOut[CS_FAULT / 4];
+    ULONG i, Mmu = 0, Fatal = 0, Events;
 
     SeqWord[0] = SeqWord[1] = SeqWord[2] = SeqWord[3] = 0;     /* the sync object: a 64-bit number, an error word */
     Wr(Ctx, MMU_IRQ_CLEAR, 0xffffffff);
@@ -1814,9 +1841,55 @@ static BOOLEAN GpuStream(PDEVICE_CONTEXT Ctx, ULONG64 *Cmd, ULONG N, ULONG Seq, 
         /* the job's address space faulted (page fault: bit 1; bus fault: bit 17 -- AS1's), or its stream stopped
          * with a fatal error: it will not finish */
         Mmu = Rd(Ctx, MMU_IRQ_RAWSTAT) & 0x00020002;
-        Fatal = gUserOut[CS_FATAL / 4];
+        if (Mmu != 0 && (Rd(Ctx, AS1 + AS_FAULTSTATUS) & 0xff) == 0) {
+            /* (r115: the bit came up with no fault recorded, 0.3 ms after a heap chunk was mapped and the address
+             * space programmed again under the running pass: not a fault -- cleared, the wait goes on) */
+            if (gMmuNoFault++ < 4) {
+                TRACE("GMNF", PACK(Seq, Mmu), Rd64(Ctx, AS1 + AS_FAULTADDRESS));
+            }
+            Wr(Ctx, MMU_IRQ_CLEAR, Mmu);
+            Mmu = 0;
+        }
+        Events = gCsIn[CS_REQ / 4] ^ gCsOut[CS_ACK / 4];
+        Fatal = (Events & CS_EVENT_FATAL) ? gCsOut[CS_FATAL / 4] | 0x80000000 : 0;
         if (Mmu != 0 || Fatal != 0) {
             break;
+        }
+        if (Events & CS_EVENT_FAULT) {
+            /* a fault the stream goes on after: noted in the result, acknowledged */
+            Result->Fault = gCsOut[CS_FAULT / 4];
+            gCsIn[CS_REQ / 4] = (gCsIn[CS_REQ / 4] & ~CS_EVENT_FAULT) | (gCsOut[CS_ACK / 4] & CS_EVENT_FAULT);
+            gCsgIn[CSG_DB_REQ / 4] = gCsgOut[CSG_DB_ACK / 4] ^ 1u;
+            gGlbIn[GLB_DB_REQ / 4] = gGlbOut[GLB_DB_ACK / 4] ^ 1u;
+            RingDoorbell(gDoorbell);
+        }
+        if (Events & CS_EVENT_TILER_OOM) {
+            /* the pass's tiler heap ran out and the queue waits: a chunk more for the bound client's heap (AkIOS'
+             * tiler_oom, after Linux's panthor), told in the queue's input block; the doorbell request toggled
+             * from the firmware's ACK as it is now. With none to give the queue is left waiting (the timeout) */
+            ULONG64 HeapVa = gCsOut[CS_HEAP_ADDRESS / 4] | (ULONG64)gCsOut[CS_HEAP_ADDRESS / 4 + 1] << 32;
+            ULONG64 Chunk = gBound != NULL && gBound->Heap.ContextVa == HeapVa ? HeapGrow(Ctx, gBound) : 0;
+
+            if (gHeapGrows < 4 || Chunk == 0) {
+                TRACE("GHPG", HeapVa, Chunk);
+            }
+            if (Chunk != 0) {
+                gHeapGrows++;
+                gCsIn[CS_HEAP_START / 4] = (ULONG)Chunk;
+                gCsIn[CS_HEAP_START / 4 + 1] = (ULONG)(Chunk >> 32);
+                gCsIn[CS_HEAP_END / 4] = (ULONG)Chunk;
+                gCsIn[CS_HEAP_END / 4 + 1] = (ULONG)(Chunk >> 32);
+                gCsIn[CS_REQ / 4] = (gCsIn[CS_REQ / 4] & ~CS_EVENT_TILER_OOM) | (gCsOut[CS_ACK / 4] & CS_EVENT_TILER_OOM);
+                __dsb(_ARM64_BARRIER_SY);
+                (void)FlushGpu(Ctx);
+                gCsgIn[CSG_DB_REQ / 4] = gCsgOut[CSG_DB_ACK / 4] ^ 1u;
+                gCsgIn[CSG_IRQ_ACK / 4] = gCsgOut[CSG_IRQ_REQ / 4];
+                gGlbIn[GLB_DB_REQ / 4] = gGlbOut[GLB_DB_ACK / 4] ^ 1u;
+                RingDoorbell(gDoorbell);
+                RingDoorbell(gUserDoorbell);
+            } else {
+                TimeoutMs = TimeoutMs > 50 ? 50 : TimeoutMs;    /* (nothing more will come of it) */
+            }
         }
         if ((ULONG64)(T1.QuadPart - T0.QuadPart) * 1000 / (ULONG64)Freq.QuadPart >= TimeoutMs) {
             break;
@@ -1851,8 +1924,8 @@ static BOOLEAN GpuStream(PDEVICE_CONTEXT Ctx, ULONG64 *Cmd, ULONG N, ULONG Seq, 
             TRACE("GJMF", PACK(Seq, Result->Fault), Result->FaultAddress);
         } else if (Fatal != 0) {
             Result->Status = STATUS_ILLEGAL_INSTRUCTION;
-            Result->Fault = Fatal;
-            TRACE("GJFT", PACK(Seq, Fatal), PACK(gUserOut[CS_FAULT / 4], Result->Extract));
+            Result->Fault = Fatal & 0x7fffffff;
+            TRACE("GJFT", PACK(Seq, Fatal), PACK(gCsOut[CS_FAULT / 4], Result->Extract));
         } else {
             Result->Status = STATUS_IO_TIMEOUT;
             TRACE("GJTO", PACK(Seq, Result->Extract), PACK(gRingUsed, *SeqWord));
@@ -1860,9 +1933,6 @@ static BOOLEAN GpuStream(PDEVICE_CONTEXT Ctx, ULONG64 *Cmd, ULONG N, ULONG Seq, 
         }
         GpuRestart(Ctx);
         return FALSE;
-    }
-    if (gUserOut[CS_FAULT / 4] != FaultWas) {
-        Result->Fault = gUserOut[CS_FAULT / 4];
     }
     return TRUE;
 }
@@ -1888,6 +1958,7 @@ VOID GpuIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLength, size_t InLen
             if (Ctx->Kept) {
                 I->GpuId = Rd(Ctx, GPU_ID);
                 I->TilerFeatures = Rd(Ctx, 0x0c);
+                I->HeapGrows = gHeapGrows;
                 I->CsfId = Rd(Ctx, CSF_ID);
                 I->GlbVersion = gIface[GLB_VERSION_W];
                 I->ShaderPresent = Rd64(Ctx, SHADER_PRESENT);

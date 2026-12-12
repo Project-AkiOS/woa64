@@ -245,7 +245,7 @@ w64gpucc_test_draw(unsigned size, const float rgba[4], struct w64gpucc_result *v
    b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, w64gpucc_nir_options(gpu_id, MESA_SHADER_VERTEX),
                                       "w64gpucc_draw_vs");
    {
-      nir_def *id = nir_load_vertex_id(&b);
+      nir_def *id = nir_umod_imm(&b, nir_load_vertex_id(&b), 3);    /* (every three vertices the same triangle) */
       nir_def *x = nir_bcsel(&b, nir_ieq_imm(&b, id, 0), nir_imm_float(&b, -0.5f),
                              nir_bcsel(&b, nir_ieq_imm(&b, id, 1), nir_imm_float(&b, 0.5f), nir_imm_float(&b, 0.0f)));
       nir_def *y = nir_bcsel(&b, nir_ieq_imm(&b, id, 2), nir_imm_float(&b, 0.5f), nir_imm_float(&b, -0.5f));

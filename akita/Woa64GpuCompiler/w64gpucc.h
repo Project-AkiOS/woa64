@@ -86,7 +86,7 @@ void w64gpucc_disassemble(FILE *fp, const void *code, size_t size);
 int w64gpucc_test_shader(unsigned kind, uint32_t value, struct w64gpucc_result *out);
 
 /* A draw's test shaders for a size x size target (the viewport is compiled in, y down in memory): a vertex shader
- * placing vertices 0..2 at (-0.5,-0.5) (0.5,-0.5) (0,0.5) with no inputs, a fragment shader storing rgba to colour
+ * placing vertex n at (-0.5,-0.5) (0.5,-0.5) (0,0.5) for n mod 3 = 0, 1, 2, with no inputs, a fragment shader storing rgba to colour
  * output 0. No reserved FAU words: info.fau[0..fau_count) are constants for each stage's FAU buffer. Between
  * w64gpucc_init and w64gpucc_finish; 0 on success. */
 int w64gpucc_test_draw(unsigned size, const float rgba[4], struct w64gpucc_result *vs, struct w64gpucc_result *fs);
