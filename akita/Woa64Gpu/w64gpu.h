@@ -5,6 +5,17 @@
  * only a ring, a code region, a descriptor page and a data buffer: a caller's shader runs there and sees nothing else
  * of the GPU (the firmware's own memory is in address space 0).
  *
+ * Every open handle is a client with a GPU address space of its own above W64GPU_CLIENT_VA (the driver's ring and
+ * sync object are below it, shared): buffer objects are made in it and mapped into the caller's process, and a job is
+ * a command stream the caller wrote into one of them (it sets up its own resources, scoreboards and registers; the
+ * driver calls it from its ring, then flushes the GPU's caches and counts the job done). Closing the handle frees all.
+ *
+ *   IOCTL_W64GPU_BO_CREATE in:  W64GPU_BO_CREATE; out: W64GPU_BO (zeroed pages, write-combined for the caller)
+ *   IOCTL_W64GPU_BO_FREE   in:  W64GPU_BO_FREE
+ *   IOCTL_W64GPU_SUBMIT    in:  W64GPU_SUBMIT; out: W64GPU_RESULT
+ *
+ * The first interface, kept (a job in the driver's own regions, copied in and out):
+ *
  *   IOCTL_W64GPU_INFO      out: W64GPU_INFO
  *   IOCTL_W64GPU_COMPUTE   in:  W64GPU_COMPUTE, then ShaderBytes of Valhall code, then PushQwords push constants, then
  *                               InBytes for the data buffer; out: W64GPU_RESULT, then OutBytes of the data buffer after
@@ -20,7 +31,17 @@
 #define IOCTL_W64GPU_INFO       CTL_CODE(W64GPU_DEVICE_TYPE, 0x800, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define IOCTL_W64GPU_COMPUTE    CTL_CODE(W64GPU_DEVICE_TYPE, 0x801, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 
-#define W64GPU_VERSION          2u
+#define IOCTL_W64GPU_BO_CREATE  CTL_CODE(W64GPU_DEVICE_TYPE, 0x802, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define IOCTL_W64GPU_BO_FREE    CTL_CODE(W64GPU_DEVICE_TYPE, 0x803, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#define IOCTL_W64GPU_SUBMIT     CTL_CODE(W64GPU_DEVICE_TYPE, 0x804, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+
+#define W64GPU_VERSION          3u
+#define W64GPU_CLIENT_VA        0x100000000ULL  /* a client's buffer objects are at and above this GPU address */
+#define W64GPU_BO_MOST          0x1000000u      /* bytes of one buffer object */
+#define W64GPU_BOS_MOST         64u             /* buffer objects of a client */
+#define W64GPU_CLIENT_MOST      0x4000000u      /* bytes of all of a client's buffer objects */
+#define W64GPU_BO_EXECUTE       1u              /* shader code: the GPU executes it and cannot write it */
+#define W64GPU_STREAM_MOST      0x10000u        /* bytes of a submitted command stream */
 #define W64GPU_SHADER_MOST      0x4000u         /* bytes of code */
 #define W64GPU_PUSH_MOST        15u             /* the caller's push constants (64-bit) after the buffer's address */
 #define W64GPU_DATA_MOST        0x10000u        /* the data buffer */
@@ -45,6 +66,32 @@ typedef struct _W64GPU_COMPUTE {
                                  * compiler's preload mask >> 48 (r60..r62: the global invocation id) */
     ULONG WorkRegisters;        /* registers the shader uses: 32 or fewer, or up to 64 (0: 64) */
 } W64GPU_COMPUTE;
+
+typedef struct _W64GPU_BO_CREATE {
+    ULONG Version;              /* W64GPU_VERSION */
+    ULONG Bytes;                /* rounded up to pages */
+    ULONG Flags;                /* W64GPU_BO_EXECUTE */
+    ULONG Reserved;
+} W64GPU_BO_CREATE;
+
+typedef struct _W64GPU_BO {
+    ULONG64 GpuVa;              /* in the client's GPU address space; also the buffer object's name */
+    ULONG64 UserVa;             /* in the caller's process (read/write, never executable) */
+    ULONG Bytes;
+    ULONG Reserved;
+} W64GPU_BO;
+
+typedef struct _W64GPU_BO_FREE {
+    ULONG64 GpuVa;
+} W64GPU_BO_FREE;
+
+typedef struct _W64GPU_SUBMIT {
+    ULONG Version;              /* W64GPU_VERSION */
+    ULONG StreamBytes;          /* whole 64-bit instructions */
+    ULONG64 StreamVa;           /* inside one of the client's buffer objects */
+    ULONG TimeoutMs;            /* 1..5000 */
+    ULONG Reserved;
+} W64GPU_SUBMIT;
 
 typedef struct _W64GPU_RESULT {
     LONG Status;                /* NTSTATUS of the job: 0, or STATUS_IO_TIMEOUT (the GPU was then restarted; INFO's Ready says if it is back) */

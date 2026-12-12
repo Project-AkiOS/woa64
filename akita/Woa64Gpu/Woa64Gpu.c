@@ -1303,6 +1303,266 @@ static ULONG Stage2b(PDEVICE_CONTEXT Ctx)
 }
 
 
+/* -- clients: an open handle's GPU address space and buffer objects ------------------------------------------------- */
+
+/*
+ * A client's table tree is its own from the root down, except the first gigabyte: its level-1 entry 0 is the driver's
+ * (the ring, the sync object, the first interface's regions), set each time the client is bound, since a restart of
+ * the GPU makes those anew. Buffer objects are pages of the system's (not contiguous), write-combined for the
+ * processors and never mapped in the kernel; the GPU's addresses for them only grow while the handle is open.
+ * One address space register set (AS1) and one group serve all: before a job the registers are pointed at the job's
+ * client (the group is idle between jobs; the MMU's walks and the caches are dropped by AsProgram).
+ */
+#define CLIENT_TABLES           96u
+
+typedef struct _GPU_BO {
+    PMDL Mdl;
+    PVOID UserVa;
+    ULONG64 GpuVa;
+    ULONG Bytes, Flags;
+} GPU_BO;
+
+typedef struct _GPU_CLIENT {
+    ULONG64 *Root, *Level1;
+    struct { ULONG64 Phys; ULONG64 *Va; } Tables[CLIENT_TABLES];
+    ULONG TableCount;
+    GPU_BO Bos[W64GPU_BOS_MOST];
+    ULONG64 NextVa;
+    ULONG Bytes;
+    BOOLEAN Made;
+} GPU_CLIENT, *PGPU_CLIENT;
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(GPU_CLIENT, GetClient)
+
+static PGPU_CLIENT gBound;          /* whose tables AS1 has (NULL: the driver's own, gLevel1) */
+static ULONG gClients, gBos, gBinds, gSubmits;
+
+static ULONG64 *ClientTable(PGPU_CLIENT C)
+{
+    PHYSICAL_ADDRESS Lo, Hi, Boundary;
+    volatile ULONG64 *T;
+    ULONG i;
+
+    if (C->TableCount == CLIENT_TABLES) {
+        return NULL;
+    }
+    Lo.QuadPart = 0;
+    Hi.QuadPart = 0xffffffffffLL;
+    Boundary.QuadPart = 0;
+    T = (volatile ULONG64 *)MmAllocateContiguousMemorySpecifyCache(GPU_PAGE, Lo, Hi, Boundary, MmNonCached);
+    if (T == NULL) {
+        return NULL;
+    }
+    for (i = 0; i < GPU_PAGE / 8; i++) {
+        T[i] = 0;
+    }
+    C->Tables[C->TableCount].Va = (ULONG64 *)T;
+    C->Tables[C->TableCount].Phys = (ULONG64)MmGetPhysicalAddress((PVOID)T).QuadPart;
+    C->TableCount++;
+    return (ULONG64 *)T;
+}
+
+/* the level-3 entry of a client's address (tables made on the way if Make) */
+static volatile ULONG64 *ClientEntry(PGPU_CLIENT C, ULONG64 Va, BOOLEAN Make)
+{
+    volatile ULONG64 *Table = C->Root;
+    ULONG Level, i;
+
+    for (Level = 0; Level < 3; Level++) {
+        volatile ULONG64 *Entry = &Table[(Va >> (39 - 9 * Level)) & 511];
+
+        if ((*Entry & 3) == 0) {
+            ULONG64 *Next = Make ? ClientTable(C) : NULL;
+
+            if (Next == NULL) {
+                return NULL;
+            }
+            *Entry = C->Tables[C->TableCount - 1].Phys | PTE_VALID_TABLE;
+        }
+        Table = NULL;
+        for (i = 0; i < C->TableCount; i++) {
+            if (C->Tables[i].Phys == (*Entry & PTE_ADDR)) {
+                Table = C->Tables[i].Va;
+                break;
+            }
+        }
+        if (Table == NULL) {
+            return NULL;
+        }
+    }
+    return &Table[(Va >> 12) & 511];
+}
+
+static BOOLEAN ClientMake(PGPU_CLIENT C)
+{
+    if (!C->Made) {
+        C->Root = ClientTable(C);
+        C->Level1 = C->Root ? ClientTable(C) : NULL;
+        if (C->Level1 == NULL) {
+            return FALSE;
+        }
+        C->Root[0] = C->Tables[1].Phys | PTE_VALID_TABLE;
+        C->NextVa = W64GPU_CLIENT_VA;
+        C->Made = TRUE;
+        gClients++;
+    }
+    return TRUE;
+}
+
+/* AS1 at a client's tables (NULL: the driver's own). Ctx->Lock held, the GPU kept. */
+static BOOLEAN ClientBind(PDEVICE_CONTEXT Ctx, PGPU_CLIENT C, BOOLEAN Again)
+{
+    BOOLEAN Ok;
+
+    if (gBound == C && !Again) {
+        return TRUE;
+    }
+    if (C != NULL) {
+        ULONG64 *Ours = TableAt(gLevel1[0] & PTE_ADDR);     /* the driver's level 1 */
+
+        if (Ours == NULL) {
+            return FALSE;
+        }
+        C->Level1[0] = Ours[0];
+    }
+    __dsb(_ARM64_BARRIER_SY);
+    Ok = AsProgram(Ctx, AS1, C != NULL ? C->Root : gLevel1);
+    gBound = C;
+    gBinds++;
+    return Ok;
+}
+
+static VOID BoRelease(GPU_BO *B)
+{
+    if (B->UserVa != NULL) {
+        MmUnmapLockedPages(B->UserVa, B->Mdl);
+    }
+    if (B->Mdl != NULL) {
+        MmFreePagesFromMdl(B->Mdl);
+        ExFreePool(B->Mdl);
+    }
+    RtlZeroMemory(B, sizeof(*B));
+}
+
+/* a buffer object: pages, the client's GPU mapping, the caller's mapping (in the caller's process) */
+static NTSTATUS BoCreate(PDEVICE_CONTEXT Ctx, PGPU_CLIENT C, const W64GPU_BO_CREATE *In, W64GPU_BO *Out)
+{
+    PHYSICAL_ADDRESS Lo, Hi, Skip;
+    ULONG Bytes = (In->Bytes + GPU_PAGE - 1) & ~(GPU_PAGE - 1), i, Slot;
+    PPFN_NUMBER Pfn;
+    GPU_BO *B;
+
+    UNREFERENCED_PARAMETER(Ctx);
+    if (!ClientMake(C)) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    for (Slot = 0; Slot < W64GPU_BOS_MOST && C->Bos[Slot].Mdl != NULL; Slot++) {
+    }
+    if (Slot == W64GPU_BOS_MOST || C->Bytes + Bytes > W64GPU_CLIENT_MOST) {
+        return STATUS_QUOTA_EXCEEDED;
+    }
+    B = &C->Bos[Slot];
+    Lo.QuadPart = 0;
+    Hi.QuadPart = 0xffffffffffLL;
+    Skip.QuadPart = 0;
+    B->Mdl = MmAllocatePagesForMdlEx(Lo, Hi, Skip, Bytes, MmWriteCombined, MM_ALLOCATE_FULLY_REQUIRED);
+    if (B->Mdl == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (MmGetMdlByteCount(B->Mdl) != Bytes) {
+        BoRelease(B);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    __try {
+        B->UserVa = MmMapLockedPagesSpecifyCache(B->Mdl, UserMode, MmWriteCombined, NULL, FALSE,
+                                                 NormalPagePriority | MdlMappingNoExecute);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        B->UserVa = NULL;
+    }
+    if (B->UserVa == NULL) {
+        BoRelease(B);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    B->GpuVa = C->NextVa;
+    B->Bytes = Bytes;
+    B->Flags = In->Flags;
+    Pfn = MmGetMdlPfnArray(B->Mdl);
+    for (i = 0; i < Bytes / GPU_PAGE; i++) {
+        volatile ULONG64 *E = ClientEntry(C, B->GpuVa + (ULONG64)i * GPU_PAGE, TRUE);
+
+        if (E == NULL) {
+            /* (entries written so far stay: the addresses are never given out again, and the pages' entries are
+             * cleared here) */
+            while (i-- != 0) {
+                *ClientEntry(C, B->GpuVa + (ULONG64)i * GPU_PAGE, FALSE) = 0;
+            }
+            BoRelease(B);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        *E = ((ULONG64)Pfn[i] << 12 & PTE_ADDR) | ((In->Flags & W64GPU_BO_EXECUTE) ? PTE_RO : PTE_RW | PTE_NX) |
+             (ULONG64)ATTR_CACHED << 2 | PTE_AF | PTE_VALID_TABLE;
+    }
+    __dsb(_ARM64_BARRIER_SY);
+    C->NextVa += ((ULONG64)Bytes + 0x1fffff) & ~0x1fffffULL;    /* (each at a 2 MiB boundary, a gap after it) */
+    C->Bytes += Bytes;
+    gBos++;
+    Out->GpuVa = B->GpuVa;
+    Out->UserVa = (ULONG64)(ULONG_PTR)B->UserVa;
+    Out->Bytes = Bytes;
+    Out->Reserved = 0;
+    return STATUS_SUCCESS;
+}
+
+/* a buffer object gone from the GPU's view (its entries cleared, the MMU's walks dropped if the client is the bound
+ * one) and from the caller's, its pages given back. Ctx->Lock held; in the process that made it. */
+static VOID BoFree(PDEVICE_CONTEXT Ctx, PGPU_CLIENT C, GPU_BO *B)
+{
+    ULONG i;
+
+    for (i = 0; i < B->Bytes / GPU_PAGE; i++) {
+        volatile ULONG64 *E = ClientEntry(C, B->GpuVa + (ULONG64)i * GPU_PAGE, FALSE);
+
+        if (E != NULL) {
+            *E = 0;
+        }
+    }
+    __dsb(_ARM64_BARRIER_SY);
+    if (gBound == C && Ctx->Kept) {
+        (void)ClientBind(Ctx, C, TRUE);
+    }
+    C->Bytes -= B->Bytes;
+    BoRelease(B);
+}
+
+/* a handle closed (EvtFileCleanup, in the closing process): its buffer objects and tables freed */
+VOID GpuFileCleanup(WDFFILEOBJECT File)
+{
+    PDEVICE_CONTEXT Ctx = GetContext(WdfFileObjectGetDevice(File));
+    PGPU_CLIENT C = GetClient(File);
+    ULONG i;
+
+    (void)KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+    if (C->Made) {
+        if (gBound == C) {
+            if (Ctx->Kept) {
+                (void)ClientBind(Ctx, NULL, FALSE);
+            }
+            gBound = NULL;
+        }
+        for (i = 0; i < W64GPU_BOS_MOST; i++) {
+            if (C->Bos[i].Mdl != NULL) {
+                BoRelease(&C->Bos[i]);
+            }
+        }
+        while (C->TableCount != 0) {
+            C->TableCount--;
+            MmFreeContiguousMemorySpecifyCache((PVOID)C->Tables[C->TableCount].Va, GPU_PAGE, MmNonCached);
+        }
+        C->Made = FALSE;
+    }
+    (void)KeReleaseMutex(&Ctx->Lock, FALSE);
+}
+
+
 /*
  * A job on the kept GPU (IOCTL_W64GPU_COMPUTE): the caller's shader into the code region, its push constants after the
  * data buffer's address, its input into the buffer; the stream as step 11's (compute resource, scoreboards, registers,
@@ -1310,6 +1570,7 @@ static ULONG Stage2b(PDEVICE_CONTEXT Ctx)
  * Ctx->Lock held.
  */
 static VOID GpuRestart(PDEVICE_CONTEXT Ctx);
+static BOOLEAN GpuStream(PDEVICE_CONTEXT Ctx, ULONG64 *Cmd, ULONG N, ULONG Seq, ULONG TimeoutMs, W64GPU_RESULT *Result);
 
 static NTSTATUS GpuJob(PDEVICE_CONTEXT Ctx, const W64GPU_COMPUTE *Job, const UCHAR *Shader, const ULONG64 *Push,
                        const UCHAR *In, UCHAR *Out, W64GPU_RESULT *Result)
@@ -1317,11 +1578,12 @@ static NTSTATUS GpuJob(PDEVICE_CONTEXT Ctx, const W64GPU_COMPUTE *Job, const UCH
     ULONG64 Spd, Tsd, Fau, Cmd[48];
     ULONG N = 0, i, R, Seq, Slot;
     volatile ULONG *D;
-    LARGE_INTEGER Freq, T0, T1;
-    volatile ULONG *SeqWord = gTarget + SEQ_OFF / 4;
 
     RtlZeroMemory(Result, sizeof(*Result));
     if (!Ctx->Kept || Ctx->Broken) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (!ClientBind(Ctx, NULL, FALSE)) {            /* (the driver's own regions, in its own tables) */
         return STATUS_DEVICE_NOT_READY;
     }
     Seq = ++gSeq;
@@ -1365,7 +1627,6 @@ static NTSTATUS GpuJob(PDEVICE_CONTEXT Ctx, const W64GPU_COMPUTE *Job, const UCH
     for (; i < R; i++) {
         gData[i] = 0;
     }
-    SeqWord[0] = SeqWord[1] = SeqWord[2] = SeqWord[3] = 0;     /* the sync object: a 64-bit number, an error word */
 
     Cmd[N++] = 34ULL << 56 | 1;                                     /* REQ_RESOURCE compute */
     if (gTestHang) {
@@ -1399,6 +1660,49 @@ static NTSTATUS GpuJob(PDEVICE_CONTEXT Ctx, const W64GPU_COMPUTE *Job, const UCH
     }
     Cmd[N++] = 4ULL << 56 | 1;                                      /* RUN_COMPUTE */
     Cmd[N++] = 3ULL << 56 | 0xffffULL << 16;                        /* WAIT on every scoreboard */
+    if (!GpuStream(Ctx, Cmd, N, Seq, Job->TimeoutMs, Result)) {
+        return STATUS_SUCCESS;                      /* (the result says it) */
+    }
+    {
+        /* (diagnostic, self-test only) the data's first word as the sequence number was seen, and up to 3 ms later,
+         * flushed: does the shader's store come after the queue's? (r98: it did, by up to 100 us, until the stream
+         * flushed the caches itself.) Traced when it changed, or when it is still the input */
+        ULONG First = *(volatile ULONG *)gData, Late = First, Us = 0;
+
+        for (; gSelfTest && Us < 3000 && Job->InBytes >= 4 && Late == *(const ULONG *)In; Us += 100) {
+            KeStallExecutionProcessor(100);
+            (void)FlushGpu(Ctx);
+            Late = *(volatile ULONG *)gData;
+        }
+        if (gSelfTest && (Late != First || (Job->InBytes >= 4 && Late == *(const ULONG *)In))) {
+            gCsgIn[CSG_REQ / 4] = (gCsgIn[CSG_REQ / 4] & ~CSG_REQ_STATUS_UPDATE) |
+                                  ((gCsgOut[CSG_ACK / 4] ^ CSG_REQ_STATUS_UPDATE) & CSG_REQ_STATUS_UPDATE);
+            gGlbIn[GLB_DB_REQ / 4] = gGlbOut[GLB_DB_ACK / 4] ^ 1u;
+            RingDoorbell(gDoorbell);
+            (void)Acked(&gCsgIn[CSG_REQ / 4], &gCsgOut[CSG_ACK / 4], CSG_REQ_STATUS_UPDATE, 20);
+            TRACE("GJLT", PACK(Seq, Us), PACK(First, Late));
+            TRACE("GJLS", PACK(gCsgIn[CSG_REQ / 4], gCsgOut[CSG_ACK / 4]),
+                  PACK(gCsgOut[CSG_EP_CURRENT / 4], (ULONG)Rd64(Ctx, SHADER_READY)));
+        }
+    }
+    for (i = 0; i < Job->OutBytes; i++) {
+        Out[i] = gData[i];
+    }
+    return STATUS_SUCCESS;
+}
+
+/*
+ * A stream given to the queue and waited for: Cmd[0..N) (room for 12 more) followed by the caches' flush and the
+ * job's number, padded to a ring line; the group woken; the wait for the number. FALSE: it did not come in TimeoutMs
+ * (the GPU was restarted). Ctx->Lock held.
+ */
+static BOOLEAN GpuStream(PDEVICE_CONTEXT Ctx, ULONG64 *Cmd, ULONG N, ULONG Seq, ULONG TimeoutMs, W64GPU_RESULT *Result)
+{
+    volatile ULONG *SeqWord = gTarget + SEQ_OFF / 4;
+    LARGE_INTEGER Freq, T0, T1;
+    ULONG i;
+
+    SeqWord[0] = SeqWord[1] = SeqWord[2] = SeqWord[3] = 0;     /* the sync object: a 64-bit number, an error word */
     /* the shader cores' stores cleaned out of the LSC and L2 before the number is stored (panvk's way: MOVE32 a
      * flush id register 0; FLUSH_CACHE2 L2 clean, LSC clean, signalling scoreboard 4, one of the stream's; WAIT on
      * it; Mesa's v11 genxml layout) -- without it the number came first and the shader's word up to 100 us later */
@@ -1440,7 +1744,7 @@ static NTSTATUS GpuJob(PDEVICE_CONTEXT Ctx, const W64GPU_COMPUTE *Job, const UCH
         if (*SeqWord == Seq) {
             break;
         }
-        if ((ULONG64)(T1.QuadPart - T0.QuadPart) * 1000 / (ULONG64)Freq.QuadPart >= Job->TimeoutMs) {
+        if ((ULONG64)(T1.QuadPart - T0.QuadPart) * 1000 / (ULONG64)Freq.QuadPart >= TimeoutMs) {
             break;
         }
         if (Ctx->IrqOn && (ULONG64)(T1.QuadPart - T0.QuadPart) * 1000000 / (ULONG64)Freq.QuadPart >= 500) {
@@ -1470,34 +1774,9 @@ static NTSTATUS GpuJob(PDEVICE_CONTEXT Ctx, const W64GPU_COMPUTE *Job, const UCH
         TRACE("GJTO", PACK(Seq, Result->Extract), PACK(gRingUsed, *SeqWord));
         FwState(Ctx);
         GpuRestart(Ctx);
-        return STATUS_SUCCESS;                      /* (the result says it) */
+        return FALSE;
     }
-    {
-        /* (diagnostic, self-test only) the data's first word as the sequence number was seen, and up to 3 ms later,
-         * flushed: does the shader's store come after the queue's? (r98: it did, by up to 100 us, until the stream
-         * flushed the caches itself.) Traced when it changed, or when it is still the input */
-        ULONG First = *(volatile ULONG *)gData, Late = First, Us = 0;
-
-        for (; gSelfTest && Us < 3000 && Job->InBytes >= 4 && Late == *(const ULONG *)In; Us += 100) {
-            KeStallExecutionProcessor(100);
-            (void)FlushGpu(Ctx);
-            Late = *(volatile ULONG *)gData;
-        }
-        if (gSelfTest && (Late != First || (Job->InBytes >= 4 && Late == *(const ULONG *)In))) {
-            gCsgIn[CSG_REQ / 4] = (gCsgIn[CSG_REQ / 4] & ~CSG_REQ_STATUS_UPDATE) |
-                                  ((gCsgOut[CSG_ACK / 4] ^ CSG_REQ_STATUS_UPDATE) & CSG_REQ_STATUS_UPDATE);
-            gGlbIn[GLB_DB_REQ / 4] = gGlbOut[GLB_DB_ACK / 4] ^ 1u;
-            RingDoorbell(gDoorbell);
-            (void)Acked(&gCsgIn[CSG_REQ / 4], &gCsgOut[CSG_ACK / 4], CSG_REQ_STATUS_UPDATE, 20);
-            TRACE("GJLT", PACK(Seq, Us), PACK(First, Late));
-            TRACE("GJLS", PACK(gCsgIn[CSG_REQ / 4], gCsgOut[CSG_ACK / 4]),
-                  PACK(gCsgOut[CSG_EP_CURRENT / 4], (ULONG)Rd64(Ctx, SHADER_READY)));
-        }
-    }
-    for (i = 0; i < Job->OutBytes; i++) {
-        Out[i] = gData[i];
-    }
-    return STATUS_SUCCESS;
+    return TRUE;
 }
 
 VOID GpuIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLength, size_t InLength, ULONG Code)
@@ -1577,6 +1856,115 @@ VOID GpuIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLength, size_t InLen
                     ExFreePoolWithTag(Shader, POOL_TAG);
                 }
             }
+        }
+    }
+    WdfRequestCompleteWithInformation(Request, Status, Info);
+}
+
+/* the clients' requests, in the caller's own thread (a buffer object is mapped into its process): the others go to
+ * the queue */
+VOID GpuInCallerContext(WDFDEVICE Device, WDFREQUEST Request)
+{
+    PDEVICE_CONTEXT Ctx = GetContext(Device);
+    WDF_REQUEST_PARAMETERS P;
+    NTSTATUS Status;
+    ULONG_PTR Info = 0;
+    PVOID InBuf = NULL, OutBuf = NULL;
+    PGPU_CLIENT C;
+    ULONG Code, i;
+
+    WDF_REQUEST_PARAMETERS_INIT(&P);
+    WdfRequestGetParameters(Request, &P);
+    Code = P.Type == WdfRequestTypeDeviceControl ? P.Parameters.DeviceIoControl.IoControlCode : 0;
+    if (Code != IOCTL_W64GPU_BO_CREATE && Code != IOCTL_W64GPU_BO_FREE && Code != IOCTL_W64GPU_SUBMIT) {
+        Status = WdfDeviceEnqueueRequest(Device, Request);
+        if (!NT_SUCCESS(Status)) {
+            WdfRequestComplete(Request, Status);
+        }
+        return;
+    }
+    C = GetClient(WdfRequestGetFileObject(Request));
+    if (WdfRequestGetRequestorMode(Request) != UserMode) {
+        Status = STATUS_NOT_SUPPORTED;              /* (a buffer object is a user-mode mapping) */
+    } else if (Code == IOCTL_W64GPU_BO_CREATE) {
+        Status = WdfRequestRetrieveInputBuffer(Request, sizeof(W64GPU_BO_CREATE), &InBuf, NULL);
+        if (NT_SUCCESS(Status)) {
+            Status = WdfRequestRetrieveOutputBuffer(Request, sizeof(W64GPU_BO), &OutBuf, NULL);
+        }
+        if (NT_SUCCESS(Status)) {
+            W64GPU_BO_CREATE In = *(const W64GPU_BO_CREATE *)InBuf;
+
+            if (In.Version != W64GPU_VERSION || In.Bytes == 0 || In.Bytes > W64GPU_BO_MOST ||
+                (In.Flags & ~W64GPU_BO_EXECUTE) != 0) {
+                Status = STATUS_INVALID_PARAMETER;
+            } else {
+                (void)KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+                Status = BoCreate(Ctx, C, &In, (W64GPU_BO *)OutBuf);
+                (void)KeReleaseMutex(&Ctx->Lock, FALSE);
+                if (NT_SUCCESS(Status)) {
+                    Info = sizeof(W64GPU_BO);
+                }
+            }
+        }
+    } else if (Code == IOCTL_W64GPU_BO_FREE) {
+        Status = WdfRequestRetrieveInputBuffer(Request, sizeof(W64GPU_BO_FREE), &InBuf, NULL);
+        if (NT_SUCCESS(Status)) {
+            ULONG64 Va = ((const W64GPU_BO_FREE *)InBuf)->GpuVa;
+
+            Status = STATUS_NOT_FOUND;
+            (void)KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+            for (i = 0; i < W64GPU_BOS_MOST; i++) {
+                if (C->Bos[i].Mdl != NULL && C->Bos[i].GpuVa == Va) {
+                    BoFree(Ctx, C, &C->Bos[i]);
+                    Status = STATUS_SUCCESS;
+                    break;
+                }
+            }
+            (void)KeReleaseMutex(&Ctx->Lock, FALSE);
+        }
+    } else {
+        Status = WdfRequestRetrieveInputBuffer(Request, sizeof(W64GPU_SUBMIT), &InBuf, NULL);
+        if (NT_SUCCESS(Status)) {
+            Status = WdfRequestRetrieveOutputBuffer(Request, sizeof(W64GPU_RESULT), &OutBuf, NULL);
+        }
+        if (NT_SUCCESS(Status)) {
+            W64GPU_SUBMIT In = *(const W64GPU_SUBMIT *)InBuf;
+            W64GPU_RESULT *R = (W64GPU_RESULT *)OutBuf;
+
+            Status = STATUS_INVALID_PARAMETER;
+            (void)KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+            for (i = 0; i < W64GPU_BOS_MOST && In.Version == W64GPU_VERSION && In.StreamBytes != 0 &&
+                        (In.StreamBytes & 7) == 0 && In.StreamBytes <= W64GPU_STREAM_MOST && (In.StreamVa & 7) == 0 &&
+                        In.TimeoutMs != 0 && In.TimeoutMs <= 5000; i++) {
+                if (C->Bos[i].Mdl != NULL && In.StreamVa >= C->Bos[i].GpuVa &&
+                    In.StreamVa - C->Bos[i].GpuVa <= C->Bos[i].Bytes - In.StreamBytes) {
+                    Status = STATUS_SUCCESS;
+                    break;
+                }
+            }
+            RtlZeroMemory(R, sizeof(*R));
+            if (NT_SUCCESS(Status) && (!Ctx->Kept || Ctx->Broken || !ClientBind(Ctx, C, FALSE))) {
+                Status = STATUS_DEVICE_NOT_READY;
+            }
+            if (NT_SUCCESS(Status)) {
+                /* the client's stream called from the ring (CALL: address and length registers; Mesa's genxml), then
+                 * every scoreboard waited for and the stream's mask as the flush after it needs */
+                ULONG64 Cmd[24];
+                ULONG N = 0;
+
+                Cmd[N++] = 1ULL << 56 | 86ULL << 48 | In.StreamVa;
+                Cmd[N++] = 2ULL << 56 | 88ULL << 48 | In.StreamBytes;
+                Cmd[N++] = 32ULL << 56 | 86ULL << 40 | 88ULL << 32;             /* CALL */
+                Cmd[N++] = 3ULL << 56 | 0xffffULL << 16;                        /* WAIT on every scoreboard */
+                Cmd[N++] = 28ULL << 56 | 8ULL << 32 | 0xf0;                     /* SB_MASK_STREAM 0xf0 */
+                (void)GpuStream(Ctx, Cmd, N, ++gSeq, In.TimeoutMs, R);
+                if (gSubmits++ < 8) {
+                    TRACE("GSUB", PACK((ULONG)(ULONG_PTR)PsGetCurrentProcessId(), R->Status),
+                          PACK(R->Microseconds, gBinds));
+                }
+                Info = sizeof(*R);
+            }
+            (void)KeReleaseMutex(&Ctx->Lock, FALSE);
         }
     }
     WdfRequestCompleteWithInformation(Request, Status, Info);
@@ -1893,6 +2281,7 @@ static VOID GpuRestart(PDEVICE_CONTEXT Ctx)
     Stop(Ctx);
     Stage2aFree();
     gTrace = FALSE;                     /* (the run's traces were the boot's) */
+    gBound = NULL;                      /* (the run points AS1 at the driver's own tables, made anew) */
     gAgain = TRUE;
     GpuRun(Ctx);
     gAgain = FALSE;
@@ -1913,7 +2302,9 @@ static VOID GpuUnkeep(PDEVICE_CONTEXT Ctx)
             Stop(Ctx);
         }
         Stage2aFree();
+        gBound = NULL;
         TRACE("GUNK", PACK(Ctx->UserJobs, Ctx->Jobs), Ctx->Broken);
+        TRACE("GCLI", PACK(gClients, gBos), PACK(gBinds, gSubmits));
     }
     (void)KeReleaseMutex(&Ctx->Lock, FALSE);
 }
@@ -1995,6 +2386,7 @@ NTSTATUS GpuDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     WDF_OBJECT_ATTRIBUTES Attributes;
     WDF_IO_QUEUE_CONFIG Queue;
     WDF_INTERRUPT_CONFIG Irq;
+    WDF_FILEOBJECT_CONFIG Files;
     WDFDEVICE Device;
     NTSTATUS Status;
     DECLARE_CONST_UNICODE_STRING(Link, L"\\DosDevices\\Woa64Gpu");
@@ -2007,6 +2399,12 @@ NTSTATUS GpuDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Init)
     Pnp.EvtDeviceD0Exit = GpuD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(Init, &Pnp);
     /* (who may open it: the INF's [Woa64Gpu_Inst.NT.HW] Security, SYSTEM and administrators) */
+
+    /* every open handle a client (its context zeroed: nothing made until its first buffer object) */
+    WDF_FILEOBJECT_CONFIG_INIT(&Files, WDF_NO_EVENT_CALLBACK, WDF_NO_EVENT_CALLBACK, GpuFileCleanup);
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attributes, GPU_CLIENT);
+    WdfDeviceInitSetFileObjectConfig(Init, &Files, &Attributes);
+    WdfDeviceInitSetIoInCallerContextCallback(Init, GpuInCallerContext);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&Attributes, DEVICE_CONTEXT);
     Status = WdfDeviceCreate(&Init, &Attributes, &Device);
