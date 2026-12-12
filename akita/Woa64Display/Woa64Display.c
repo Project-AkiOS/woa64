@@ -13,31 +13,18 @@
  * 1080 wide the desktop is 1440 wide (the assets' width) and as tall as the panel at the same 4:3 reduction:
  * 1440 x 3200 on akita's 1080 x 2400, the whole panel (until r49 it was 1440 x 2560 shown as 1080 x 1920 between
  * two black bands of 240 lines). Any other panel gets its own size, unscaled.
+ *
+ * With Parameters\FullWddm = 1 the same driver registers as a full WDDM miniport instead (Woa64Wddm.c): no GPU, no
+ * user-mode driver, a CPU worker executes the DMA buffers and copies the primary into the framebuffer. The VidPN,
+ * child, EDID, post-display and system-display code here serves both modes.
  */
 
-#include <ntddk.h>
-#include <dispmprt.h>
+#include "Woa64Display.h"
 
-#define WOA64_TAG 'pDkA'
-
-#define FB_DEFAULT_WIDTH  1080
-#define FB_DEFAULT_HEIGHT 2400
-#define FB_BPP            4
-
-/* the desktop of a panel SCALED_PANEL_WIDTH wide (4 desktop pixels on 3 panel pixels) */
-#define DESK_WIDTH         1440
-#define DESK_HEIGHT        2560                     /* the shell's asset size; the desktop may be taller */
-#define SCALED_PANEL_WIDTH (DESK_WIDTH / 4 * 3)
-#define SCALED_HEIGHT      (DESK_HEIGHT / 4 * 3)
-
-/*
- * Bring-up tracing: with Parameters\MonitorTrace = 1 each step is reported to the EL2 monitor (HVC #0x415A), which
- * logs it to pstore. Never set it without that monitor: HVC is undefined at EL1 when nothing runs at EL2.
- */
-extern void Woa64DisplayHvcTrace (ULONG Tag, ULONG64 A, ULONG64 B);
 static BOOLEAN gTrace;
 static ULONG   gPresents;
-#define TAG4(a, b, c, d) ((ULONG)(a) | ((ULONG)(b) << 8) | ((ULONG)(c) << 16) | ((ULONG)(d) << 24))
+BOOLEAN        gFullWddm;
+ULONG          gWddmCaps;
 
 /*
  * Diagnostics block, always kept (no HVC needed): the bring-up monitor finds it in the loaded image by its magic
@@ -46,7 +33,7 @@ static ULONG   gPresents;
  */
 static volatile ULONG64 gDiag[8] = { 0x3147414944343657ULL, 0, 0, 0, 0, 0, 0, 0 };
 
-static void Woa64Trace(ULONG Tag, ULONG64 A, ULONG64 B)
+VOID Woa64Trace(ULONG Tag, ULONG64 A, ULONG64 B)
 {
     if (gDiag[1]++ == 0) {
         gDiag[7] = Tag;
@@ -58,28 +45,6 @@ static void Woa64Trace(ULONG Tag, ULONG64 A, ULONG64 B)
         Woa64DisplayHvcTrace(Tag, A, B);
     }
 }
-#define TRACE(t, a, b) Woa64Trace(TAG4(t[0], t[1], t[2], t[3]), (ULONG64)(a), (ULONG64)(b))
-/* for DDIs dxgkrnl calls in tight loops: only the first few calls, the monitor forwards 200 traces in all */
-#define TRACE_FEW(t, a, b) do { static LONG n_; if (InterlockedIncrement(&n_) <= 4) TRACE(t, a, b); } while (0)
-
-typedef struct _WOA64_DISPLAY {
-    PDEVICE_OBJECT        Pdo;
-    DXGKRNL_INTERFACE     Dxgk;
-    DXGK_DEVICE_INFO      DeviceInfo;
-    PHYSICAL_ADDRESS      FbPhys;
-    ULONG                 Width;
-    ULONG                 Height;
-    ULONG                 Pitch;
-    ULONG                 DeskWidth;      /* what Windows sees: the panel's size, or DESK_* when Scaled */
-    ULONG                 DeskHeight;
-    BOOLEAN               Scaled;
-    BOOLEAN               BandsCleared;
-    ULONG                 OffsetY;        /* first panel line of the scaled picture */
-    SIZE_T                FbSize;
-    PUCHAR                Fb;
-    BOOLEAN               Started;
-    BOOLEAN               Visible;
-} WOA64_DISPLAY, *PWOA64_DISPLAY;
 
 DRIVER_INITIALIZE DriverEntry;
 
@@ -154,6 +119,17 @@ static VOID FillModeSignal(PWOA64_DISPLAY Dev, D3DKMDT_VIDEO_SIGNAL_INFO *Sig)
     /* as the KMDOD sample: the panel timing is not ours to know (the firmware set it up), so leave it unspecified.
        Target and monitor source modes must agree here or dxgkrnl finds no common mode and never commits a VidPn;
        real numbers on the target side are refused with STATUS_GRAPHICS_INVALID_FREQUENCY. */
+    if (gFullWddm) {
+        /* (r119) a full miniport with vsync interrupts is the other way round: unspecified frequencies are refused
+           with STATUS_GRAPHICS_INVALID_FREQUENCY. 60 Hz, as the vsync timer runs; no blanking (total = active). */
+        Sig->VSyncFreq.Numerator = 60;
+        Sig->VSyncFreq.Denominator = 1;
+        Sig->HSyncFreq.Numerator = 60 * Dev->DeskHeight;
+        Sig->HSyncFreq.Denominator = 1;
+        Sig->PixelRate = (SIZE_T)60 * Dev->DeskHeight * Dev->DeskWidth;
+        Sig->ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
+        return;
+    }
     Sig->VSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
     Sig->VSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
     Sig->HSyncFreq.Numerator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
@@ -168,7 +144,12 @@ static VOID FillSourceMode(PWOA64_DISPLAY Dev, D3DKMDT_VIDPN_SOURCE_MODE *Mode)
     Mode->Format.Graphics.PrimSurfSize.cx = Dev->DeskWidth;
     Mode->Format.Graphics.PrimSurfSize.cy = Dev->DeskHeight;
     Mode->Format.Graphics.VisibleRegionSize = Mode->Format.Graphics.PrimSurfSize;
-    Mode->Format.Graphics.Stride = Dev->Scaled ? Dev->DeskWidth * FB_BPP : Dev->Pitch;
+    if (gFullWddm) {
+        /* the primary is our allocation, not the framebuffer: its pitch (GetStandardAllocationDriverData) */
+        Mode->Format.Graphics.Stride = W64_PITCH(Dev->DeskWidth, FB_BPP);
+    } else {
+        Mode->Format.Graphics.Stride = Dev->Scaled ? Dev->DeskWidth * FB_BPP : Dev->Pitch;
+    }
     Mode->Format.Graphics.PixelFormat = D3DDDIFMT_A8R8G8B8;
     Mode->Format.Graphics.ColorBasis = D3DKMDT_CB_SCRGB;
     Mode->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
@@ -252,6 +233,19 @@ static VOID CopyRect(PWOA64_DISPLAY Dev, const UCHAR *Src, LONG SrcPitch, const 
     }
 }
 
+/* the same two for the full mode's scanout copy (Woa64Wddm.c): the caller guarantees that Src covers the desktop */
+VOID Woa64FbFill(PWOA64_DISPLAY Dev, ULONG Value)
+{
+    FillFramebuffer(Dev, Value);
+}
+
+VOID Woa64FbCopyRect(PWOA64_DISPLAY Dev, const UCHAR *Src, LONG SrcPitch, const RECT *R)
+{
+    if (Dev->Fb != NULL) {
+        CopyRect(Dev, Src, SrcPitch, R);
+    }
+}
+
 /* ---------------------------------------------------------------------------------------------------------------- */
 
 static NTSTATUS Woa64AddDevice(IN_CONST_PDEVICE_OBJECT PhysicalDeviceObject, OUT_PPVOID MiniportDeviceContext)
@@ -267,6 +261,15 @@ static NTSTATUS Woa64AddDevice(IN_CONST_PDEVICE_OBJECT PhysicalDeviceObject, OUT
     }
     RtlZeroMemory(Dev, sizeof(*Dev));
     Dev->Pdo = PhysicalDeviceObject;
+    if (gFullWddm) {
+        /* the segment memory must exist before dxgkrnl asks for the segments */
+        NTSTATUS Status = Woa64FullAdd(Dev);
+        if (!NT_SUCCESS(Status)) {
+            TRACE("ADDX", Status, __LINE__);
+            ExFreePoolWithTag(Dev, WOA64_TAG);
+            return Status;
+        }
+    }
     *MiniportDeviceContext = Dev;
     TRACE("ADDD", Dev, 0);
     return STATUS_SUCCESS;
@@ -280,10 +283,15 @@ static NTSTATUS Woa64StartDevice(IN_CONST_PVOID MiniportDeviceContext, IN_PDXGK_
     DXGK_DISPLAY_INFORMATION Info;
     NTSTATUS Status;
 
-    UNREFERENCED_PARAMETER(DxgkStartInfo);
-
-    RtlCopyMemory(&Dev->Dxgk, DxgkInterface, sizeof(Dev->Dxgk));
+    /* built against a newer header than the WIN8 interface a display-only driver registers: never copy more than
+       dxgkrnl says its interface holds */
+    RtlZeroMemory(&Dev->Dxgk, sizeof(Dev->Dxgk));
+    RtlCopyMemory(&Dev->Dxgk, DxgkInterface,
+                  DxgkInterface->Size != 0 ? min((SIZE_T)DxgkInterface->Size, sizeof(Dev->Dxgk)) : sizeof(Dev->Dxgk));
     TRACE("STRT", 0, 0);
+    if (gFullWddm) {
+        TRACE("FIFS", DxgkInterface->Size, ((ULONG64)DxgkInterface->Version << 32) | (ULONG)sizeof(Dev->Dxgk));
+    }
     Status = Dev->Dxgk.DxgkCbGetDeviceInformation(Dev->Dxgk.DeviceHandle, &Dev->DeviceInfo);
     TRACE("SDEV", Status, Dev->DeviceInfo.TranslatedResourceList);
     if (!NT_SUCCESS(Status)) {
@@ -326,6 +334,15 @@ static NTSTATUS Woa64StartDevice(IN_CONST_PVOID MiniportDeviceContext, IN_PDXGK_
     if (Dev->Fb == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    if (gFullWddm) {
+        Dev->Visible = TRUE;            /* the scanout copy starts with the first primary */
+        Status = Woa64FullStart(Dev, DxgkStartInfo);
+        if (!NT_SUCCESS(Status)) {
+            MmUnmapIoSpace(Dev->Fb, Dev->FbSize);
+            Dev->Fb = NULL;
+            return Status;
+        }
+    }
 
     Dev->Started = TRUE;
     Dev->Visible = TRUE;
@@ -339,6 +356,9 @@ static NTSTATUS Woa64StopDevice(IN_CONST_PVOID MiniportDeviceContext)
     PWOA64_DISPLAY Dev = (PWOA64_DISPLAY)MiniportDeviceContext;
 
     TRACE("STOP", 0, 0);
+    if (Dev->Full != NULL) {
+        Woa64FullStop(Dev);             /* worker and vsync timer first: they write the framebuffer */
+    }
     if (Dev->Fb != NULL) {
         MmUnmapIoSpace(Dev->Fb, Dev->FbSize);
         Dev->Fb = NULL;
@@ -351,6 +371,9 @@ static NTSTATUS Woa64RemoveDevice(IN_CONST_PVOID MiniportDeviceContext)
 {
     TRACE("REMV", 0, 0);
     if (MiniportDeviceContext != NULL) {
+        if (((PWOA64_DISPLAY)MiniportDeviceContext)->Full != NULL) {
+            Woa64FullRemove((PWOA64_DISPLAY)MiniportDeviceContext);
+        }
         ExFreePoolWithTag((PVOID)MiniportDeviceContext, WOA64_TAG);
     }
     return STATUS_SUCCESS;
@@ -486,13 +509,17 @@ static NTSTATUS APIENTRY Woa64QueryAdapterInfo(IN_CONST_HANDLE hAdapter,
 {
     DXGK_DRIVERCAPS *Caps;
 
-    UNREFERENCED_PARAMETER(hAdapter);
+    if (gFullWddm) {
+        return Woa64FullQueryAdapterInfo((PWOA64_DISPLAY)hAdapter, pQueryAdapterInfo);
+    }
 
     TRACE("QAIF", pQueryAdapterInfo->Type, pQueryAdapterInfo->OutputDataSize);
     if (pQueryAdapterInfo->Type != DXGKQAITYPE_DRIVERCAPS) {
         return STATUS_NOT_SUPPORTED;
     }
-    if (pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_DRIVERCAPS)) {
+    /* the header's DXGK_DRIVERCAPS (0x700A) is longer than the WIN8 one dxgkrnl may hand a display-only driver;
+       everything written here lies before SupportSmoothRotation */
+    if (pQueryAdapterInfo->OutputDataSize < (UINT)FIELD_OFFSET(DXGK_DRIVERCAPS, SupportSmoothRotation)) {
         return STATUS_BUFFER_TOO_SMALL;
     }
     Caps = (DXGK_DRIVERCAPS *)pQueryAdapterInfo->pOutputData;
@@ -736,13 +763,18 @@ static NTSTATUS APIENTRY Woa64SetVidPnSourceVisibility(IN_CONST_HANDLE hAdapter,
     }
     Dev->Visible = pSetVidPnSourceVisibility->Visible;
     TRACE("VISB", Dev->Visible, 0);
+    if (Dev->Full != NULL) {
+        Woa64FullVisibility(Dev, Dev->Visible);
+    }
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS APIENTRY Woa64CommitVidPn(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_COMMITVIDPN_CONST pCommitVidPn)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
     TRACE("CMVP", pCommitVidPn->AffectedVidPnSourceId, 0);
+    if (((PWOA64_DISPLAY)hAdapter)->Full != NULL) {
+        Woa64FullCommitVidPn((PWOA64_DISPLAY)hAdapter, pCommitVidPn);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -948,7 +980,9 @@ static VOID Woa64SystemDisplayWrite(_In_ PVOID MiniportDeviceContext, _In_reads_
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 
-static BOOLEAN ReadMonitorTrace(PUNICODE_STRING RegistryPath)
+
+/* one REG_DWORD of the service's Parameters key; *Value is left alone unless the value exists */
+static NTSTATUS ReadParameter(PUNICODE_STRING RegistryPath, PCWSTR ValueName, PULONG Value)
 {
     /* the same plain ZwOpenKey/ZwQueryValueKey path Woa64Wdt uses for its MonitorHandoff value */
     OBJECT_ATTRIBUTES Oa;
@@ -956,7 +990,7 @@ static BOOLEAN ReadMonitorTrace(PUNICODE_STRING RegistryPath)
     HANDLE Service, Params;
     UCHAR Buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
     PKEY_VALUE_PARTIAL_INFORMATION Info = (PKEY_VALUE_PARTIAL_INFORMATION)Buffer;
-    ULONG Length, Value = 0;
+    ULONG Length;
     NTSTATUS Status;
 
     InitializeObjectAttributes(&Oa, RegistryPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
@@ -966,27 +1000,91 @@ static BOOLEAN ReadMonitorTrace(PUNICODE_STRING RegistryPath)
         InitializeObjectAttributes(&Oa, &Name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, Service, NULL);
         Status = ZwOpenKey(&Params, KEY_READ, &Oa);
         if (NT_SUCCESS(Status)) {
-            RtlInitUnicodeString(&Name, L"MonitorTrace");
+            RtlInitUnicodeString(&Name, ValueName);
             Status = ZwQueryValueKey(Params, &Name, KeyValuePartialInformation, Info, sizeof(Buffer), &Length);
             if (NT_SUCCESS(Status) && (Info->Type == REG_DWORD) && (Info->DataLength == sizeof(ULONG))) {
-                Value = *(PULONG)Info->Data;
+                *Value = *(PULONG)Info->Data;
             }
             ZwClose(Params);
         }
         ZwClose(Service);
     }
-    gDiag[2] = (ULONG)Status;
+    return Status;
+}
+
+static BOOLEAN ReadMonitorTrace(PUNICODE_STRING RegistryPath)
+{
+    ULONG Value = 0;
+
+    gDiag[2] = (ULONG)ReadParameter(RegistryPath, L"MonitorTrace", &Value);
     gDiag[3] = Value;
     return Value == 1;
+}
+
+/* the full miniport's table: the DDIs both modes share from here, the rest from Woa64Wddm.c */
+static NTSTATUS InitializeFull(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
+{
+    DRIVER_INITIALIZATION_DATA Init;
+
+    RtlZeroMemory(&Init, sizeof(Init));
+    Init.Version = DXGKDDI_INTERFACE_VERSION_WDDM2_2;
+    Init.DxgkDdiAddDevice = Woa64AddDevice;
+    Init.DxgkDdiStartDevice = Woa64StartDevice;
+    Init.DxgkDdiStopDevice = Woa64StopDevice;
+    Init.DxgkDdiRemoveDevice = Woa64RemoveDevice;
+    Init.DxgkDdiDispatchIoRequest = Woa64DispatchIoRequest;
+    Init.DxgkDdiInterruptRoutine = Woa64InterruptRoutine;
+    Init.DxgkDdiDpcRoutine = Woa64DpcRoutine;
+    Init.DxgkDdiQueryChildRelations = Woa64QueryChildRelations;
+    Init.DxgkDdiQueryChildStatus = Woa64QueryChildStatus;
+    Init.DxgkDdiQueryDeviceDescriptor = Woa64QueryDeviceDescriptor;
+    Init.DxgkDdiSetPowerState = Woa64SetPowerState;
+    Init.DxgkDdiResetDevice = Woa64ResetDevice;
+    Init.DxgkDdiUnload = Woa64Unload;
+    Init.DxgkDdiQueryInterface = Woa64QueryInterface;
+    Init.DxgkDdiControlEtwLogging = Woa64ControlEtwLogging;
+    Init.DxgkDdiQueryAdapterInfo = Woa64QueryAdapterInfo;
+    Init.DxgkDdiSetPointerPosition = Woa64SetPointerPosition;
+    Init.DxgkDdiSetPointerShape = Woa64SetPointerShape;
+    Init.DxgkDdiIsSupportedVidPn = Woa64IsSupportedVidPn;
+    Init.DxgkDdiRecommendFunctionalVidPn = Woa64RecommendFunctionalVidPn;
+    Init.DxgkDdiEnumVidPnCofuncModality = Woa64EnumVidPnCofuncModality;
+    Init.DxgkDdiSetVidPnSourceVisibility = Woa64SetVidPnSourceVisibility;
+    Init.DxgkDdiCommitVidPn = Woa64CommitVidPn;
+    Init.DxgkDdiUpdateActiveVidPnPresentPath = Woa64UpdateActiveVidPnPresentPath;
+    Init.DxgkDdiRecommendMonitorModes = Woa64RecommendMonitorModes;
+    Init.DxgkDdiQueryVidPnHWCapability = Woa64QueryVidPnHWCapability;
+    Init.DxgkDdiStopDeviceAndReleasePostDisplayOwnership = Woa64StopDeviceAndReleasePostDisplayOwnership;
+    Init.DxgkDdiSystemDisplayEnable = Woa64SystemDisplayEnable;
+    Init.DxgkDdiSystemDisplayWrite = Woa64SystemDisplayWrite;
+    Woa64FullFillInit(&Init);
+
+    return DxgkInitialize(DriverObject, RegistryPath, &Init);
 }
 
 NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
 {
     KMDDOD_INITIALIZATION_DATA Init;
     NTSTATUS Status;
+    ULONG FullWddm = 0, WddmCaps = 0;
 
     gTrace = ReadMonitorTrace(RegistryPath);
     TRACE("DENT", 0, 0);
+
+    (VOID)ReadParameter(RegistryPath, L"FullWddm", &FullWddm);
+    if (FullWddm != 0) {
+        (VOID)ReadParameter(RegistryPath, L"WddmCaps", &WddmCaps);
+        gWddmCaps = (WddmCaps == 1) ? 1 : 0;
+        TRACE("FWDM", FullWddm, WddmCaps);
+        gFullWddm = TRUE;
+        Status = InitializeFull(DriverObject, RegistryPath);
+        TRACE("FINI", Status, DXGKDDI_INTERFACE_VERSION_WDDM2_2);
+        if (NT_SUCCESS(Status)) {
+            return Status;
+        }
+        /* safety net: never leave the boot without an adapter (Basic Display is disabled in this image) */
+        gFullWddm = FALSE;
+    }
 
     RtlZeroMemory(&Init, sizeof(Init));
     Init.Version = DXGKDDI_INTERFACE_VERSION_WIN8;
@@ -1022,6 +1120,9 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     Init.DxgkDdiSystemDisplayWrite = Woa64SystemDisplayWrite;
 
     Status = DxgkInitializeDisplayOnlyDriver(DriverObject, RegistryPath, &Init);
+    if (FullWddm != 0) {
+        TRACE("FFBK", Status, 0);
+    }
     TRACE("DINI", Status, 0);
     return Status;
 }

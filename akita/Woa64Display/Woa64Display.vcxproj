@@ -42,7 +42,7 @@
     <ClCompile>
       <WarningLevel>Level4</WarningLevel>
       <TreatWarningAsError>true</TreatWarningAsError>
-      <PreprocessorDefinitions>DXGKDDI_INTERFACE_VERSION=0x300E;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>DXGKDDI_INTERFACE_VERSION=0x700A;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <DriverSign>
       <FileDigestAlgorithm>sha256</FileDigestAlgorithm>
@@ -53,6 +53,10 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="Woa64Display.c" />
+    <ClCompile Include="Woa64Wddm.c" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="Woa64Display.h" />
   </ItemGroup>
   <ItemGroup>
     <Inf Include="Woa64Display.inf" />

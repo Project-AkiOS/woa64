@@ -30,6 +30,11 @@ Woa64Display.sys = 1
 [Woa64Display_Inst]
 FeatureScore = F9
 CopyFiles = Woa64Display_Files
+AddReg = Woa64Display_Software
+
+; the full miniport mode: dxgkrnl refuses to start a full adapter whose driver key names no user-mode driver
+[Woa64Display_Software]
+HKR,, UserModeDriverName, %REG_MULTI_SZ%, "Woa64GpuUmd.dll"
 
 [Woa64Display_Files]
 Woa64Display.sys
@@ -49,6 +54,9 @@ AddReg         = Woa64Display_Parameters
 ; bring-up: report each step to the EL2 monitor (HVC #0x415A); only for firmware with that monitor
 [Woa64Display_Parameters]
 HKR, "Parameters", "MonitorTrace", %REG_DWORD%, 0x00000001
+; full WDDM miniport instead of display-only (default 0); WddmCaps 1 reports WDDM 1.3 instead of 2.0
+;HKR, "Parameters", "FullWddm", %REG_DWORD%, 0x00000001
+;HKR, "Parameters", "WddmCaps", %REG_DWORD%, 0x00000001
 
 [Strings]
 Provider                = "Akita WoA"
@@ -57,3 +65,4 @@ DiskName                = "Woa64Display installation disk"
 Woa64Display.DeviceDesc = "Display (Tensor G3 boot framebuffer)"
 Woa64Display.SvcDesc    = "Tensor G3 boot framebuffer display"
 REG_DWORD               = 0x00010001
+REG_MULTI_SZ            = 0x00010000
