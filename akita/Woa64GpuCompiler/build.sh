@@ -3,7 +3,10 @@
 # subset of Mesa's panfrost compiler (mesa/, README.md) under a thin interface of our own (w64gpucc.h). Run in WSL
 # (clang/lld/llvm-lib 19; MSVC 2017 + Windows SDK 10.0.16299 under /mnt/c for the Windows build). Nothing is generated
 # at build time and no Python is needed.
-#   bash build.sh test   native (Linux host) build with clang, then runs the self-test
+#   bash build.sh test   native (Linux host) build with clang, then runs the self-test and the DXBC front end test
+#                        (unit tests, then the blob sets: W64DXBC_BLOBS, every VS/PS must compile, default
+#                        /mnt/c/AkiWP/re/gpu/dxbc/blobs; W64DXBC_EXTRA, report only, default .../blobs-d2d;
+#                        a missing directory is skipped; W64DXBC_VERBOSE=1 prints the line of every blob)
 #   bash build.sh OUT    aarch64-pc-windows-msvc: OUT/w64gpucc.lib (static) and OUT/w64gpucc_test.exe (static CRT,
 #                        OneCore.lib + ntdll.lib, no kernel32.lib), which runs the same self-test and exits 0/1
 # W64GPUCC_MESA overrides the Mesa tree (default mesa/; maintainers point it at a fresh one to check a re-vendor).
@@ -39,7 +42,7 @@ COMMON=(-std=c11 -O2 -fno-math-errno -fno-trapping-math -fno-common -ffunction-s
         "${WARN[@]}" "${DEFS[@]}" "${INC[@]}")
 
 # sources.txt: "<all|posix|win32> <path under mesa/>"; ours are listed here.
-OURS=(w64gpucc.c stubs/pan_cut.c stubs/u_qsort.c)
+OURS=(w64gpucc.c w64dxbc.c stubs/pan_cut.c stubs/u_qsort.c)
 mesa_sources() { # $1 = posix|win32
     while read -r tag path; do
         case "$tag" in all|"$1") echo "$M/$path" ;; esac
@@ -73,7 +76,13 @@ if [ "$1" = test ]; then
     ${CC:-clang} -c "$ROOT/w64gpucc_test.c" -o "$T/test.o" "${COMMON[@]}" "${HOST[@]}"
     ${CC:-clang} -fuse-ld=lld -Wl,--gc-sections -o "$T/w64gpucc_test" "$T/test.o" "${OBJS[@]}" -lm -lpthread
     "$T/w64gpucc_test"
-    exit $?
+    ${CC:-clang} -c "$ROOT/w64dxbc_test.c" -o "$T/dxbc_test.o" "${COMMON[@]}" "${HOST[@]}"
+    ${CC:-clang} -fuse-ld=lld -Wl,--gc-sections -o "$T/w64dxbc_test" "$T/dxbc_test.o" "${OBJS[@]}" -lm -lpthread
+    "$T/w64dxbc_test" -r "${W64DXBC_BLOBS:-/mnt/c/AkiWP/re/gpu/dxbc/blobs}" \
+        -o "${W64DXBC_EXTRA:-/mnt/c/AkiWP/re/gpu/dxbc/blobs-d2d}" > "$T/dxbc.log" || { cat "$T/dxbc.log"; exit 1; }
+    if [ -n "$W64DXBC_VERBOSE" ]; then cat "$T/dxbc.log"
+    else grep -E "^(unit tests|summary|robustness: [0-9]|PASS|FAIL)|^  FAIL|^ +[0-9]+ x " "$T/dxbc.log"; fi
+    exit 0
 fi
 
 OUT=${1:?usage: build.sh OUT | test}

@@ -31,6 +31,7 @@ all src/compiler/nir/nir_dominance_lca.c
 all src/compiler/nir/nir_format_convert.c
 all src/compiler/nir/nir_from_ssa.c
 all src/compiler/nir/nir_functions.c
+all src/compiler/nir/nir_gather_info.c
 all src/compiler/nir/nir_gather_types.c
 all src/compiler/nir/nir_inline_sysval.c
 all src/compiler/nir/nir_instr_set.c

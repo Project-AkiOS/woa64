@@ -50,6 +50,7 @@ src/compiler/nir/nir_format_convert.c
 src/compiler/nir/nir_format_convert.h
 src/compiler/nir/nir_from_ssa.c
 src/compiler/nir/nir_functions.c
+src/compiler/nir/nir_gather_info.c
 src/compiler/nir/nir_gather_types.c
 src/compiler/nir/nir.h
 src/compiler/nir/nir_inline_helpers.h

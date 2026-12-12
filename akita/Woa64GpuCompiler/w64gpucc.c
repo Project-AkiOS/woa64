@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: BSD-2-Clause-Patent
  */
 #include "w64gpucc.h"
+#include "w64dxbc.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -145,25 +146,45 @@ attribute_slots(const struct glsl_type *type, bool bindless)
    return glsl_count_attribute_slots(type, false);
 }
 
-/* What the compiler leaves to the driver in a draw's shaders, as immediates: the viewport of a size x size target
- * (y down in memory), first vertex and base instance 0. */
+/* How a draw's shader gets what the compiler leaves to the driver. */
+struct draw_options {
+   unsigned fixed_viewport;        /* n: the viewport of an n x n target and zero bases as immediates; 0: FAU words */
+   uint32_t noperspective_varyings; /* VS: bit k: VAR0 + k is read without perspective correction */
+   unsigned num_ubos;              /* UBO indices the shader may use (DXBC: the 14 constant buffer slots) */
+   uint32_t pushable_ubos;         /* UBOs whose words at constant offsets the compiler may promote to FAU */
+};
+
+static nir_def *
+fau_words(nir_builder *b, unsigned components, unsigned word)
+{
+   return nir_load_push_constant(b, components, 32, nir_imm_int(b, (int)(4 * word)), .base = 0, .range = 0);
+}
+
+/* The system values: as immediates for a fixed n x n target (y down in memory, bases 0), else from the vertex
+ * shader's reserved FAU words (w64gpucc_vs_sysval). */
 static bool
 lower_draw_sysvals(nir_builder *b, nir_intrinsic_instr *in, void *data)
 {
-   const float n = (float)*(const unsigned *)data;
+   const struct draw_options *o = data;
+   const float n = (float)o->fixed_viewport;
    nir_def *value;
 
    b->cursor = nir_before_instr(&in->instr);
    switch (in->intrinsic) {
    case nir_intrinsic_load_viewport_scale:
-      value = nir_imm_vec3(b, n / 2, -n / 2, 1.0f);
+      value = o->fixed_viewport ? nir_imm_vec3(b, n / 2, -n / 2, 1.0f) : fau_words(b, 3, W64GPUCC_VS_VIEWPORT_SCALE);
       break;
    case nir_intrinsic_load_viewport_offset:
-      value = nir_imm_vec3(b, n / 2, n / 2, 0.0f);
+      value = o->fixed_viewport ? nir_imm_vec3(b, n / 2, n / 2, 0.0f) : fau_words(b, 3, W64GPUCC_VS_VIEWPORT_OFFSET);
       break;
    case nir_intrinsic_load_first_vertex:
+      value = o->fixed_viewport ? nir_imm_int(b, 0) : fau_words(b, 1, W64GPUCC_VS_FIRST_VERTEX);
+      break;
    case nir_intrinsic_load_base_instance:
-      value = nir_imm_int(b, 0);
+      value = o->fixed_viewport ? nir_imm_int(b, 0) : fau_words(b, 1, W64GPUCC_VS_BASE_INSTANCE);
+      break;
+   case nir_intrinsic_load_noperspective_varyings_pan:
+      value = nir_imm_int(b, (int)o->noperspective_varyings);
       break;
    default:
       return false;
@@ -172,17 +193,60 @@ lower_draw_sysvals(nir_builder *b, nir_intrinsic_instr *in, void *data)
    return true;
 }
 
+/* The binding model's indices to Valhall resource handles (table << 24 | index), what Mesa's panfrost driver does
+ * for itself before pan_postprocess_nir: textures, samplers, UBOs, vertex attributes and varyings. */
+static nir_def *
+res_handle(nir_builder *b, unsigned table, nir_def *index)
+{
+   if (nir_src_is_const(nir_src_for_ssa(index)))
+      return nir_imm_int(b, (int)pan_res_handle(table, nir_src_as_uint(nir_src_for_ssa(index))));
+   return nir_ior_imm(b, index, pan_res_handle(table, 0));
+}
+
+static bool
+lower_res_indices(nir_builder *b, nir_instr *instr, void *data)
+{
+   (void)data;
+   if (instr->type == nir_instr_type_tex) {
+      nir_tex_instr *tex = nir_instr_as_tex(instr);
+      tex->texture_index = pan_res_handle(W64GPUCC_TABLE_TEXTURE, tex->texture_index);
+      /* TEX_FETCH and the queries take no sampler of their own: by the compiler's ABI one is valid at index 0 */
+      tex->sampler_index = pan_res_handle(W64GPUCC_TABLE_SAMPLER,
+                                          nir_tex_instr_need_sampler(tex) ? tex->sampler_index : 0);
+      return true;
+   }
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+   switch (in->intrinsic) {
+   case nir_intrinsic_load_ubo:
+      b->cursor = nir_before_instr(instr);
+      nir_src_rewrite(&in->src[0], res_handle(b, W64GPUCC_TABLE_UBO, in->src[0].ssa));
+      return true;
+   case nir_intrinsic_load_input:
+   case nir_intrinsic_load_interpolated_input:
+      if (b->shader->info.stage != MESA_SHADER_VERTEX && b->shader->info.stage != MESA_SHADER_FRAGMENT)
+         return false;
+      nir_intrinsic_set_base(in, pan_res_handle(W64GPUCC_TABLE_ATTRIBUTE, nir_intrinsic_base(in)));
+      return true;
+   default:
+      return false;
+   }
+}
+
 /* A vertex or fragment shader through the compiler, in the order Mesa fixes (pan_compiler.h): the stage's variables
  * to I/O intrinsics after the preprocessing, the varying layout (built from the vertex shader, given to the fragment
  * shader), the postprocessing, then the system values. Takes ownership of nir. */
 static int
-compile_draw(nir_shader *nir, uint64_t gpu_id, unsigned size, struct pan_varying_layout *varyings,
+compile_draw(nir_shader *nir, uint64_t gpu_id, const struct draw_options *opt, struct pan_varying_layout *varyings,
              struct w64gpucc_result *out)
 {
    memset(out, 0, sizeof(*out));
+   const bool vs = nir->info.stage == MESA_SHADER_VERTEX;
    struct pan_compile_inputs inputs = {
       .gpu_id = gpu_id,
-      .fau = { .reserved = 0 },
+      .fau = { .reserved = vs && !opt->fixed_viewport ? W64GPUCC_VS_SYSVAL_WORDS : 0,
+               .pushable_ubos = opt->pushable_ubos },
       .varying_layout = varyings,
       .trust_varying_flat_highp_types = true,
    };
@@ -193,19 +257,33 @@ compile_draw(nir_shader *nir, uint64_t gpu_id, unsigned size, struct pan_varying
    }
 
    pan_preprocess_nir(nir, gpu_id);
-   nir_assign_io_var_locations(nir, nir_var_shader_in);
+   if (vs) {
+      /* vertex attributes keep their binding-model index (driver_location = N for vN) */
+      unsigned n = 0;
+      nir_foreach_shader_in_variable(var, nir) {
+         if (var->data.location >= VERT_ATTRIB_GENERIC0)
+            var->data.driver_location = var->data.location - VERT_ATTRIB_GENERIC0;
+         n = MAX2(n, var->data.driver_location + 1);
+      }
+      nir->num_inputs = n;
+   } else {
+      nir_assign_io_var_locations(nir, nir_var_shader_in);
+   }
    nir_assign_io_var_locations(nir, nir_var_shader_out);
    NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out, attribute_slots,
             nir_lower_io_use_interpolated_input_intrinsics);
    NIR_PASS(_, nir, nir_opt_constant_folding);
-   if (nir->info.stage == MESA_SHADER_VERTEX) {
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   NIR_PASS(_, nir, nir_shader_instructions_pass, lower_res_indices, nir_metadata_control_flow, NULL);
+   if (vs) {
       pan_varying_collect_formats(varyings, nir, gpu_id, true, false);
       pan_build_varying_layout_compact(varyings, nir, gpu_id);
    }
    pan_postprocess_nir(nir, &inputs, info);
-   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_draw_sysvals, nir_metadata_control_flow, &size);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_draw_sysvals, nir_metadata_control_flow, (void *)opt);
    NIR_PASS(_, nir, nir_opt_constant_folding);
    NIR_PASS(_, nir, nir_opt_dce);
+   nir->info.num_ubos = opt->num_ubos;
 
    struct util_dynarray binary;
    util_dynarray_init(&binary, NULL);
@@ -254,7 +332,8 @@ w64gpucc_test_draw(unsigned size, const float rgba[4], struct w64gpucc_result *v
       var->data.location = VARYING_SLOT_POS;
       nir_store_var(&b, var, nir_vec4(&b, x, y, nir_imm_float(&b, 0.0f), nir_imm_float(&b, 1.0f)), 0xf);
    }
-   if (compile_draw(b.shader, gpu_id, size, varyings, vs)) {
+   const struct draw_options opt = {.fixed_viewport = size};
+   if (compile_draw(b.shader, gpu_id, &opt, varyings, vs)) {
       free(varyings);
       return -1;
    }
@@ -265,13 +344,161 @@ w64gpucc_test_draw(unsigned size, const float rgba[4], struct w64gpucc_result *v
    var = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "color");
    var->data.location = FRAG_RESULT_DATA0;
    nir_store_var(&b, var, nir_imm_vec4(&b, rgba[0], rgba[1], rgba[2], rgba[3]), 0xf);
-   int ret = compile_draw(b.shader, gpu_id, size, varyings, fs);
+   int ret = compile_draw(b.shader, gpu_id, &opt, varyings, fs);
    free(varyings);
    if (ret) {
       w64gpucc_free(vs);
       return -1;
    }
    return 0;
+}
+
+/* -- DXBC ---------------------------------------------------------------------------------------------------------- */
+
+/* What w64gpucc_varying_layout holds. */
+struct varying_blob {
+   struct pan_varying_layout pan;
+   uint32_t map_count;
+   struct w64dxbc_varying map[W64DXBC_MAX_VARYINGS];
+};
+static_assert(sizeof(struct varying_blob) <= sizeof(struct w64gpucc_varying_layout),
+              "w64gpucc_varying_layout too small");
+
+/* A pixel shader without its vertex shader: the layout a vertex shader writing exactly the varyings this pixel
+ * shader reads (in the same slots) would have. */
+static void
+layout_from_fs_inputs(struct pan_varying_layout *layout, nir_shader *fs, uint64_t gpu_id)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, w64gpucc_nir_options(gpu_id, MESA_SHADER_VERTEX),
+                                                  "w64gpucc_fs_layout");
+   nir_foreach_shader_in_variable(in, fs) {
+      if (in->data.location < VARYING_SLOT_VAR0)
+         continue;
+      nir_variable *var = nir_variable_create(b.shader, nir_var_shader_out, in->type, in->name);
+      var->data.location = in->data.location;
+      const unsigned n = glsl_get_vector_elements(in->type);
+      nir_store_var(&b, var, nir_imm_zero(&b, n, 32), (1u << n) - 1);
+   }
+   nir_assign_io_var_locations(b.shader, nir_var_shader_out);
+   NIR_PASS(_, b.shader, nir_lower_io, nir_var_shader_out, attribute_slots, (nir_lower_io_options)0);
+   memset(layout, 0, sizeof(*layout));
+   pan_varying_collect_formats(layout, b.shader, gpu_id, true, false);
+   pan_build_varying_layout_compact(layout, b.shader, gpu_id);
+   ralloc_free(b.shader);
+}
+
+int
+w64gpucc_compile_dxbc(const void *blob, size_t size, const struct w64gpucc_dxbc_options *options,
+                      struct w64gpucc_result *out, char *error, size_t error_size)
+{
+   static const struct w64gpucc_dxbc_options defaults = {0};
+   const struct w64gpucc_dxbc_options *o = options ? options : &defaults;
+   const uint64_t gpu_id = o->gpu_id ? o->gpu_id : W64GPUCC_GPU_ID_G715;
+   struct varying_blob *vb = calloc(1, sizeof(*vb));
+   struct w64dxbc_nir_info *ni = calloc(1, sizeof(*ni));
+   nir_shader *nir = NULL;
+   int ret;
+
+   memset(out, 0, sizeof(*out));
+   if (!vb || !ni) {
+      free(vb);
+      free(ni);
+      snprintf(error, error_size, "out of memory");
+      return W64DXBC_ERROR_INTERNAL;
+   }
+   if (pan_arch(gpu_id) < 9) {
+      ret = W64DXBC_ERROR_UNSUPPORTED;
+      snprintf(error, error_size, "GPU 0x%llx: only Valhall (arch 9+)", (unsigned long long)gpu_id);
+      goto out;
+   }
+
+   struct w64dxbc_nir_options nopt = {
+      .nir_options = w64gpucc_nir_options(gpu_id, MESA_SHADER_FRAGMENT), /* the same for every stage */
+      .flags = (o->flags & W64GPUCC_DXBC_LIBRARY_AS_PS) ? W64DXBC_LIBRARY_AS_PS : 0,
+   };
+   if (o->vs_varyings) {
+      memcpy(vb, o->vs_varyings, sizeof(*vb));
+      if (vb->map_count > W64DXBC_MAX_VARYINGS) {
+         ret = W64DXBC_ERROR_FORMAT;
+         snprintf(error, error_size, "vs_varyings is not a vertex shader's layout");
+         goto out;
+      }
+      nopt.varyings = vb->map;
+      nopt.varying_count = vb->map_count;
+   }
+   if ((ret = w64dxbc_to_nir(blob, size, &nopt, &nir, ni, error, error_size)))
+      goto out;
+
+   const bool vs = nir->info.stage == MESA_SHADER_VERTEX;
+   if (vs) {
+      memset(vb, 0, sizeof(*vb));
+      vb->map_count = ni->varying_count;
+      memcpy(vb->map, ni->varyings_map, sizeof(vb->map[0]) * ni->varying_count);
+   } else if (!o->vs_varyings) {
+      layout_from_fs_inputs(&vb->pan, nir, gpu_id);
+      vb->map_count = ni->varying_count;
+      memcpy(vb->map, ni->varyings_map, sizeof(vb->map[0]) * ni->varying_count);
+   }
+
+   /* Constant buffer words read at constant offsets go to FAU (info.fau[] relocations) in pixel shaders; not in
+    * vertex shaders, where the compiler cannot mix them with the system value words it reads as push constants. A
+    * fragment shader that pushes always gets UBO 1 bytes 0-15 (cb1[0]) relocated to its FAU words 0-3: the
+    * compiler keeps that slot for blend constants. */
+   const struct draw_options dopt = {
+      .fixed_viewport = vs ? o->fixed_viewport : 0,
+      .noperspective_varyings = vs ? o->noperspective_varyings : 0,
+      .num_ubos = 14,
+      .pushable_ubos = !vs && ni->cb_used ? ni->cb_used | 0x2 : 0,
+   };
+   if (compile_draw(nir, gpu_id, &dopt, &vb->pan, out)) {
+      ret = W64DXBC_ERROR_INTERNAL;
+      snprintf(error, error_size, "the Valhall compiler failed");
+      goto out;
+   }
+
+   struct w64gpucc_info *i = &out->info;
+   i->dxbc_type = ni->program_type;
+   i->dxbc_instructions = ni->instructions;
+   i->ubos_used = ni->cb_used;
+   memcpy(i->ubo_vec4s, ni->cb_size, sizeof(i->ubo_vec4s));
+   i->textures_used[0] = ni->textures_used[0];
+   i->textures_used[1] = ni->textures_used[1];
+   i->samplers_used = ni->samplers_used;
+   i->attributes_read = ni->inputs;
+   i->varyings = ni->varyings;
+   i->flat_varyings = ni->flat_varyings;
+   i->noperspective_varyings = ni->noperspective_varyings;
+   i->centroid_varyings = ni->centroid_varyings;
+   i->sample_varyings = ni->sample_varyings;
+   i->targets_written = ni->outputs;
+   i->uses_discard = ni->uses_discard;
+   i->uses_derivatives = ni->uses_derivatives;
+   i->writes_sample_mask = ni->writes_sample_mask;
+   i->sample_shading = ni->sample_varyings || ni->reads_sample_index;
+   i->early_depth_stencil = ni->early_depth_stencil;
+   i->reads_position = ni->reads_position;
+   i->reads_front_face = ni->reads_front_face;
+   i->reads_primitive_id = ni->reads_primitive_id;
+   i->reads_sample_index = ni->reads_sample_index;
+   i->reads_vertex_id = ni->reads_vertex_id;
+   i->reads_instance_id = ni->reads_instance_id;
+   for (unsigned s = 0; s < vb->pan.count && i->varying_slot_count < 64; ++s) {
+      const struct pan_varying_slot *slot = &vb->pan.slots[s];
+      if (pan_varying_slot_is_empty(slot))
+         continue;
+      i->varying_slots[i->varying_slot_count].location = slot->location;
+      i->varying_slots[i->varying_slot_count].components = slot->ncomps;
+      i->varying_slots[i->varying_slot_count].type = slot->alu_type;
+      i->varying_slots[i->varying_slot_count].offset = slot->section == PAN_VARYING_SECTION_GENERIC ? slot->offset : -1;
+      i->varying_slot_count++;
+   }
+   memcpy(&out->varyings, vb, sizeof(*vb));
+   ret = 0;
+
+out:
+   free(vb);
+   free(ni);
+   return ret;
 }
 
 void

@@ -3,8 +3,9 @@
 The shader compiler of our Direct3D 11 user-mode driver for akita's Mali-G715 (Arm arch 11.8, Valhall ISA, CSF):
 a vendored subset of Mesa's panfrost compiler (NIR, the Bifrost/Valhall backend, the Valhall disassembler and the
 parts of Mesa's util library they need) under a thin interface of our own, `w64gpucc.h`. Mesa is used as an
-internal library only: none of its APIs, Gallium, GL or Vulkan drivers are here. The DXBC front end will sit on top
-of `w64gpucc_compile_nir()`.
+internal library only: none of its APIs, Gallium, GL or Vulkan drivers are here. Our DXBC front end (`w64dxbc.h`,
+below) translates Direct3D shader bytecode to NIR; `w64gpucc_compile_dxbc()` takes a DXBC vertex or pixel shader to
+Valhall code.
 
 The build is self-contained: every generated file is checked in under `mesa/generated/`, so building needs neither
 a Mesa checkout, nor meson, nor Python.
@@ -30,8 +31,10 @@ Our own files (everything outside `mesa/`) are BSD-2-Clause-Patent.
 
 | Path | What |
 |---|---|
-| `w64gpucc.h`, `w64gpucc.c` | Our interface: `w64gpucc_compile_nir()` (NIR in, Valhall code + `w64gpucc_info` out), `w64gpucc_disassemble()`, `w64gpucc_selftest()` |
+| `w64gpucc.h`, `w64gpucc.c` | Our interface: `w64gpucc_compile_nir()` (NIR in, Valhall code + `w64gpucc_info` out), `w64gpucc_compile_dxbc()`, `w64gpucc_disassemble()`, `w64gpucc_selftest()` |
+| `w64dxbc.h`, `w64dxbc.c` | The DXBC front end: container and SM4/SM5 token parser, SM4 VS/PS to NIR translator, binding model |
 | `w64gpucc_test.c` | The self-test program (`main`), both builds |
+| `w64dxbc_test.c` | The DXBC front end test (host build only): semantic unit tests, malformed input, blob sets |
 | `build.sh` | `bash build.sh test` (Linux host) and `bash build.sh OUT` (Windows ARM64) |
 | `sources.txt` | The Mesa `.c` files compiled, tagged `all`, `posix` or `win32` |
 | `stubs/` | Our replacements for the few upstream pieces cut (below) |
@@ -49,7 +52,8 @@ symbol, on both targets, with Mesa's debug checks on (`nir_validate.c`, `bi_vali
 exactly the ones those compiles opened (compiler dependency files of both builds).
 
 - `src/compiler/nir/`: NIR core, builder, printer, serializer, validator and the passes the panfrost pipeline
-  runs (95 `.c` files); generated: `nir_opcodes.{c,h}`, `nir_builder_opcodes.h`, `nir_intrinsics*.{c,h}`,
+  runs (96 `.c` files; `nir_gather_info.c` was added through `vendor.sh` for the DXBC path, which gathers shader
+  info before the panfrost passes as Mesa's drivers do); generated: `nir_opcodes.{c,h}`, `nir_builder_opcodes.h`, `nir_intrinsics*.{c,h}`,
   `nir_constant_expressions.c`, `nir_opt_algebraic.c` (Mesa's algebraic automaton: 3.7 million lines, 55 MB of
   the 58 MB generated; 8 MB of the test exe's 9.5 MB).
 - `src/compiler/`: `glsl_types.c` (+ generated `builtin_types.{c,h}`), `shader_enums.c`, `shader_info.h`.
@@ -108,7 +112,8 @@ Our stubs (`stubs/`, BSD-2-Clause-Patent, no upstream file edited for them):
 ## Building
 
 `bash build.sh test`: native clang build for the Linux host with asserts and Mesa's debug validation
-(`MESA_DEBUG=1`, `nir_validate`, `bi_validate`), then runs the self-test.
+(`MESA_DEBUG=1`, `nir_validate`, `bi_validate`), then runs the self-test and `w64dxbc_test` (DXBC front end, below;
+it prints the summary lines, `W64DXBC_VERBOSE=1` every blob's line; about 3 s of the ~40 s).
 
 `bash build.sh OUT`: clang 19 for `aarch64-pc-windows-msvc`, release (`-DNDEBUG -DMESA_DEBUG=0`, as Mesa's release
 builds), into `OUT/w64gpucc.lib` and `OUT/w64gpucc_test.exe`. Headers: clang's own first, then (`-idirafter`)
@@ -129,6 +134,61 @@ Notes for the driver:
   the code generated is arch 11's, but the statistics use the G57's rates, and `bifrost_compile.c`'s verbose
   statistics (`BIFROST_MESA_DEBUG=statsfull`) would dereference the NULL model.
 - Valhall programs come back padded with zero instruction words (the self-test's 16 bytes of code are 128 bytes).
+
+## DXBC front end
+
+`w64dxbc.c` is ours (no Mesa or other translator code). It parses the DXBC container (`SHDR`/`SHEX`, `ISGN`/`OSGN`
+and the `ISG1`/`OSG1`/`OSG5` variants; library `LIBF`/`LIBH` containers are recognised and refused) and the SM4/SM5
+token stream: every operand form (0/1/4 components, mask/swizzle/select_1, immediate and relative indices up to 3-D,
+32-bit immediates, extended operand tokens with neg/abs/min-precision, extended opcode tokens for sample offsets,
+`_sat`, `_z`/`_nz` tests, `customdata`). All reads are bounds-checked; malformed input returns
+`W64DXBC_ERROR_FORMAT`, valid but unhandled input `W64DXBC_ERROR_UNSUPPORTED` naming the opcode, declaration or
+operand type; nothing is skipped.
+
+The translator builds NIR for SM4/SM5 vertex and pixel shaders with the Direct3D 10 functional rules: registers are
+untyped `uvec4`s; comparisons give 0xFFFFFFFF/0 (`ne` unordered, the others ordered); `movc`/`if`/`breakc`/
+`discard` test the 32-bit pattern; float modifiers act on float operands, neg/abs on integer ones are `ineg`/`iabs`;
+`_sat` clamps NaN to 0; `ftoi`/`ftou` clamp and give 0 for NaN; `udiv` by 0 gives 0xFFFFFFFF; `rsq`, `div`, `log`,
+`exp` keep D3D's infinities; denormals flush (FTZ float controls); `discard` is a demote; early `ret` runs through a
+single-iteration loop. Opcodes handled: the SM4 ALU set (float, integer, bit operations including `countbits`,
+`firstbit_*`, `ubfe`/`ibfe`/`bfi`/`bfrev`, `sincos`, `swapc`, `deriv_*` with coarse/fine), `if`/`else`/`loop`/
+`break(c)`/`continue(c)`/`ret(c)`/`discard`, `sample`/`_b`/`_l`/`_d`/`_c`/`_c_lz`, `ld`, `ld_ms`, `resinfo`,
+indexable temps and the immediate constant buffer.
+
+Binding model (in full in `w64dxbc.h`; `w64gpucc_compile_dxbc()` turns NIR indices into Valhall resource handles
+`table << 24 | index`, tables `W64GPUCC_TABLE_*` in `w64gpucc.h`):
+
+- `cbN` is UBO N (`cbN[e]` at byte 16e); in pixel shaders words read at constant offsets may be pushed into FAU
+  (`info.fau[]` relocations for the driver).
+- `tN` is texture N, `sN` sampler N; `ld` needs a valid sampler at index 0.
+- VS `vN` is attribute N (type from the input signature); `SV_VertexID`/`SV_InstanceID` subtract per-draw bases.
+- Varyings are matched by semantic name and index: a VS gets `VAR0 + k` in its output signature order, its
+  `result.varyings` passed to the PS compile maps the PS's inputs to the same slots and memory layout. Without it
+  the PS gets a layout of its own inputs (matches a VS with the same output elements in the same order).
+  Interpolation from `dcl_input_ps`; noperspective inputs need the VS variant compiled with
+  `noperspective_varyings` = the PS's `info.noperspective_varyings`.
+- VS: FAU words 0-7 are viewport scale/offset, first vertex and base instance (`W64GPUCC_VS_*`).
+- PS `oN` is colour target N with the signature's type, `oDepth` the depth output, `oMask` the coverage mask.
+
+Not handled yet (fail with a message): geometry, hull, domain and compute shaders; `switch`/`case`, `call`/
+`label` (subroutines, and linking `lib_4_0` functions: `W64GPUCC_DXBC_LIBRARY_AS_PS` compiles one as a stand-alone
+pixel shader for tests only); `gather4*`, `lod`, `sample_info`/`sample_pos`, `eval_*`; SM5 UAVs, structured and raw
+buffers, atomics, `sync`, doubles, 64-bit immediates, `f16tof32`/`f32tof16`, interfaces; `resinfo` on buffers;
+clip and cull distances; relative indexing of `v#`/`o#`.
+
+Census (`bash build.sh test`, December 2026):
+
+| Set | Vertex | Pixel | `lib_4_0` as PS | Not VS/PS |
+|---|---|---|---|---|
+| dwmcore (`/mnt/c/AkiWP/re/gpu/dxbc/blobs`, required) | 10/10 | 4/4 (4 with a matching VS) | 113/113 | 3 library containers |
+| d2d1 (`.../blobs-d2d`, report only) | 96/96 | 176/177 (174 with a matching VS) | 10/10 | 3 library containers, 14 compute/hull/domain |
+
+The one d2d pixel shader that fails uses `dcl_resource_structured`/`ld_structured` (SM5). Opcodes the VS/PS of
+both sets use: the arithmetic set above plus `sample`, `ld`, `discard`, `countbits`, `round_*`, `exp`/`log`.
+
+`w64dxbc_test` also checks 45 semantic cases with a small SM4 assembler (programs constant-folded on the host, the
+output bit patterns compared with D3D's rules), a full VS + PS compile with semantic linking, malformed input and
+random mutations of a small shader and of the blob sets (errors, never crashes, `nir_validate` on every result).
 
 ## Re-vendoring
 
