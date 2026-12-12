@@ -111,6 +111,7 @@
 #define AS_MEMATTR              0x08            /* 64 bits */
 #define AS_COMMAND              0x18
 #define AS_FAULTSTATUS          0x1c
+#define AS_FAULTADDRESS         0x20            /* 64 bits */
 #define AS_STATUS               0x28
 #define AS_TRANSCFG             0x30            /* 64 bits */
 #define AS_LOCKADDR             0x10            /* 64 bits: a region's base | log2(its size) - 1 */
@@ -1700,9 +1701,10 @@ static BOOLEAN GpuStream(PDEVICE_CONTEXT Ctx, ULONG64 *Cmd, ULONG N, ULONG Seq, 
 {
     volatile ULONG *SeqWord = gTarget + SEQ_OFF / 4;
     LARGE_INTEGER Freq, T0, T1;
-    ULONG i;
+    ULONG i, Mmu = 0, Fatal = 0, FaultWas = gUserOut[CS_FAULT / 4];
 
     SeqWord[0] = SeqWord[1] = SeqWord[2] = SeqWord[3] = 0;     /* the sync object: a 64-bit number, an error word */
+    Wr(Ctx, MMU_IRQ_CLEAR, 0xffffffff);
     /* the shader cores' stores cleaned out of the LSC and L2 before the number is stored (panvk's way: MOVE32 a
      * flush id register 0; FLUSH_CACHE2 L2 clean, LSC clean, signalling scoreboard 4, one of the stream's; WAIT on
      * it; Mesa's v11 genxml layout) -- without it the number came first and the shader's word up to 100 us later */
@@ -1744,6 +1746,13 @@ static BOOLEAN GpuStream(PDEVICE_CONTEXT Ctx, ULONG64 *Cmd, ULONG N, ULONG Seq, 
         if (*SeqWord == Seq) {
             break;
         }
+        /* the job's address space faulted (page fault: bit 1; bus fault: bit 17 -- AS1's), or its stream stopped
+         * with a fatal error: it will not finish */
+        Mmu = Rd(Ctx, MMU_IRQ_RAWSTAT) & 0x00020002;
+        Fatal = gUserOut[CS_FATAL / 4];
+        if (Mmu != 0 || Fatal != 0) {
+            break;
+        }
         if ((ULONG64)(T1.QuadPart - T0.QuadPart) * 1000 / (ULONG64)Freq.QuadPart >= TimeoutMs) {
             break;
         }
@@ -1770,11 +1779,25 @@ static BOOLEAN GpuStream(PDEVICE_CONTEXT Ctx, ULONG64 *Cmd, ULONG N, ULONG Seq, 
     if (*SeqWord != Seq) {
         /* the job did not finish in its time: whatever holds the stream (a shader that loops, a wait never
          * answered) is not looked for -- the GPU is stopped and brought up again from its reset, as at boot */
-        Result->Status = STATUS_IO_TIMEOUT;
-        TRACE("GJTO", PACK(Seq, Result->Extract), PACK(gRingUsed, *SeqWord));
-        FwState(Ctx);
+        if (Mmu != 0) {
+            Result->Status = STATUS_ACCESS_VIOLATION;
+            Result->Fault = Rd(Ctx, AS1 + AS_FAULTSTATUS);
+            Result->FaultAddress = Rd64(Ctx, AS1 + AS_FAULTADDRESS);
+            TRACE("GJMF", PACK(Seq, Result->Fault), Result->FaultAddress);
+        } else if (Fatal != 0) {
+            Result->Status = STATUS_ILLEGAL_INSTRUCTION;
+            Result->Fault = Fatal;
+            TRACE("GJFT", PACK(Seq, Fatal), PACK(gUserOut[CS_FAULT / 4], Result->Extract));
+        } else {
+            Result->Status = STATUS_IO_TIMEOUT;
+            TRACE("GJTO", PACK(Seq, Result->Extract), PACK(gRingUsed, *SeqWord));
+            FwState(Ctx);
+        }
         GpuRestart(Ctx);
         return FALSE;
+    }
+    if (gUserOut[CS_FAULT / 4] != FaultWas) {
+        Result->Fault = gUserOut[CS_FAULT / 4];
     }
     return TRUE;
 }
@@ -1958,7 +1981,7 @@ VOID GpuInCallerContext(WDFDEVICE Device, WDFREQUEST Request)
                 Cmd[N++] = 3ULL << 56 | 0xffffULL << 16;                        /* WAIT on every scoreboard */
                 Cmd[N++] = 28ULL << 56 | 8ULL << 32 | 0xf0;                     /* SB_MASK_STREAM 0xf0 */
                 (void)GpuStream(Ctx, Cmd, N, ++gSeq, In.TimeoutMs, R);
-                if (gSubmits++ < 8) {
+                if (gSubmits++ < 12) {
                     TRACE("GSUB", PACK((ULONG)(ULONG_PTR)PsGetCurrentProcessId(), R->Status),
                           PACK(R->Microseconds, gBinds));
                 }

@@ -35,7 +35,7 @@
 #define IOCTL_W64GPU_BO_FREE    CTL_CODE(W64GPU_DEVICE_TYPE, 0x803, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 #define IOCTL_W64GPU_SUBMIT     CTL_CODE(W64GPU_DEVICE_TYPE, 0x804, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 
-#define W64GPU_VERSION          3u
+#define W64GPU_VERSION          4u
 #define W64GPU_CLIENT_VA        0x100000000ULL  /* a client's buffer objects are at and above this GPU address */
 #define W64GPU_BO_MOST          0x1000000u      /* bytes of one buffer object */
 #define W64GPU_BOS_MOST         64u             /* buffer objects of a client */
@@ -94,8 +94,16 @@ typedef struct _W64GPU_SUBMIT {
 } W64GPU_SUBMIT;
 
 typedef struct _W64GPU_RESULT {
-    LONG Status;                /* NTSTATUS of the job: 0, or STATUS_IO_TIMEOUT (the GPU was then restarted; INFO's Ready says if it is back) */
+    LONG Status;                /* NTSTATUS of the job: 0; STATUS_ACCESS_VIOLATION (it touched an address not mapped,
+                                 * or against its mapping: Fault, FaultAddress); STATUS_ILLEGAL_INSTRUCTION (the
+                                 * command stream stopped with a fatal error: Fault is the queue's CS_FATAL);
+                                 * STATUS_IO_TIMEOUT. After any of the three the GPU was restarted (INFO's Ready says
+                                 * if it is back); buffer objects stay as they were */
     ULONG Sequence;             /* the job's number */
     ULONG Microseconds;         /* from the doorbell to the sequence number seen */
     ULONG Extract;              /* how far the queue had read */
+    ULONG Fault;                /* the address space's fault status, or the queue's fatal word; with Status 0, the
+                                 * queue's (non-fatal) fault word if the job changed it */
+    ULONG Reserved;
+    ULONG64 FaultAddress;
 } W64GPU_RESULT;

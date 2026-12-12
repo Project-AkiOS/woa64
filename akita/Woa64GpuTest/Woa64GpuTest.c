@@ -7,7 +7,8 @@
  *   3. the driver's own hand-assembled shader;
  *   4. two clients (two handles), each with buffer objects of its own at the same GPU addresses: the shader, its
  *      descriptors and the command stream written here into them, submitted in turn (IOCTL_W64GPU_SUBMIT), each
- *      client's output read straight from its mapping; then a freed buffer's stream refused.
+ *      client's output read straight from its mapping; a job storing to an unmapped address ends as an access
+ *      violation and the next jobs run; then a freed buffer's stream refused.
  * What came back goes to C:\Data\Users\Public\Documents\Woa64Gpu.log (Device Portal's file API reads PublicDocuments).
  * Then it stops.
  *
@@ -92,6 +93,8 @@ static BOOL Job(HANDLE Gpu, const char *What, const void *Code, ULONG CodeBytes,
     return NT_SUCCESS(Status) && R->Status == 0;
 }
 
+static ULONG64 gFaultAddress;
+
 typedef struct _CLIENT {
     HANDLE Gpu;
     W64GPU_BO Code, Data;
@@ -136,12 +139,12 @@ static BOOL ClientMake(CLIENT *C, OBJECT_ATTRIBUTES *Oa, const char *Who)
 
 /* the client's job: its shader over Groups x 1 x 1 workgroups storing into its data buffer at OUT_OFF; everything
  * the GPU reads is written here. The job's status. */
-static LONG ClientRun(CLIENT *C, const char *Who, const struct w64gpucc_result *Res, ULONG Groups)
+static LONG ClientRun(CLIENT *C, const char *Who, const struct w64gpucc_result *Res, ULONG Groups, ULONG64 Where)
 {
     UCHAR *Data = (UCHAR *)(ULONG_PTR)C->Data.UserVa;
     ULONG *D = (ULONG *)(Data + DESC_OFF);
     ULONG64 *Cmd = (ULONG64 *)(Data + STREAM_OFF);
-    ULONG64 Spd = C->Data.GpuVa + DESC_OFF, Out = C->Data.GpuVa + OUT_OFF;
+    ULONG64 Spd = C->Data.GpuVa + DESC_OFF, Out = Where != 0 ? Where : C->Data.GpuVa + OUT_OFF;
     W64GPU_SUBMIT Submit;
     W64GPU_RESULT R;
     NTSTATUS Status;
@@ -188,6 +191,10 @@ static LONG ClientRun(CLIENT *C, const char *Who, const struct w64gpucc_result *
     Status = Ioctl(C->Gpu, IOCTL_W64GPU_SUBMIT, &Submit, sizeof(Submit), &R, sizeof(R));
     fprintf(gLog, "client %s: submit %lu instructions, %lu groups: status %08lx, job %08lx, %lu us\n", Who, N, Groups,
             (ULONG)Status, (ULONG)R.Status, R.Microseconds);
+    if (R.Status != 0 || R.Fault != 0) {
+        fprintf(gLog, "  fault %08lx at gpu %llx\n", R.Fault, R.FaultAddress);
+    }
+    gFaultAddress = R.FaultAddress;
     return NT_SUCCESS(Status) ? R.Status : (LONG)Status;
 }
 
@@ -220,8 +227,8 @@ static ULONG TestClients(OBJECT_ATTRIBUTES *Oa, ULONG Value)
             for (Round = 0; Round < 3; Round++) {
                 ULONG Groups = 64u << (2 * Round);      /* 64, 256, 1024 */
 
-                Sa = ClientRun(&A, "a", &ResA, Groups);
-                Sb = ClientRun(&B, "b", &ResB, Groups);
+                Sa = ClientRun(&A, "a", &ResA, Groups, 0);
+                Sb = ClientRun(&B, "b", &ResB, Groups, 0);
                 BadA = ClientWrong(&A, Groups, Value + 0xa00);  /* (after b's job: a's pages untouched by it) */
                 BadB = ClientWrong(&B, Groups, Value + 0xb00);
                 fprintf(gLog, "  round %lu: a %lu wrong, b %lu wrong of %lu\n", Round, BadA, BadB, Groups);
@@ -230,6 +237,20 @@ static ULONG TestClients(OBJECT_ATTRIBUTES *Oa, ULONG Value)
                 }
                 if (Sb != 0 || BadB != 0) {
                     Passed &= ~0x20u;
+                }
+            }
+            /* a's shader storing where nothing is mapped: the job ends as an access violation naming the address,
+             * and both clients' buffers serve the next jobs as before */
+            {
+                ULONG64 Nowhere = A.Data.GpuVa + 0x40000000;
+
+                Sa = ClientRun(&A, "a (faulting)", &ResA, 4, Nowhere);
+                BadA = Sa == (LONG)0xc0000005 && gFaultAddress >= Nowhere && gFaultAddress < Nowhere + 16;
+                Sa = ClientRun(&A, "a", &ResA, 256, 0);
+                Sb = ClientRun(&B, "b", &ResB, 256, 0);
+                if (BadA && Sa == 0 && Sb == 0 && ClientWrong(&A, 256, Value + 0xa00) == 0 &&
+                    ClientWrong(&B, 256, Value + 0xb00) == 0) {
+                    Passed |= 0x80;
                 }
             }
             /* a's data buffer freed: its stream is no longer a's to submit; b still runs */
@@ -247,7 +268,7 @@ static ULONG TestClients(OBJECT_ATTRIBUTES *Oa, ULONG Value)
                 Sb = (LONG)Ioctl(A.Gpu, IOCTL_W64GPU_SUBMIT, &Submit, sizeof(Submit), &R, sizeof(R));
             }
             fprintf(gLog, "free a's data bo: %08lx; its stream submitted after: %08lx\n", (ULONG)Sa, (ULONG)Sb);
-            if (Sa == 0 && Sb == (LONG)0xc000000d && ClientRun(&B, "b", &ResB, 16) == 0 &&
+            if (Sa == 0 && Sb == (LONG)0xc000000d && ClientRun(&B, "b", &ResB, 16, 0) == 0 &&
                 ClientWrong(&B, 16, Value + 0xb00) == 0) {
                 Passed |= 0x40;
             }
@@ -359,7 +380,7 @@ static void Test(void)
     if (Job(Gpu, "job 3 (hand-assembled)", Shader, sizeof(Shader), NULL, 1, 16) && Words[0] == 0x600df00d) {
         Passed |= 8;
     }
-    fprintf(gLog, "passed: %lx of 7f\n", Passed);
+    fprintf(gLog, "passed: %lx of ff\n", Passed);
 
     /* the verdict where the monitor's trace has it too: a last job whose word is 0x7e570000 | Passed (the driver
      * traces a user-mode job's first word) */
