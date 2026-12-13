@@ -71,6 +71,7 @@
  *   SUBM  SubmitCommand: fence | flags<<32, Start<<32 | End
  *   SUBX  SubmitCommand: submission not executable (bad private data or range): fence, line
  *   PREE  PreemptCommand: PreemptionFenceId, node           QCFN  QueryCurrentFence: fence returned, 0
+ *   PRDN  preemption reported: PreemptionFenceId, last completed fence
  *   RSTO  ResetFromTimeout: submitted, completed            RSTR  RestartFromTimeout
  *   QDEG  QueryDependentEngineGroup: node, engine           QENS  QueryEngineStatus: node, engine
  *   RSEN  ResetEngine: node, LastAbortedFenceId             CDBG  CollectDbgInfo: Reason, BufferSize
@@ -1765,6 +1766,7 @@ static VOID HandlePreempt(W64_FULL *F)
     Data.DmaPreempted.NodeOrdinal = Req.NodeOrdinal;
     Data.DmaPreempted.EngineOrdinal = Req.EngineOrdinal;
     W64Notify(F, &Data);
+    TRACE_FEW("PRDN", Req.PreemptionFenceId, (ULONG)F->LastCompleted);
 }
 
 static VOID DumpCounters(W64_FULL *F)
