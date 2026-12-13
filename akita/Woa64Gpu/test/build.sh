@@ -1,12 +1,12 @@
 #!/bin/bash
 # Woa64GpuTest: the user-mode test client of \\.\Woa64Gpu (a service program for test images). It links the shader
-# compiler: ../Woa64GpuCompiler is built first (its build.sh, into a temporary directory). Run in WSL (clang/lld 19;
+# compiler: ../compiler is built first (its build.sh, into a temporary directory). Run in WSL (clang/lld 19;
 # MSVC 2017 + Windows SDK 10.0.16299 under /mnt/c).
 #   bash build.sh OUT    OUT/Woa64GpuTest.exe (ARM64, static C runtime, OneCore.lib + ntdll.lib, no kernel32.lib)
 # `ak --target woa64 drivers Woa64GpuTest` calls this and kit-signs the result.
 set -e
 ROOT=$(cd "$(dirname "$0")" && pwd)
-CC_DIR="$ROOT/../Woa64GpuCompiler"
+CC_DIR="$ROOT/../compiler"
 OUT=${1:?usage: build.sh OUT}
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
@@ -23,7 +23,7 @@ clang --target=aarch64-pc-windows-msvc -fms-compatibility-version=19.16 -std=c11
     -idirafter "$VC/include" -idirafter "$KITS/Include/$SDK/ucrt" -idirafter "$KITS/Include/$SDK/um" \
     -idirafter "$KITS/Include/$SDK/shared" -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -DWIN32_LEAN_AND_MEAN \
     -D_CRT_SECURE_NO_WARNINGS -Wno-unknown-pragmas -Wno-microsoft-enum-value -Wno-pragma-pack \
-    -I"$CC_DIR" -I"$ROOT/../Woa64Gpu" -c "$ROOT/Woa64GpuTest.c" -o "$B/Woa64GpuTest.obj"
+    -I"$CC_DIR" -I"$ROOT/../kmd" -c "$ROOT/Woa64GpuTest.c" -o "$B/Woa64GpuTest.obj"
 lld-link /nologo /machine:arm64 /subsystem:windows /entry:mainCRTStartup /opt:ref /opt:icf /dynamicbase \
     /out:"$OUT/Woa64GpuTest.exe" "$B/Woa64GpuTest.obj" "$B/cc/w64gpucc.lib" \
     /libpath:"$VC/lib/onecore/arm64" /libpath:"$KITS/Lib/$SDK/ucrt/arm64" /libpath:"$KITS/Lib/$SDK/um/arm64" \
