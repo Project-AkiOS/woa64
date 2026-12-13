@@ -445,6 +445,8 @@ typedef struct _W64_COUNTERS {
 
 #define W64_NCOUNTERS 18
 
+#define W64_BANDS           4       /* threads of the full scanout copy, the worker among them */
+
 struct _W64_FULL {
     PWOA64_DISPLAY      Dev;
     volatile LONG       Started;
@@ -474,6 +476,16 @@ struct _W64_FULL {
     FAST_MUTEX          ExecMutex;      /* held while one submission executes and completes */
     KEVENT              WorkEvent;
     PKTHREAD            Worker;
+    /* helpers of the full scanout copy: each copies one band of the picture (ScanoutBands) */
+    struct _W64_BAND {
+        struct _W64_FULL *F;
+        PKTHREAD        Thread;
+        KEVENT          Go, Done;
+        const UCHAR     *Va;
+        LONG            Pitch;
+        RECT            R;
+    }                   Band[W64_BANDS - 1];
+    volatile LONG       StopBands;
     volatile LONG       StopWorker;
     KDPC                WakeDpc;        /* SetVidPnSourceAddress may run at DIRQL: wake the worker from a DPC */
 
@@ -1165,18 +1177,74 @@ static VOID ProbeAperture(W64_FULL *F, LONGLONG Addr)
 }
 
 /* the whole current primary to the framebuffer */
+static VOID W64BandThread(PVOID Context)
+{
+    struct _W64_BAND *B = (struct _W64_BAND *)Context;
+
+    for (;;) {
+        (VOID)KeWaitForSingleObject(&B->Go, Executive, KernelMode, FALSE, NULL);
+        if (B->F->StopBands) {
+            break;
+        }
+        Woa64FbCopyRect(B->F->Dev, B->Va, B->Pitch, &B->R);
+        KeSetEvent(&B->Done, 0, FALSE);
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+/* The whole desktop to the panel in W64_BANDS bands of whole 4-row blocks (the reduction works in such blocks), the
+ * last by this thread: (r130) one thread took 40 to 70 ms for it. */
+static VOID ScanoutBands(W64_FULL *F, const UCHAR *Va, const W64_SURF *S)
+{
+    PWOA64_DISPLAY Dev = F->Dev;
+    LONG Height = (LONG)Dev->DeskHeight, Step = ((Height / W64_BANDS) + 3) & ~3, Top = 0;
+    BOOLEAN Sent[W64_BANDS - 1];
+    RECT R;
+    ULONG i;
+
+    ScanoutRects(F, Va, S, NULL, 0);            /* (its checks, and the bands above and below cleared once) */
+    if (!Dev->Visible || Dev->Fb == NULL || !SurfCoversDesk(Dev, S)) {
+        return;
+    }
+    R.left = 0;
+    R.right = (LONG)Dev->DeskWidth;
+    for (i = 0; i < W64_BANDS - 1; i++) {
+        struct _W64_BAND *B = &F->Band[i];
+
+        Sent[i] = FALSE;
+        if (B->Thread == NULL || Top + Step >= Height) {
+            continue;
+        }
+        B->Va = Va;
+        B->Pitch = (LONG)S->Pitch;
+        B->R = R;
+        B->R.top = Top;
+        B->R.bottom = Top + Step;
+        Top += Step;
+        Sent[i] = TRUE;
+        KeSetEvent(&B->Go, 0, FALSE);
+    }
+    R.top = Top;
+    R.bottom = Height;
+    Woa64FbCopyRect(Dev, Va, (LONG)S->Pitch, &R);
+    for (i = 0; i < W64_BANDS - 1; i++) {
+        if (Sent[i]) {
+            (VOID)KeWaitForSingleObject(&F->Band[i].Done, Executive, KernelMode, FALSE, NULL);
+        }
+    }
+    KeMemoryBarrier();
+}
+
 static VOID ScanoutFull(W64_FULL *F)
 {
     LARGE_INTEGER Freq, T0, T1;
 
-    PWOA64_DISPLAY Dev = F->Dev;
     W64_MAP M;
-    RECT R;
     PUCHAR Va;
 
     /* segment 2 (standard primaries) or the aperture (primaries of the UMD) */
     if (!F->Cur.Valid || (F->Cur.Seg != W64_SEG_MEMORY && F->Cur.Seg != W64_SEG_APERTURE) ||
-        !SurfCoversDesk(Dev, &F->Cur.Surf)) {
+        !SurfCoversDesk(F->Dev, &F->Cur.Surf)) {
         TRACE_FEW("WSKP", F->Cur.Seg, ((ULONG64)F->Cur.Surf.Width << 32) | F->Cur.Surf.Height);
         return;
     }
@@ -1188,11 +1256,7 @@ static VOID ScanoutFull(W64_FULL *F)
     if (Va == NULL) {
         return;
     }
-    R.left = 0;
-    R.top = 0;
-    R.right = (LONG)Dev->DeskWidth;
-    R.bottom = (LONG)Dev->DeskHeight;
-    ScanoutRects(F, Va, &F->Cur.Surf, &R, 1);
+    ScanoutBands(F, Va, &F->Cur.Surf);
     UnmapSeg(&M);
     T1 = KeQueryPerformanceCounter(NULL);
     TRACE_FEW("WFLT", ((ULONG64)F->Cur.Seg << 32) | F->Dev->Visible,
@@ -1826,6 +1890,29 @@ NTSTATUS Woa64FullStart(PWOA64_DISPLAY Dev, PDXGK_START_INFO StartInfo)
         F->Timer = NULL;
         return Status;
     }
+    /* the scanout helpers: without one, the worker copies that band itself */
+    InterlockedExchange(&F->StopBands, 0);
+    {
+        ULONG i;
+
+        for (i = 0; i < W64_BANDS - 1; i++) {
+            struct _W64_BAND *B = &F->Band[i];
+            HANDLE Helper;
+
+            B->F = F;
+            B->Thread = NULL;
+            KeInitializeEvent(&B->Go, SynchronizationEvent, FALSE);
+            KeInitializeEvent(&B->Done, SynchronizationEvent, FALSE);
+            if (NT_SUCCESS(PsCreateSystemThread(&Helper, THREAD_ALL_ACCESS, &Oa, NULL, NULL, W64BandThread, B))) {
+                if (!NT_SUCCESS(ObReferenceObjectByHandle(Helper, THREAD_ALL_ACCESS, *PsThreadType, KernelMode,
+                                                          (PVOID *)&B->Thread, NULL))) {
+                    /* (it waits for a Go that never comes while this adapter runs, and ends with the next stop) */
+                    B->Thread = NULL;
+                }
+                ZwClose(Helper);
+            }
+        }
+    }
     InterlockedExchange(&F->Started, 1);
     return STATUS_SUCCESS;
 }
@@ -1851,6 +1938,22 @@ VOID Woa64FullStop(PWOA64_DISPLAY Dev)
         (VOID)KeWaitForSingleObject(F->Worker, Executive, KernelMode, FALSE, NULL);
         ObDereferenceObject(F->Worker);
         F->Worker = NULL;
+    }
+    InterlockedExchange(&F->StopBands, 1);
+    {
+        ULONG i;
+
+        for (i = 0; i < W64_BANDS - 1; i++) {
+            if (F->Band[i].F == NULL) {
+                continue;                       /* (never started) */
+            }
+            KeSetEvent(&F->Band[i].Go, 0, FALSE);
+            if (F->Band[i].Thread != NULL) {
+                (VOID)KeWaitForSingleObject(F->Band[i].Thread, Executive, KernelMode, FALSE, NULL);
+                ObDereferenceObject(F->Band[i].Thread);
+                F->Band[i].Thread = NULL;
+            }
+        }
     }
     KeFlushQueuedDpcs();
     KeAcquireSpinLock(&F->QueueLock, &OldIrql);
