@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """appspkg.py KIT OEMINPUT APPS OUT PKGXML FM...
+   appspkg.py --stubs KIT OEMINPUT APPS FM...
 
 The kit's image has most of its applications as stubs that the Store was to replace with the application, and the
 others in their 2016-2017 versions. The Store no longer serves this system. This makes one OEM package source,
@@ -10,15 +11,21 @@ PKGXML with its files under OUT\\Woa64Apps, that installs at first boot
   - for every application the kit provisions: the archive's version of it; or, for a stub the archive has nothing
     for, the full application of the kit's own *FullAppOnData* package,
 
-through the system's own preinstall mechanism, without changing a file of the kit's packages. AppPreInstaller.exe
+through the system's own preinstall mechanism, without changing a file of the kit's packages.
+
+A stub that gets its application this way is not installed first: --stubs prints the kit packages (file names) that
+only bring such a stub, for the image build to leave out of the feature manifest. Their licence files, which the
+application needs as the stub did, are then taken into this package (the Xaps copy the provisioning file names, and
+the one for the licence service's install directory). AppPreInstaller.exe
 (started by the setup experience) applies MPAP_*_*.provxml from a fixed list of directories in order, one package per
 file; the ones used here:
 
   \\Programs\\CommonFiles\\Provisioning\\OEM       before every application: the frameworks (a framework has to be
                                                 registered before a package that depends on it is installed)
   \\Windows\\SysARM32\\Provisioning\\Microsoft     the kit's applications and stubs
-  \\Windows\\SysARM32\\Provisioning\\OEM           after them: our versions, installed over the kit's as an update (the
-                                                other order would put the kit's older version back)
+  \\Windows\\SysARM32\\Provisioning\\OEM           after them: our versions; over an application of the kit's that
+                                                stays in the image this is an update (the other order would put
+                                                the kit's older version back)
 
 A file here carries only ProductID, AppXPath, LicensePath, FullyPreInstall and UninstallDisabled: an error in a
 file's parameters ends the whole run, a package that fails to install does not. ProductID and the licence are the
@@ -111,14 +118,16 @@ def provxml(kind, parms):
     return '\r\n'.join(x).encode()
 
 
-def main(kit, oeminput, apps, out, pkgxml, fms):
+def main(kit, oeminput, apps, out, pkgxml, fms, dry=False):
+    """dry: nothing is written; returns the kit packages of the stubs that are replaced"""
     import xml.etree.ElementTree as ET
     device = ET.parse(oeminput).getroot().findtext(secpolicy.NS + 'Device').strip()
     index = json.load(open(os.path.join(apps, 'index.json'), encoding='utf-8'))['files']
-    dest = os.path.join(out, 'Woa64Apps')
-    shutil.rmtree(dest, ignore_errors=True)
-    os.makedirs(dest)
-    files, notes = [], []                               # (file name, PkgGen destination)
+    dest = os.path.join(out, 'Woa64Apps') if not dry else None
+    if not dry:
+        shutil.rmtree(dest, ignore_errors=True)
+        os.makedirs(dest)
+    files, notes, stubs = [], [], []                    # files: (file name, PkgGen destination)
 
     def archive(e):
         src = os.path.join(apps, 'packages', e['file'])
@@ -127,12 +136,14 @@ def main(kit, oeminput, apps, out, pkgxml, fms):
                      % (src, apps))
         ext = '.appxbundle' if src.lower().endswith('bundle') else '.appx'
         name = '%s_%s%s' % (e['name'], e['version'], ext)
-        shutil.copy(src, os.path.join(dest, name))
+        if not dry:
+            shutil.copy(src, os.path.join(dest, name))
         files.append((name, '$(runtime.commonfiles)\\Xaps\\Woa64Apps'))
         return name
 
     def add_provxml(name, where, kind, parms):
-        open(os.path.join(dest, name), 'wb').write(provxml(kind, parms))
+        if not dry:
+            open(os.path.join(dest, name), 'wb').write(provxml(kind, parms))
         files.append((name, where))
 
     newest = {}
@@ -159,7 +170,8 @@ def main(kit, oeminput, apps, out, pkgxml, fms):
                     notes.append('%s: a stub, and neither the archive nor the kit has the application' % name)
                     continue
                 pkg = 'kit.' + base
-                extract(full[0][0], full[0][1], os.path.join(dest, pkg))
+                if not dry:
+                    extract(full[0][0], full[0][1], os.path.join(dest, pkg))
                 files.append((pkg, '$(runtime.commonfiles)\\Xaps\\Woa64Apps'))
                 what = 'kit %s' % os.path.basename(full[0][0])
             else:
@@ -167,13 +179,18 @@ def main(kit, oeminput, apps, out, pkgxml, fms):
                     notes.append('%s: the kit\'s version stays' % name)
                 continue
             lic = p.get('licensepath')
-            if lic and not k['selected']:               # an application the image does not have: its licence too
+            stub = k['selected'] and bool(p.get('altpackagepathondata') or p.get('altpackagepathonsystem'))
+            if stub:
+                stubs.append(os.path.basename(k['cab']))
+            if lic and (stub or not k['selected']):     # the kit's package is not in the image: its licence too
                 base = lic.replace('/', '\\').rsplit('\\', 1)[-1]
                 m = member(k['files'], base)
                 lic = None
                 if m:
-                    extract(k['cab'], m, os.path.join(dest, base))
+                    if not dry:
+                        extract(k['cab'], m, os.path.join(dest, base))
                     files.append((base, '$(runtime.commonfiles)\\Xaps\\Woa64Apps'))
+                    files.append((base, '$(runtime.clipAppLicenseInstall)'))
                     lic = XAPS + base
             parms = [('ProductID', p['productid']), ('AppXPath', XAPS + pkg)]
             if lic:
@@ -181,10 +198,13 @@ def main(kit, oeminput, apps, out, pkgxml, fms):
             parms += [('FullyPreInstall', 'true'), ('UninstallDisabled', p.get('uninstalldisabled', 'false').lower())]
             add_provxml('MPAP_Woa64App.%s_001.provxml' % name, '$(runtime.windows)\\SysARM32\\Provisioning\\OEM',
                         'AppXPackage', parms)
-            notes.append('%s: %s%s' % (name, what, '' if k['selected'] else ' (not in the kit\'s image)'))
+            notes.append('%s: %s%s' % (name, what, ' (instead of the stub)' if stub else
+                                       '' if k['selected'] else ' (not in the kit\'s image)'))
         for (kind, name), e in sorted(newest.items()):
             if kind == 'app' and name not in kitapps:
                 notes.append('%s: in the archive, not provisioned by the kit: left out' % name)
+    if dry:
+        return stubs
     x = ['<?xml version="1.0" encoding="utf-8"?>',
          '<!-- Woa64Apps: applications and frameworks installed at first boot over the kit\'s stubs and older versions.',
          '     Generated by tools/appspkg.py from the apps archive and the kit; that file says how. -->',
@@ -197,11 +217,14 @@ def main(kit, oeminput, apps, out, pkgxml, fms):
     open(pkgxml, 'w', newline='\r\n').write('\n'.join(x))
     for n in notes:
         print('appspkg:', n)
-    size = sum(os.path.getsize(os.path.join(dest, f)) for f, _ in files)
+    size = sum(os.path.getsize(os.path.join(dest, f)) for f in {f for f, _ in files})
     print('appspkg: %d files, %d MiB' % (len(files), size >> 20))
 
 
 if __name__ == '__main__':
+    if len(sys.argv) >= 6 and sys.argv[1] == '--stubs':
+        print('\n'.join(main(sys.argv[2], sys.argv[3], sys.argv[4], None, None, sys.argv[5:], dry=True)))
+        sys.exit(0)
     if len(sys.argv) < 7:
         sys.exit(__doc__)
     main(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6:])
