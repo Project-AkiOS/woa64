@@ -456,6 +456,8 @@ struct _W64_FULL {
 
     /* segment 1: PFN of each aperture page, 0 = unmapped */
     PPFN_NUMBER         ApPfn;
+    ULONG               ApCache;            /* MEMORY_CACHING_TYPE for CPU maps of aperture pages (probed) */
+    BOOLEAN             ApProbed;
     ULONG               ApPages;
 
     /* submissions: a ring under QueueLock */
@@ -926,7 +928,14 @@ static VOID W64Notify(W64_FULL *F, DXGKARGCB_NOTIFY_INTERRUPT_DATA *Data)
 /* CPU access to segment ranges                                                                                     */
 
 /* the CPU address of [Addr, Addr + Size) in segment Seg (1 or 2); NULL if it is not entirely mapped */
+static PUCHAR MapSegAs(W64_FULL *F, ULONG Seg, LONGLONG Addr, ULONG64 Size, W64_MAP *M, ULONG Cache);
+
 static PUCHAR MapSeg(W64_FULL *F, ULONG Seg, LONGLONG Addr, ULONG64 Size, W64_MAP *M)
+{
+    return MapSegAs(F, Seg, Addr, Size, M, F->ApProbed ? F->ApCache : (ULONG)MmCached);
+}
+
+static PUCHAR MapSegAs(W64_FULL *F, ULONG Seg, LONGLONG Addr, ULONG64 Size, W64_MAP *M, ULONG Cache)
 {
     ULONG64 Off, First, Pages, i;
     PMDL Mdl;
@@ -987,7 +996,8 @@ static PUCHAR MapSeg(W64_FULL *F, ULONG Seg, LONGLONG Addr, ULONG64 Size, W64_MA
         Pfn[i] = F->ApPfn[First + i];
     }
     Mdl->MdlFlags |= MDL_PAGES_LOCKED;
-    Va = MmMapLockedPagesSpecifyCache(Mdl, KernelMode, MmCached, NULL, FALSE, HighPagePriority | MdlMappingNoExecute);
+    Va = MmMapLockedPagesSpecifyCache(Mdl, KernelMode, (MEMORY_CACHING_TYPE)Cache, NULL, FALSE,
+                                      HighPagePriority | MdlMappingNoExecute);
     if (Va == NULL) {
         ExFreePoolWithTag(Mdl, WOA64_TAG);
         TRACE_FEW("WMAP", Seg, Addr);
@@ -1032,9 +1042,49 @@ static VOID ScanoutRects(W64_FULL *F, const UCHAR *Va, const W64_SURF *S, const 
     KeMemoryBarrier();
 }
 
+/*
+ * (r126) A primary of the UMD is not cached, and reading it through a cached kernel mapping stalled the worker for
+ * longer than the scheduler waits. Time a 256 KiB read through each kind of mapping once and keep the fastest.
+ */
+static VOID ProbeAperture(W64_FULL *F, LONGLONG Addr)
+{
+    static const ULONG Kinds[3] = { (ULONG)MmCached, (ULONG)MmWriteCombined, (ULONG)MmNonCached };
+    LARGE_INTEGER Freq, T0, T1;
+    ULONG64 Best = ~0ull, Us;
+    ULONG k, i;
+
+    F->ApCache = (ULONG)MmCached;
+    for (k = 0; k < 3; k++) {
+        W64_MAP M;
+        volatile const ULONG64 *Q = (volatile const ULONG64 *)MapSegAs(F, W64_SEG_APERTURE, Addr, 256u << 10, &M,
+                                                                       Kinds[k]);
+        ULONG64 Sum = 0;
+
+        if (Q == NULL) {
+            TRACE("WPRB", Kinds[k], ~0ull);
+            continue;
+        }
+        T0 = KeQueryPerformanceCounter(&Freq);
+        for (i = 0; i < (256u << 10) / 8; i++) {
+            Sum += Q[i];
+        }
+        T1 = KeQueryPerformanceCounter(NULL);
+        UnmapSeg(&M);
+        Us = (ULONG64)(T1.QuadPart - T0.QuadPart) * 1000000ull / (ULONG64)Freq.QuadPart;
+        TRACE("WPRB", Kinds[k], (Us << 8) | (Sum & 0xFF));
+        if (Us < Best) {
+            Best = Us;
+            F->ApCache = Kinds[k];
+        }
+    }
+    F->ApProbed = TRUE;
+}
+
 /* the whole current primary to the framebuffer */
 static VOID ScanoutFull(W64_FULL *F)
 {
+    LARGE_INTEGER Freq, T0, T1;
+
     PWOA64_DISPLAY Dev = F->Dev;
     W64_MAP M;
     RECT R;
@@ -1046,6 +1096,10 @@ static VOID ScanoutFull(W64_FULL *F)
         TRACE_FEW("WSKP", F->Cur.Seg, ((ULONG64)F->Cur.Surf.Width << 32) | F->Cur.Surf.Height);
         return;
     }
+    if (F->Cur.Seg == W64_SEG_APERTURE && !F->ApProbed) {
+        ProbeAperture(F, F->Cur.Addr);
+    }
+    T0 = KeQueryPerformanceCounter(&Freq);
     Va = MapSeg(F, F->Cur.Seg, F->Cur.Addr, F->Cur.Surf.Size, &M);
     if (Va == NULL) {
         return;
@@ -1056,6 +1110,9 @@ static VOID ScanoutFull(W64_FULL *F)
     R.bottom = (LONG)Dev->DeskHeight;
     ScanoutRects(F, Va, &F->Cur.Surf, &R, 1);
     UnmapSeg(&M);
+    T1 = KeQueryPerformanceCounter(NULL);
+    TRACE_FEW("WFLT", ((ULONG64)F->Cur.Seg << 32) | F->Dev->Visible,
+              (ULONG64)(T1.QuadPart - T0.QuadPart) * 1000000ull / (ULONG64)Freq.QuadPart);
 }
 
 /* a new primary from SetVidPnSourceAddress, or a repaint request: copy it, then let the vsync report it */
@@ -1789,7 +1846,8 @@ static VOID FillSegment3(W64_FULL *F, DXGK_SEGMENTDESCRIPTOR3 *D, ULONG Seg)
         D->Size = W64_APERTURE_SIZE;
         D->CommitLimit = W64_APERTURE_SIZE;
     } else {
-        D->Flags.CpuVisible = 1;
+        /* (r130) not CPU visible: with SoftGPUAdapter the memory manager reads a CPU-visible memory segment's
+           CpuTranslatedAddress as an MDL. Nothing is placed here; every allocation is behind the aperture. */
         D->Flags.CacheCoherent = 1;
         D->BaseAddress.QuadPart = 0;
         D->CpuTranslatedAddress = F->CarvePhys;
@@ -1809,7 +1867,8 @@ static VOID FillSegment4(W64_FULL *F, DXGK_SEGMENTDESCRIPTOR4 *D, ULONG Seg)
         D->Size = W64_APERTURE_SIZE;
         D->CommitLimit = W64_APERTURE_SIZE;
     } else {
-        D->Flags.CpuVisible = 1;
+        /* (r130) not CPU visible: with SoftGPUAdapter the memory manager reads a CPU-visible memory segment's
+           CpuTranslatedAddress as an MDL. Nothing is placed here; every allocation is behind the aperture. */
         D->Flags.CacheCoherent = 1;
         /* (r118) the memory manager adds up the segments of the local budget group and refuses an adapter whose
            local budget is 0: this segment is the adapter's video memory */
@@ -1851,6 +1910,12 @@ static NTSTATUS QaiDriverCaps(const DXGKARG_QUERYADAPTERINFO *Q)
     Caps.SchedulingCaps.NoDmaPatching = 0;
     Caps.SchedulingCaps.CancelCommandAware = 0;
     Caps.MemoryManagementCaps.CrossAdapterResource = 1;
+    /*
+     * (r127) A primary of the UMD is CPU drawn and CPU read (our scanout copy). Without this, VidMm takes a cached
+     * primary for one that needs the segment's CPU range (r124: creation fails) and an uncached one costs about
+     * 1 us per 8 bytes read (r126/r127: 2 s per frame). With it primaries are plain section memory.
+     */
+    Caps.MemoryManagementCaps.SectionBackedPrimary = 1;
     Caps.MemoryManagementCaps.PagingNode = 0;
     Caps.GpuEngineTopology.NbAsymetricProcessingNodes = 1;
     Caps.WDDMVersion = gWddmCaps == 1 ? DXGKDDI_WDDMv1_3 : DXGKDDI_WDDMv2;
@@ -2067,7 +2132,7 @@ static NTSTATUS DescribeStandard(W64_FULL *F, DXGKARG_GETSTANDARDALLOCATIONDRIVE
 {
     ULONG Width, Height, Rows, Bpp;
     D3DDDIFORMAT Format;
-    BOOLEAN Aperture = FALSE;
+    BOOLEAN Aperture = TRUE;        /* (r130) every allocation: system memory behind the aperture */
 
     RtlZeroMemory(I, sizeof(*I));
     I->Magic = W64_MAGIC_ALLOCINFO;
@@ -2082,6 +2147,7 @@ static NTSTATUS DescribeStandard(W64_FULL *F, DXGKARG_GETSTANDARDALLOCATIONDRIVE
         Format = p->pCreateSharedPrimarySurfaceData->Format;
         I->Refresh = p->pCreateSharedPrimarySurfaceData->RefreshRate;
         I->VidPnSourceId = p->pCreateSharedPrimarySurfaceData->VidPnSourceId;
+        Aperture = TRUE;                /* (r128) section backed, as every primary is with SectionBackedPrimary */
         break;
     case D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE:
         if (p->pCreateShadowSurfaceData == NULL) {
@@ -2336,8 +2402,7 @@ static NTSTATUS APIENTRY W64CreateAllocation(IN_CONST_HANDLE hAdapter,
             Ai->hAllocation = A;
             Ai->Flags.Value = 0;
             Ai->Flags.CpuVisible = 1;                   /* the UMD keeps every allocation locked and draws into it */
-            /* a primary is shared and flipped: CPU visible only because it stays in the aperture, and never cached */
-            Ai->Flags.Cached = (U->Flags & (W64_UMF_UNCACHED | W64_UMF_PRIMARY | W64_UMF_KERNEL_PRIMARY)) == 0;
+            Ai->Flags.Cached = (U->Flags & W64_UMF_UNCACHED) == 0;
             Ai->pAllocationUsageHint = NULL;
             Ai->AllocationPriority = (U->Flags & (W64_UMF_PRIMARY | W64_UMF_KERNEL_PRIMARY)) ?
                                      D3DDDI_ALLOCATIONPRIORITY_HIGH : D3DDDI_ALLOCATIONPRIORITY_NORMAL;
@@ -2378,9 +2443,9 @@ static NTSTATUS APIENTRY W64CreateAllocation(IN_CONST_HANDLE hAdapter,
         Ai->hAllocation = A;
         Ai->Flags.Value = 0;
         if (I->StdType == D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE) {
-            /* shared and flipped: neither CPU visible nor cached (the CPU reaches it through the carve-out anyway) */
-            Ai->Flags.CpuVisible = 0;
-            Ai->Flags.Cached = 0;
+            /* (r128) section backed: plain system memory behind the aperture, CPU visible and cached */
+            Ai->Flags.CpuVisible = 1;
+            Ai->Flags.Cached = 1;
         } else {
             /* shadow/staging/GDI surfaces are locked by GDI and CDD */
             Ai->Flags.CpuVisible = 1;

@@ -38,6 +38,8 @@ AddReg = Woa64Display_Software
 ; system's software adapter (its D3D9 entry point exists), and a placeholder name would only fail D3D9 apps later.
 [Woa64Display_Software]
 HKR,, UserModeDriverName, %REG_MULTI_SZ%, "d3d10warp.dll", "d3d10warp.dll", "d3d10warp.dll"
+; (full miniport) the adapter renders with the CPU: the graphics kernel then allows cached primaries
+;HKR,, SoftGPUAdapter, %REG_DWORD%, 0x00000001
 
 [Woa64Display_Files]
 Woa64Display.sys
