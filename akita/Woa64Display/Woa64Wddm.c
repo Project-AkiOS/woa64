@@ -130,6 +130,9 @@ NTSYSAPI NTSTATUS NTAPI ZwFreeVirtualMemory(_In_ HANDLE ProcessHandle, _Inout_ P
 
 #define W64_SEG_APERTURE        1u
 #define W64_SEG_MEMORY          2u
+/* not a segment of ours: memory the memory manager keeps in a segment of its own (WDDMv2, virtual addressing). It
+   announces it as a map into "segment 0"; the address is then the kernel address the allocation is mapped at */
+#define W64_SEG_SYSTEM          0x100u
 #define W64_SEGSET_APERTURE     (1u << (W64_SEG_APERTURE - 1))
 #define W64_SEGSET_MEMORY       (1u << (W64_SEG_MEMORY - 1))
 #define W64_APERTURE_BASE       0xC0000000ULL           /* GPU logical base of the aperture: any constant */
@@ -166,6 +169,14 @@ NTSYSAPI NTSTATUS NTAPI ZwFreeVirtualMemory(_In_ HANDLE ProcessHandle, _Inout_ P
 /*
  * The software rasterizer UMD's side of the wire (PROTOCOL.md). Command-buffer headers are FourCCs as dwords.
  */
+#define W64_PAIRS               16u
+#define W64_UM_VERSION2         0x2000u                 /* UMDRIVERPRIVATE on WDDMv2, with flags bit 0 */
+#define W64_UM_PRIV2            0x118u                  /* what the UMD attaches to a submission there */
+#define W64_UM_PRIV2_INDEX      0x100u
+#define W64_DMA_PRIV2           0x130u                  /* DMA private data size of every context on WDDMv2 */
+#define W64_ESC_PAIRS           5u
+#define W64_ESC_PAIRS_SIZE      0x130u
+#define W64_ESC_FLIP_EVENTS     6u
 #define W64_UM_VERSION          0x1300u                 /* UMDRIVERPRIVATE: speak the WDDM 1.3 protocol */
 #define W64_UM_REVISION         2u
 #define W64_UM_SYNC             TAG4('S', 'Y', 'N', 'C')
@@ -275,6 +286,15 @@ typedef struct _W64_ALLOC {         /* DXGK_ALLOCATIONINFO.hAllocation */
     ULONG           DxgiFormat;
     ULONG           Rotation;
     ULONG           Samples;
+    /* W64_SEG_SYSTEM: the mapping made when the memory manager announced the allocation's pages */
+    LIST_ENTRY      SysLink;
+    PMDL            SysMdl;
+    PVOID           SysBase;
+    PUCHAR          SysVa;
+    SIZE_T          SysBytes;
+    /* where MAP_APERTURE_SEGMENT last put the allocation's first page (0: nowhere). A context with virtual
+       addressing is given no segment address with the allocations of a blt */
+    volatile LONG64 ApAddr;
 } W64_ALLOC;
 
 typedef struct _W64_RESOURCE {      /* DXGKARG_CREATEALLOCATION.hResource */
@@ -299,7 +319,8 @@ typedef struct _W64_OPENALLOC {     /* DXGK_OPENALLOCATIONINFO.hDeviceSpecificAl
     W64_ALLOC      *Alloc;
 } W64_OPENALLOC;
 
-typedef struct _W64_CONTEXT {
+typedef struct _W64_CONTEXT W64_CONTEXT;
+struct _W64_CONTEXT {
     ULONG           Magic;
     ULONG           Flags;
     ULONG           Node;
@@ -308,7 +329,13 @@ typedef struct _W64_CONTEXT {
     PWOA64_DISPLAY  Dev;
     PUCHAR          CmdBuf;         /* escape 4: a command buffer of this context, preferred over the device's */
     ULONG           CmdSize;
-} W64_CONTEXT;
+    /* WDDMv2 protocol of the UMD (a context it made with CreateContextVirtual): the event pairs of escape 5, named
+       by index in what it submits. Changed only with the worker held off (ExecMutex) */
+    ULONG           UmVirtual;
+    volatile LONG   Pairs;
+    PKEVENT         Start[W64_PAIRS];
+    PKEVENT         Finish[W64_PAIRS];
+};
 
 /*
  * DMA buffer private data (the same size for every context and for paging buffers). SubmitCommand only gets the
@@ -411,12 +438,15 @@ typedef struct _W64_SUBMISSION {
     ULONG   End;
     UINT    Fence;
     ULONG   Flags;
+    struct _W64_CONTEXT *Ctx;       /* not NULL: no packets, the UMD's wait with event pair Index of this context */
+    ULONG   Index;
 } W64_SUBMISSION;
 
 typedef struct _W64_SCANOUT {
     ULONG       Seg;
     ULONG       Gen;
     LONGLONG    Addr;
+    LONGLONG    Report;
     ULONG       Flags;              /* DXGK_SETVIDPNSOURCEADDRESS_FLAGS */
     ULONG       Valid;              /* Surf comes from one of our allocations */
     W64_SURF    Surf;
@@ -527,7 +557,13 @@ typedef struct _W64_MAP {
     PUCHAR  Va;                     /* CPU address of the requested range */
     PMDL    Mdl;                    /* aperture mapping to undo, else NULL */
     PVOID   MapBase;
+    BOOLEAN Sys;                    /* holds gSysLock shared */
 } W64_MAP;
+
+/* W64_SEG_SYSTEM mappings: the list of allocations that have one; shared to use a mapping, exclusive to change one */
+static ERESOURCE gSysLock;
+static LIST_ENTRY gSysList;
+static BOOLEAN gSysInit;
 
 /*
  * Counters for tooling, kept live (no HVC needed): magic "W64WDDM1", then Blt, Fill, Flip, Sva, Submit, Complete,
@@ -1041,6 +1077,28 @@ static PUCHAR MapSegAs(W64_FULL *F, ULONG Seg, LONGLONG Addr, ULONG64 Size, W64_
     M->Va = NULL;
     M->Mdl = NULL;
     M->MapBase = NULL;
+    M->Sys = FALSE;
+    if (Seg == W64_SEG_SYSTEM && Size != 0 && gSysInit) {
+        PLIST_ENTRY L;
+        PUCHAR At = (PUCHAR)(ULONG_PTR)Addr;
+
+        KeEnterCriticalRegion();
+        ExAcquireResourceSharedLite(&gSysLock, TRUE);
+        for (L = gSysList.Flink; L != &gSysList; L = L->Flink) {
+            W64_ALLOC *A = CONTAINING_RECORD(L, W64_ALLOC, SysLink);
+
+            if (At >= A->SysVa && (SIZE_T)(At - A->SysVa) <= A->SysBytes &&
+                Size <= A->SysBytes - (SIZE_T)(At - A->SysVa)) {
+                M->Sys = TRUE;
+                M->Va = At;
+                return At;              /* the lock is held until UnmapSeg */
+            }
+        }
+        ExReleaseResourceLite(&gSysLock);
+        KeLeaveCriticalRegion();
+        TRACE_FEW("WMAP", Seg, Addr);
+        return NULL;
+    }
     if (Size == 0 || Addr < 0) {
         return NULL;
     }
@@ -1107,6 +1165,11 @@ static PUCHAR MapSegAs(W64_FULL *F, ULONG Seg, LONGLONG Addr, ULONG64 Size, W64_
 
 static VOID UnmapSeg(W64_MAP *M)
 {
+    if (M->Sys) {
+        M->Sys = FALSE;
+        ExReleaseResourceLite(&gSysLock);
+        KeLeaveCriticalRegion();
+    }
     if (M->Mdl != NULL) {
         MmUnmapLockedPages(M->MapBase, M->Mdl);
         ExFreePoolWithTag(M->Mdl, WOA64_TAG);
@@ -1243,7 +1306,8 @@ static VOID ScanoutFull(W64_FULL *F)
     PUCHAR Va;
 
     /* segment 2 (standard primaries) or the aperture (primaries of the UMD) */
-    if (!F->Cur.Valid || (F->Cur.Seg != W64_SEG_MEMORY && F->Cur.Seg != W64_SEG_APERTURE) ||
+    if (!F->Cur.Valid ||
+        (F->Cur.Seg != W64_SEG_MEMORY && F->Cur.Seg != W64_SEG_APERTURE && F->Cur.Seg != W64_SEG_SYSTEM) ||
         !SurfCoversDesk(F->Dev, &F->Cur.Surf)) {
         TRACE_FEW("WSKP", F->Cur.Seg, ((ULONG64)F->Cur.Surf.Width << 32) | F->Cur.Surf.Height);
         return;
@@ -1288,7 +1352,7 @@ static VOID ProcessScanout(W64_FULL *F)
             ScanoutFull(F);
             TRACE_FEW("WFLP", ((ULONG64)F->Cur.Seg << 32) | F->Cur.Gen, F->Cur.Addr);
         }
-        InterlockedExchange64((volatile LONG64 *)&F->Displayed, F->Cur.Addr);
+        InterlockedExchange64((volatile LONG64 *)&F->Displayed, F->Cur.Report);
         InterlockedExchange(&F->Repaint, 0);
     } else if (InterlockedExchange(&F->Repaint, 0) != 0 && F->Cur.Seg != 0) {
         ScanoutFull(F);
@@ -1528,10 +1592,60 @@ static VOID ExecSync(W64_FULL *F, const W64_PKT_SYNC *P)
     SyncRelease(&S, FALSE);
 }
 
+/* the UMD's wait of the WDDMv2 protocol: as ExecSync, with a pair the context registered. ExecMutex is held, which
+   is what DestroyContext waits for before it lets the pairs go */
+static VOID ExecCtxSync(W64_FULL *F, const W64_SUBMISSION *Sub)
+{
+    W64_CONTEXT *C = Sub->Ctx;
+    PKEVENT Start, Finish;
+    PEPROCESS Process;
+    LARGE_INTEGER Slice;
+    ULONG Waited = 0, Limit, Outcome = 0;
+
+    if (C->Magic != W64_MAGIC_CONTEXT || Sub->Index >= (ULONG)C->Pairs || C->Device == NULL) {
+        TRACE_FEW("WSYS", Sub->Index, C->Pairs);
+        return;
+    }
+    Start = C->Start[Sub->Index];
+    Finish = C->Finish[Sub->Index];
+    Process = C->Device->Process;
+    (VOID)KeSetEvent(Start, 0, FALSE);
+    Limit = (Process == F->Stalled) ? W64_SYNC_STALLED_MS : W64_SYNC_LIMIT_MS;
+    Slice.QuadPart = -(LONGLONG)W64_SYNC_SLICE_MS * 10000;
+    for (;;) {
+        if (KeWaitForSingleObject(Finish, Executive, KernelMode, FALSE, &Slice) == STATUS_SUCCESS) {
+            if (F->Stalled == Process) {
+                F->Stalled = NULL;
+            }
+            break;
+        }
+        Waited += W64_SYNC_SLICE_MS;
+        ProcessScanout(F);
+        if (F->AbortWait || F->StopWorker) {
+            Outcome = 3;
+        } else if (PsGetProcessExitStatus(Process) != STATUS_PENDING) {
+            Outcome = 2;
+        } else if (Waited >= Limit) {
+            Outcome = 1;
+            F->Stalled = Process;
+        }
+        if (Outcome != 0) {
+            InterlockedIncrement(&F->Cnt.SyncTimeout);
+            break;
+        }
+    }
+    InterlockedIncrement(&F->Cnt.Sync);
+    TRACE_FEW("WSY2", ((ULONG64)Sub->Index << 32) | Sub->Fence, ((ULONG64)Waited << 32) | Outcome);
+}
+
 static VOID ExecSubmission(W64_FULL *F, const W64_SUBMISSION *S)
 {
     PUCHAR P, End;
 
+    if (S->Ctx != NULL) {
+        ExecCtxSync(F, S);
+        return;
+    }
     if (S->Base == NULL || S->End <= S->Start) {
         return;
     }
@@ -1786,6 +1900,11 @@ NTSTATUS Woa64FullAdd(PWOA64_DISPLAY Dev)
     RtlZeroMemory(F, sizeof(*F));
     F->Dev = Dev;
     KeInitializeSpinLock(&F->QueueLock);
+    if (!gSysInit) {
+        ExInitializeResourceLite(&gSysLock);
+        InitializeListHead(&gSysList);
+        gSysInit = TRUE;
+    }
     KeInitializeSpinLock(&F->FakeIsrLock);
     KeInitializeSpinLock(&F->SyncLock);
     ExInitializeFastMutex(&F->ExecMutex);
@@ -1979,6 +2098,10 @@ VOID Woa64FullRemove(PWOA64_DISPLAY Dev)
     if (F->ApPfn != NULL) {
         ExFreePoolWithTag(F->ApPfn, WOA64_TAG);
     }
+    if (gSysInit) {
+        gSysInit = FALSE;
+        ExDeleteResourceLite(&gSysLock);
+    }
     if (F->Scratch != NULL) {
         ExFreePoolWithTag(F->Scratch, WOA64_TAG);
     }
@@ -2105,6 +2228,12 @@ static NTSTATUS QaiDriverCaps(const DXGKARG_QUERYADAPTERINFO *Q)
      */
     Caps.MemoryManagementCaps.SectionBackedPrimary = 1;
     Caps.MemoryManagementCaps.PagingNode = 0;
+    if (gWddmCaps != 1) {
+        /* WDDMv2: virtual contexts, as the software rasterizer's UMD wants them of a WDDMv2 adapter. "IoMmu" with no
+           hardware: the memory manager adds a system memory segment of its own and calls nothing of an IOMMU. */
+        Caps.MemoryManagementCaps.VirtualAddressingSupported = 1;
+        Caps.MemoryManagementCaps.IoMmuSupported = 1;
+    }
     Caps.GpuEngineTopology.NbAsymetricProcessingNodes = 1;
     Caps.WDDMVersion = gWddmCaps == 1 ? DXGKDDI_WDDMv1_3 : DXGKDDI_WDDMv2;
     Caps.PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
@@ -2236,8 +2365,11 @@ NTSTATUS Woa64FullQueryAdapterInfo(PWOA64_DISPLAY Dev, const DXGKARG_QUERYADAPTE
         }
         RtlZeroMemory(Q->pOutputData, Q->OutputDataSize);
         ((ULONG *)Q->pOutputData)[0] = W64_UM_REVISION;
-        ((ULONG *)Q->pOutputData)[1] = W64_UM_VERSION;
-        TRACE_FEW("QUMP", Q->OutputDataSize, W64_UM_VERSION);
+        ((ULONG *)Q->pOutputData)[1] = gWddmCaps != 1 ? W64_UM_VERSION2 : W64_UM_VERSION;
+        if (gWddmCaps != 1 && Q->OutputDataSize >= 3 * sizeof(ULONG)) {
+            ((ULONG *)Q->pOutputData)[2] = 1;
+        }
+        TRACE_FEW("QUMP", Q->OutputDataSize, ((ULONG *)Q->pOutputData)[1]);
         Status = STATUS_SUCCESS;
         break;
     default:
@@ -2469,8 +2601,63 @@ static NTSTATUS APIENTRY W64GetStandardAllocationDriverData(IN_CONST_HANDLE hAda
     return Status;
 }
 
+/* undo the W64_SEG_SYSTEM mapping of an allocation, if it has one */
+static VOID SysUnmap(W64_ALLOC *A)
+{
+    if (!gSysInit) {
+        return;
+    }
+    KeEnterCriticalRegion();
+    ExAcquireResourceExclusiveLite(&gSysLock, TRUE);
+    if (A->SysMdl != NULL) {
+        RemoveEntryList(&A->SysLink);
+        MmUnmapLockedPages(A->SysBase, A->SysMdl);
+        A->SysMdl = NULL;
+        A->SysBase = NULL;
+        A->SysVa = NULL;
+        A->SysBytes = 0;
+    }
+    ExReleaseResourceLite(&gSysLock);
+    KeLeaveCriticalRegion();
+}
+
+/* MAP_APERTURE_SEGMENT into a segment that is not ours: keep the pages mapped for the worker */
+static VOID SysMap(W64_ALLOC *A, PMDL Mdl, SIZE_T MdlOffset, SIZE_T Pages)
+{
+    SIZE_T MdlPages = ADDRESS_AND_SIZE_TO_SPAN_PAGES(MmGetMdlVirtualAddress(Mdl), MmGetMdlByteCount(Mdl));
+    PVOID Base;
+
+    TRACE_FEW("BPSM", ((ULONG64)Mdl->MdlFlags << 48) | ((ULONG64)MdlOffset << 24) | Pages,
+              ((ULONG64)MdlPages << 32) | (ULONG)A->Info.Surf.Size);
+    if (MdlOffset > MdlPages || Pages > MdlPages - MdlOffset) {
+        TRACE_FEW("BPMX", __LINE__, MdlPages);
+        return;
+    }
+    if ((Mdl->MdlFlags & (MDL_PAGES_LOCKED | MDL_SOURCE_IS_NONPAGED_POOL | MDL_PARTIAL)) == 0) {
+        TRACE_FEW("BPML", Mdl->MdlFlags, Mdl->Process);
+        return;
+    }
+    SysUnmap(A);
+    Base = MmMapLockedPagesSpecifyCache(Mdl, KernelMode, MmCached, NULL, FALSE,
+                                        NormalPagePriority | MdlMappingNoExecute);
+    if (Base == NULL) {
+        TRACE_FEW("BPMX", __LINE__, MdlPages);
+        return;
+    }
+    KeEnterCriticalRegion();
+    ExAcquireResourceExclusiveLite(&gSysLock, TRUE);
+    A->SysMdl = Mdl;
+    A->SysBase = Base;
+    A->SysVa = (PUCHAR)Base + MdlOffset * PAGE_SIZE;
+    A->SysBytes = Pages * PAGE_SIZE - (MdlOffset == 0 ? MmGetMdlByteOffset(Mdl) : 0);
+    InsertTailList(&gSysList, &A->SysLink);
+    ExReleaseResourceLite(&gSysLock);
+    KeLeaveCriticalRegion();
+}
+
 static VOID FreeAlloc(W64_FULL *F, W64_ALLOC *A)
 {
+    SysUnmap(A);
     if (A->Kind == W64_KIND_UMD && F != NULL) {
         InterlockedDecrement(&F->Cnt.UmAllocs);
     }
@@ -2592,6 +2779,9 @@ static NTSTATUS APIENTRY W64CreateAllocation(IN_CONST_HANDLE hAdapter,
             Ai->Flags.Value = 0;
             Ai->Flags.CpuVisible = 1;                   /* the UMD keeps every allocation locked and draws into it */
             Ai->Flags.Cached = (U->Flags & W64_UMF_UNCACHED) == 0;
+            /* virtual addressing: without this the memory manager keeps the allocation in a segment of its own and
+               tells nobody where its pages are; with it the allocation stays behind our aperture */
+            Ai->Flags.AccessedPhysically = gWddmCaps != 1;
             Ai->pAllocationUsageHint = NULL;
             Ai->AllocationPriority = (U->Flags & (W64_UMF_PRIMARY | W64_UMF_KERNEL_PRIMARY)) ?
                                      D3DDDI_ALLOCATIONPRIORITY_HIGH : D3DDDI_ALLOCATIONPRIORITY_NORMAL;
@@ -2645,6 +2835,9 @@ static NTSTATUS APIENTRY W64CreateAllocation(IN_CONST_HANDLE hAdapter,
         }
         Ai->pAllocationUsageHint = NULL;
         Ai->AllocationPriority = D3DDDI_ALLOCATIONPRIORITY_NORMAL;
+        if (gWddmCaps != 1 && !Ai->Flags.ExistingSysMem) {
+            Ai->Flags.AccessedPhysically = 1;       /* as for the UMD's allocations */
+        }
         TRACE_FEW("CALC", p->NumAllocations | (I->StdType << 8) | (I->GdiType << 16) | ((ULONG64)Ai->Flags.Value << 32),
                   (I->Surf.Size << 8) | I->SegmentSet);
     }
@@ -2849,6 +3042,10 @@ static NTSTATUS APIENTRY W64CreateContext(IN_CONST_HANDLE hDevice, INOUT_PDXGKAR
     C->Dev = D->Dev;
     C->CmdBuf = NULL;
     C->CmdSize = 0;
+    C->UmVirtual = 0;
+    C->Pairs = 0;
+    RtlZeroMemory(C->Start, sizeof(C->Start));
+    RtlZeroMemory(C->Finish, sizeof(C->Finish));
 
     Ci = &pCreateContext->ContextInfo;
     RtlZeroMemory(Ci, sizeof(*Ci));
@@ -2857,6 +3054,48 @@ static NTSTATUS APIENTRY W64CreateContext(IN_CONST_HANDLE hDevice, INOUT_PDXGKAR
     Ci->DmaBufferPrivateDataSize = sizeof(W64_DMA_PRIV);
     Ci->AllocationListSize = pCreateContext->Flags.GdiContext ? DXGK_ALLOCATION_LIST_SIZE_GDICONTEXT : W64_LIST_SIZE;
     Ci->PatchLocationListSize = Ci->AllocationListSize;
+    if (gWddmCaps != 1) {
+        Ci->DmaBufferPrivateDataSize = W64_DMA_PRIV2;       /* room for what the UMD attaches (W64_UM_PRIV2) */
+    }
+    /*
+     * A context the UMD made with CreateContextVirtual: its private data is two user pointers, to where it wants
+     * the address and the size of a command buffer in its process. Nobody else makes that buffer for a driver of
+     * our name, so it is made here (and left to the process to free).
+     */
+    if (gWddmCaps != 1 && (C->Flags & 4) != 0 && (C->Flags & 0xB) == 0 && pCreateContext->pPrivateDriverData != NULL &&
+        pCreateContext->PrivateDriverDataSize == 2 * sizeof(ULONG64) && D->Process == PsGetCurrentProcess()) {
+        ULONG64 Ptrs[2];
+        PVOID Base = NULL;
+        SIZE_T Bytes = PAGE_SIZE;
+        NTSTATUS Status;
+
+        RtlCopyMemory(Ptrs, pCreateContext->pPrivateDriverData, sizeof(Ptrs));
+        Status = ZwAllocateVirtualMemory(ZwCurrentProcess(), &Base, 0, &Bytes, MEM_COMMIT | MEM_RESERVE,
+                                         PAGE_READWRITE);
+        if (NT_SUCCESS(Status)) {
+            __try {
+                ProbeForWrite((PVOID)(ULONG_PTR)Ptrs[0], sizeof(ULONG64), 1);
+                ProbeForWrite((PVOID)(ULONG_PTR)Ptrs[1], sizeof(ULONG64), 1);
+                *(volatile ULONG64 *)(ULONG_PTR)Ptrs[0] = (ULONG64)(ULONG_PTR)Base;
+                *(volatile ULONG64 *)(ULONG_PTR)Ptrs[1] = PAGE_SIZE;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                Status = STATUS_INVALID_PARAMETER;
+            }
+        }
+        TRACE_FEW("CCTV", Base, ((ULONG64)(ULONG)Status << 32) | PAGE_SIZE);
+        if (!NT_SUCCESS(Status)) {
+            C->Magic = W64_DEAD;
+            ExFreePoolWithTag(C, WOA64_TAG);
+            return Status;
+        }
+        C->CmdBuf = (PUCHAR)Base;
+        C->CmdSize = PAGE_SIZE;
+        C->UmVirtual = 1;
+        Ci->AllocationListSize = 16;
+        Ci->PatchLocationListSize = 0;
+        Ci->Caps.DriverManagesResidency = 1;
+        Ci->Caps.UseIoMmu = 1;
+    }
     pCreateContext->hContext = C;
     TRACE_FEW("CCTX", C->Flags | ((ULONG64)C->Node << 32), ProcessName8());
     return STATUS_SUCCESS;
@@ -2869,6 +3108,31 @@ static NTSTATUS APIENTRY W64DestroyContext(IN_CONST_HANDLE hContext)
     TRACE_FEW("DCTX", hContext, ProcessName8());
     if (C == NULL || C->Magic != W64_MAGIC_CONTEXT) {
         return STATUS_INVALID_PARAMETER;
+    }
+    if (C->UmVirtual && C->Dev->Full != NULL) {
+        W64_FULL *F = C->Dev->Full;
+        KIRQL Irql;
+        ULONG i;
+
+        /* nothing of this context is executing or will: queued waits only complete their fences */
+        ExAcquireFastMutex(&F->ExecMutex);
+        KeAcquireSpinLock(&F->QueueLock, &Irql);
+        for (i = 0; i < F->Count; i++) {
+            W64_SUBMISSION *S = &F->Ring[(F->Head + i) % W64_RING];
+
+            if (S->Ctx == C) {
+                S->Ctx = NULL;
+            }
+        }
+        i = (ULONG)InterlockedExchange(&C->Pairs, 0);
+        KeReleaseSpinLock(&F->QueueLock, Irql);
+        ExReleaseFastMutex(&F->ExecMutex);
+        while (i != 0) {
+            i--;
+            (VOID)KeSetEvent(C->Start[i], 0, FALSE);
+            ObDereferenceObject(C->Start[i]);
+            ObDereferenceObject(C->Finish[i]);
+        }
     }
     C->Magic = W64_DEAD;
     ExFreePoolWithTag(C, WOA64_TAG);
@@ -2888,6 +3152,7 @@ static NTSTATUS APIENTRY W64GetNodeMetadata(IN_CONST_HANDLE hAdapter, UINT NodeO
     }
     RtlZeroMemory(pGetNodeMetadata, sizeof(*pGetNodeMetadata));
     pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_3D;
+    pGetNodeMetadata->IoMmuSupported = gWddmCaps != 1;
     RtlCopyMemory(pGetNodeMetadata->FriendlyName, Name, sizeof(Name));
     return STATUS_SUCCESS;
 }
@@ -3079,6 +3344,8 @@ static NTSTATUS APIENTRY W64Present(IN_CONST_HANDLE hContext, INOUT_PDXGKARG_PRE
     W64_DMA_PRIV *Priv;
     W64_PKT_PRESENT *Pkt;
     const W64_ALLOC *Src = NULL, *Dst;
+    ULONG SrcSeg = 0, DstSeg = 0;
+    LONGLONG SrcAddr = 0, DstAddr = 0;
     BOOLEAN Blt;
     ULONG Total, First, Fit, i;
 
@@ -3117,9 +3384,45 @@ static NTSTATUS APIENTRY W64Present(IN_CONST_HANDLE hContext, INOUT_PDXGKARG_PRE
             return Status;
         }
     }
-    Dst = AllocFromListEntry(p->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation);
-    if (Blt) {
-        Src = AllocFromListEntry(p->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation);
+    if (gWddmCaps != 1 && (C->Flags & 4) != 0) {
+        /* a context with virtual addressing (Flags.VirtualAddressing): the same indices, another kind of entry */
+        const DXGK_PRESENTALLOCATIONINFO *E = &p->pAllocationInfo[DXGK_PRESENT_DESTINATION_INDEX];
+
+        TRACE_FEW("PRVA", E->AllocationVirtualAddress,
+                  ((ULONG64)E->SegmentId << 48) | (ULONG64)E->PhysicalAddress.QuadPart);
+        Dst = AllocFromListEntry(E->hDeviceSpecificAllocation);
+        DstSeg = E->SegmentId;
+        DstAddr = E->PhysicalAddress.QuadPart;
+        if (Blt) {
+            E = &p->pAllocationInfo[DXGK_PRESENT_SOURCE_INDEX];
+            Src = AllocFromListEntry(E->hDeviceSpecificAllocation);
+            SrcSeg = E->SegmentId;
+            SrcAddr = E->PhysicalAddress.QuadPart;
+        }
+    } else {
+        Dst = AllocFromListEntry(p->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation);
+        DstSeg = p->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].SegmentId;
+        DstAddr = p->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].PhysicalAddress.QuadPart;
+        if (Blt) {
+            Src = AllocFromListEntry(p->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation);
+            SrcSeg = p->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].SegmentId;
+            SrcAddr = p->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].PhysicalAddress.QuadPart;
+        }
+    }
+    /* no address given: the allocation is in a segment that is not ours */
+    if (Dst != NULL && DstSeg == 0 && Dst->ApAddr != 0) {
+        DstSeg = W64_SEG_APERTURE;
+        DstAddr = Dst->ApAddr;
+    } else if (Dst != NULL && DstSeg == 0 && Dst->SysVa != NULL) {
+        DstSeg = W64_SEG_SYSTEM;
+        DstAddr = (LONGLONG)(ULONG_PTR)Dst->SysVa;
+    }
+    if (Src != NULL && SrcSeg == 0 && Src->ApAddr != 0) {
+        SrcSeg = W64_SEG_APERTURE;
+        SrcAddr = Src->ApAddr;
+    } else if (Src != NULL && SrcSeg == 0 && Src->SysVa != NULL) {
+        SrcSeg = W64_SEG_SYSTEM;
+        SrcAddr = (LONGLONG)(ULONG_PTR)Src->SysVa;
     }
     if (Dst == NULL || (Blt && Src == NULL)) {
         TRACE_FEW("PRSX", ((ULONG64)(Src != NULL) << 1) | (Dst != NULL), __LINE__);
@@ -3153,13 +3456,13 @@ static NTSTATUS APIENTRY W64Present(IN_CONST_HANDLE hContext, INOUT_PDXGKARG_PRE
     Pkt->SrcIdx = DXGK_PRESENT_SOURCE_INDEX;
     Pkt->DstIdx = DXGK_PRESENT_DESTINATION_INDEX;
     /* addresses already known now (Patch overwrites them when it runs) */
-    if (Blt && p->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].SegmentId != 0) {
-        Pkt->SrcSeg = p->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].SegmentId;
-        Pkt->SrcAddr = p->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].PhysicalAddress.QuadPart;
+    if (Blt && SrcSeg != 0) {
+        Pkt->SrcSeg = SrcSeg;
+        Pkt->SrcAddr = SrcAddr;
     }
-    if (p->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].SegmentId != 0) {
-        Pkt->DstSeg = p->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].SegmentId;
-        Pkt->DstAddr = p->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].PhysicalAddress.QuadPart;
+    if (DstSeg != 0) {
+        Pkt->DstSeg = DstSeg;
+        Pkt->DstAddr = DstAddr;
     }
     if (Src != NULL) {
         Pkt->Src = Src->Info.Surf;
@@ -3201,6 +3504,21 @@ static NTSTATUS ApertureMap(W64_FULL *F, const DXGKARG_BUILDPAGINGBUFFER *p, BOO
         Off = p->UnmapApertureSegment.OffsetInPages;
         Pages = p->UnmapApertureSegment.NumberOfPages;
     }
+    if (Seg != W64_SEG_APERTURE && gWddmCaps != 1) {
+        /* a segment of the memory manager's own (virtual addressing): where an allocation's pages are from now on */
+        W64_ALLOC *A = AllocFromHandle(Map ? p->MapApertureSegment.hAllocation : p->UnmapApertureSegment.hAllocation);
+
+        if (A != NULL) {
+            if (Map && p->MapApertureSegment.pMdl != NULL) {
+                SysMap(A, p->MapApertureSegment.pMdl, p->MapApertureSegment.MdlOffset, Pages);
+            } else {
+                SysUnmap(A);
+            }
+        } else {
+            TRACE_FEW("BPS0", Seg, ((ULONG64)Map << 32) | (ULONG)Pages);
+        }
+        return STATUS_SUCCESS;
+    }
     if (Seg != W64_SEG_APERTURE || Off > F->ApPages || Pages > F->ApPages - Off) {
         TRACE_FEW("BPMX", __LINE__, ((ULONG64)Off << 32) | (ULONG)Pages);
         return STATUS_INVALID_PARAMETER;
@@ -3223,7 +3541,20 @@ static NTSTATUS ApertureMap(W64_FULL *F, const DXGKARG_BUILDPAGINGBUFFER *p, BOO
         for (i = 0; i < Pages; i++) {
             F->ApPfn[Off + i] = Pfn[p->MapApertureSegment.MdlOffset + i];
         }
+        {
+            W64_ALLOC *A = AllocFromHandle(p->MapApertureSegment.hAllocation);
+
+            if (A != NULL && Off >= p->MapApertureSegment.MdlOffset) {
+                InterlockedExchange64(&A->ApAddr, (LONG64)W64_APERTURE_BASE +
+                                      (LONG64)(Off - p->MapApertureSegment.MdlOffset) * PAGE_SIZE);
+            }
+        }
     } else {
+        W64_ALLOC *A = AllocFromHandle(p->UnmapApertureSegment.hAllocation);
+
+        if (A != NULL) {
+            InterlockedExchange64(&A->ApAddr, 0);
+        }
         for (i = 0; i < Pages; i++) {
             F->ApPfn[Off + i] = 0;
         }
@@ -3312,6 +3643,10 @@ static NTSTATUS APIENTRY W64BuildPagingBuffer(IN_CONST_HANDLE hAdapter,
               Op == DXGK_OPERATION_MAP_APERTURE_SEGMENT ? p->MapApertureSegment.NumberOfPages : 0);
     }
     TRACE_FEW("BPBF", Op, ((ULONG64)(ULONG)Status << 32) | p->DmaSize);
+    if (Status != STATUS_SUCCESS && Status != STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER) {
+        TRACE("BPBX", Op, (ULONG)Status);       /* the memory manager takes no other failure */
+        Status = STATUS_SUCCESS;
+    }
     return Status;
 }
 
@@ -3353,11 +3688,13 @@ static NTSTATUS APIENTRY W64Patch(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_PA
         }
         if ((H->Op == W64_OP_BLT || H->Op == W64_OP_FILL) && H->Size >= W64_PKT_PRESENT_SIZE(0)) {
             W64_PKT_PRESENT *Pkt = (W64_PKT_PRESENT *)H;
-            if (p->pAllocationList != NULL && Pkt->DstIdx < p->AllocationListSize) {
+            if (p->pAllocationList != NULL && Pkt->DstIdx < p->AllocationListSize &&
+                (Pkt->DstSeg != W64_SEG_SYSTEM || p->pAllocationList[Pkt->DstIdx].SegmentId != 0)) {
                 Pkt->DstSeg = p->pAllocationList[Pkt->DstIdx].SegmentId;
                 Pkt->DstAddr = p->pAllocationList[Pkt->DstIdx].PhysicalAddress.QuadPart;
             }
-            if (H->Op == W64_OP_BLT && p->pAllocationList != NULL && Pkt->SrcIdx < p->AllocationListSize) {
+            if (H->Op == W64_OP_BLT && p->pAllocationList != NULL && Pkt->SrcIdx < p->AllocationListSize &&
+                (Pkt->SrcSeg != W64_SEG_SYSTEM || p->pAllocationList[Pkt->SrcIdx].SegmentId != 0)) {
                 Pkt->SrcSeg = p->pAllocationList[Pkt->SrcIdx].SegmentId;
                 Pkt->SrcAddr = p->pAllocationList[Pkt->SrcIdx].PhysicalAddress.QuadPart;
             }
@@ -3389,6 +3726,8 @@ static NTSTATUS APIENTRY W64SubmitCommand(IN_CONST_HANDLE hAdapter, IN_CONST_PDX
     S.End = p->DmaBufferSubmissionEndOffset;
     S.Fence = p->SubmissionFenceId;
     S.Flags = p->Flags.Value;
+    S.Ctx = NULL;
+    S.Index = 0;
     if (S.End > S.Start) {
         const W64_DMA_PRIV *Priv = (const W64_DMA_PRIV *)p->pDmaBufferPrivateData;
         if (Priv != NULL && p->DmaBufferPrivateDataSize >= sizeof(*Priv) && Priv->Magic == W64_MAGIC_PRIV &&
@@ -3414,6 +3753,96 @@ static NTSTATUS APIENTRY W64SubmitCommand(IN_CONST_HANDLE hAdapter, IN_CONST_PDX
     }
     InterlockedIncrement(&F->Cnt.Submit);
     KeSetEvent(&F->WorkEvent, 0, FALSE);
+    return STATUS_SUCCESS;
+}
+
+/* WDDMv2 with virtual addressing: what the scheduler submits for a context there. A buffer of our own making (paging,
+ * present) carries W64_DMA_PRIV as on the other path and is executed up to its cursor. */
+static NTSTATUS APIENTRY W64SubmitCommandVirtual(IN_CONST_HANDLE hAdapter,
+                                                 IN_CONST_PDXGKARG_SUBMITCOMMANDVIRTUAL pSubmitCommand)
+{
+    PWOA64_DISPLAY Dev = (PWOA64_DISPLAY)hAdapter;
+    const DXGKARG_SUBMITCOMMANDVIRTUAL *p = pSubmitCommand;
+    W64_FULL *F = Dev->Full;
+    W64_CONTEXT *C = p != NULL ? (W64_CONTEXT *)p->hContext : NULL;
+    const W64_DMA_PRIV *Priv;
+    W64_SUBMISSION S;
+    KIRQL OldIrql;
+    BOOLEAN Full;
+
+    if (p == NULL || F == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    TRACE_FEW("SCMV", p->SubmissionFenceId | ((ULONG64)p->Flags.Value << 32),
+              ((ULONG64)p->DmaBufferUmdPrivateDataSize << 32) | p->DmaBufferPrivateDataSize);
+    S.Base = NULL;
+    S.Start = 0;
+    S.End = 0;
+    S.Fence = p->SubmissionFenceId;
+    S.Flags = p->Flags.Value;
+    S.Ctx = NULL;
+    S.Index = 0;
+    Priv = (const W64_DMA_PRIV *)p->pDmaBufferPrivateData;
+    if (C != NULL && C->Magic == W64_MAGIC_CONTEXT && C->UmVirtual && (p->Flags.Value & 3) == 0) {
+        /* the UMD's own submission: no commands, an event pair to run its CPU work on our timeline */
+        ULONG Index = W64_PAIRS;
+
+        if (Priv != NULL && p->DmaBufferUmdPrivateDataSize >= W64_UM_PRIV2 &&
+            p->DmaBufferPrivateDataSize >= W64_UM_PRIV2) {
+            Index = *(const ULONG *)((const UCHAR *)Priv + W64_UM_PRIV2_INDEX);
+        }
+        if (Index < (ULONG)C->Pairs) {
+            S.Ctx = C;
+            S.Index = Index;
+        } else {
+            LONG i = C->Pairs;
+
+            /* nothing to wait with: let every task of the UMD go on, the fence still completes */
+            TRACE_FEW("SCMX", S.Fence, ((ULONG64)p->DmaBufferUmdPrivateDataSize << 32) | Index);
+            while (i > 0) {
+                i--;
+                (VOID)KeSetEvent(C->Start[i], 0, FALSE);
+            }
+        }
+    } else if (Priv != NULL && p->DmaBufferPrivateDataSize >= sizeof(*Priv) && Priv->Magic == W64_MAGIC_PRIV &&
+        Priv->Base != NULL && Priv->Cursor != 0 && Priv->Cursor <= Priv->Size) {
+        S.Base = Priv->Base;
+        S.End = Priv->Cursor;
+    } else {
+        TRACE_FEW("SCMX", S.Fence, Priv != NULL ? Priv->Magic : 0);
+    }
+    KeAcquireSpinLock(&F->QueueLock, &OldIrql);
+    Full = (F->Count == W64_RING);
+    if (!Full) {
+        F->Ring[(F->Head + F->Count) % W64_RING] = S;
+        F->Count++;
+        InterlockedExchange(&F->LastSubmitted, (LONG)S.Fence);
+    }
+    KeReleaseSpinLock(&F->QueueLock, OldIrql);
+    if (Full) {
+        TRACE_FEW("SUBX", S.Fence, __LINE__);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    InterlockedIncrement(&F->Cnt.Submit);
+    KeSetEvent(&F->WorkEvent, 0, FALSE);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY W64CreateProcess(IN_CONST_HANDLE hAdapter, INOUT_PDXGKARG_CREATEPROCESS pArgs)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (pArgs == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    TRACE_FEW("CPRC", pArgs->Flags.Value, ProcessName8());
+    pArgs->hKmdProcess = NULL;          /* nothing is kept per process */
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY W64DestroyProcess(IN_CONST_HANDLE hAdapter, IN_CONST_HANDLE hKmdProcess)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(hKmdProcess);
     return STATUS_SUCCESS;
 }
 
@@ -3605,6 +4034,78 @@ static NTSTATUS EscRegisterContext(const DXGKARG_ESCAPE *p, const UCHAR *Buf)
 }
 
 /*
+ * escape 5 (WDDMv2 protocol): {code, +8 UMD cookie, +10 command buffer, +18 size, +1C count, +20 start event handles,
+ * +A0 finish event handles} for one context; answered with +120 (address the UMD submits as its commands: none) and
+ * +128 (their length, any nonzero value).
+ */
+static NTSTATUS EscPairs(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User)
+{
+    W64_CONTEXT *C = (W64_CONTEXT *)p->hContext;
+    UCHAR Big[W64_ESC_PAIRS_SIZE];
+    PKEVENT Start[W64_PAIRS], Finish[W64_PAIRS];
+    ULONG64 Handle, Zero = 0;
+    ULONG CmdSize, Count, Length = PAGE_SIZE, i;
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    if (gWddmCaps == 1 || Size != W64_ESC_PAIRS_SIZE || C == NULL || C->Magic != W64_MAGIC_CONTEXT || !C->UmVirtual ||
+        C->Device == NULL || C->Device->Process != PsGetCurrentProcess() || C->Pairs != 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    __try {
+        if (User) {
+            ProbeForWrite(p->pPrivateDriverData, Size, sizeof(UCHAR));
+        }
+        RtlCopyMemory(Big, p->pPrivateDriverData, sizeof(Big));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    RtlCopyMemory(&CmdSize, Big + 0x18, sizeof(CmdSize));
+    RtlCopyMemory(&Count, Big + 0x1C, sizeof(Count));
+    if (CmdSize != C->CmdSize || Count == 0 || Count > W64_PAIRS) {
+        TRACE_FEW("ESCX", CmdSize, Count);
+        return STATUS_INVALID_PARAMETER;
+    }
+    for (i = 0; i < Count && NT_SUCCESS(Status); i++) {
+        Start[i] = Finish[i] = NULL;
+        RtlCopyMemory(&Handle, Big + 0x20 + i * 8, sizeof(Handle));
+        Status = ObReferenceObjectByHandle((HANDLE)(ULONG_PTR)Handle, EVENT_MODIFY_STATE, *ExEventObjectType, UserMode,
+                                           (PVOID *)&Start[i], NULL);
+        if (NT_SUCCESS(Status)) {
+            RtlCopyMemory(&Handle, Big + 0xA0 + i * 8, sizeof(Handle));
+            Status = ObReferenceObjectByHandle((HANDLE)(ULONG_PTR)Handle, EVENT_MODIFY_STATE, *ExEventObjectType,
+                                               UserMode, (PVOID *)&Finish[i], NULL);
+            if (!NT_SUCCESS(Status)) {
+                ObDereferenceObject(Start[i]);
+            }
+        }
+    }
+    if (NT_SUCCESS(Status)) {
+        RtlCopyMemory(Big + 0x120, &Zero, sizeof(Zero));
+        RtlCopyMemory(Big + 0x128, &Length, sizeof(Length));
+        __try {
+            RtlCopyMemory(p->pPrivateDriverData, Big, sizeof(Big));
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            Status = STATUS_INVALID_PARAMETER;
+            i = Count + 1;              /* all of them were referenced */
+        }
+    }
+    if (!NT_SUCCESS(Status)) {
+        /* the pair that failed referenced nothing: undo the ones before it */
+        for (i = (i > 0 ? i - 1 : 0); i-- > 0; ) {
+            ObDereferenceObject(Start[i]);
+            ObDereferenceObject(Finish[i]);
+        }
+        return Status;
+    }
+    for (i = 0; i < Count; i++) {
+        C->Start[i] = Start[i];
+        C->Finish[i] = Finish[i];
+    }
+    InterlockedExchange(&C->Pairs, (LONG)Count);
+    return STATUS_SUCCESS;
+}
+
+/*
  * The UMD's escapes (PROTOCOL.md section 2). The data is worked on in a local copy; it is copied back only on
  * success, and through probing if dxgkrnl ever handed us a user address.
  */
@@ -3674,10 +4175,19 @@ static NTSTATUS APIENTRY W64Escape(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_E
         }
         TRACE_FEW("ESC4", *(ULONG64 *)(Buf + 0x10), ((ULONG64)*(ULONG *)(Buf + 0x18) << 32) | (ULONG)Status);
         break;
-    case 5:
-    case 6:
+    case W64_ESC_PAIRS:
+        Status = EscPairs(p, Size, User);
+        TRACE_FEW("ESC5", Size, Status);
+        if (NT_SUCCESS(Status)) {
+            InterlockedIncrement(&Dev->Full->Cnt.Escape);
+        }
+        return Status;                  /* it wrote its answer itself */
+    case W64_ESC_FLIP_EVENTS:
+        /* flip events of a kernel shared primary: none to give. The UMD finds its buffer unanswered and goes on */
+        Status = gWddmCaps != 1 ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+        TRACE_FEW("ESC6", Size, Status);
+        break;
     case 7:
-        /* the WDDM2 protocol (virtual DMA buffers): we offer only 1.3 */
         Status = STATUS_NOT_SUPPORTED;
         TRACE_ONCE("ESCW", Code, Size);
         break;
@@ -3873,6 +4383,11 @@ static NTSTATUS APIENTRY W64SetVidPnSourceAddress(IN_CONST_HANDLE hAdapter,
     InterlockedIncrement(&F->ScanSeq);
     F->Pending.Seg = p->PrimarySegment;
     F->Pending.Addr = p->PrimaryAddress.QuadPart;
+    F->Pending.Report = p->PrimaryAddress.QuadPart;     /* what the vsync reports: the address as it was given */
+    if (F->Pending.Seg == 0 && A != NULL && A->SysVa != NULL) {
+        F->Pending.Seg = W64_SEG_SYSTEM;
+        F->Pending.Addr = (LONGLONG)(ULONG_PTR)A->SysVa;
+    }
     F->Pending.Flags = p->Flags.Value;
     F->Pending.Valid = (A != NULL);
     if (A != NULL) {
@@ -3923,6 +4438,9 @@ VOID Woa64FullFillInit(PDRIVER_INITIALIZATION_DATA Init)
     Init->DxgkDdiPresent = W64Present;
     Init->DxgkDdiPatch = W64Patch;
     Init->DxgkDdiSubmitCommand = W64SubmitCommand;
+    Init->DxgkDdiSubmitCommandVirtual = W64SubmitCommandVirtual;
+    Init->DxgkDdiCreateProcess = W64CreateProcess;
+    Init->DxgkDdiDestroyProcess = W64DestroyProcess;
     Init->DxgkDdiPreemptCommand = W64PreemptCommand;
     Init->DxgkDdiQueryCurrentFence = W64QueryCurrentFence;
     Init->DxgkDdiResetFromTimeout = W64ResetFromTimeout;
