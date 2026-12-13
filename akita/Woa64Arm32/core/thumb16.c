@@ -1,4 +1,4 @@
-/* 16-bit Thumb instructions (ARMv7-A ARM, A6.2). Licence: MIT. */
+/* 16-bit Thumb instructions (ARMv7-A ARM, A6.2). SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "arm32int.h"
 
 /* value of PC as an operand: instruction address + 4 */
@@ -210,7 +210,10 @@ arm32_event arm32_thumb16(arm32_cpu *cpu, exec_state *es, uint32_t hw, int in_it
             /* NOP, YIELD, WFE, WFI, SEV: no-ops */
             return ARM32_EV_NONE;
         }
-        /* CPS, SETEND: not available to Windows user code */
+        if (sub == 0x33 && !(hw & 0x8)) {    /* CPS: a no-op at EL0 (as the T32 and A32 forms) */
+            return in_it ? ARM32_EV_UNDEFINED : ARM32_EV_NONE;
+        }
+        /* SETEND (SCTLR.SED: undefined) */
         return ARM32_EV_UNDEFINED;
     }
 

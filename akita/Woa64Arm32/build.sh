@@ -1,13 +1,13 @@
 #!/bin/bash
 # Woa64Arm32: ARM32 programs on akita (Tensor G3 has no AArch32): a software CPU backend for WoW64 and the 32-bit
 # pieces the image lacks. Run in WSL (clang/lld/llvm-dlltool 19):
-#   bash build.sh OUT [FORWARDERS64]   wowarmsw.dll (ARM64), forwarders/kernel32.dll and a32hello.exe (ARM32) into OUT
+#   bash build.sh OUT [FORWARDERS64]   wowarmsw.dll (ARM64), forwarders/*.dll and a32hello.exe (ARM32) into OUT
 #   bash build.sh test [NTDLL32]       host tests of the interpreter (x86-64), optionally against a 32-bit ntdll
 # FORWARDERS64: the image's System32\forwarders (64-bit) to regenerate guest/*.def from; the committed ones are used
 # otherwise. `ak --target woa64 drivers Woa64Arm32` calls this and kit-signs the results.
 set -e
 ROOT=$(cd "$(dirname "$0")" && pwd)
-CORE="$ROOT/core/cpu.c $ROOT/core/thumb16.c $ROOT/core/thumb32.c $ROOT/core/vfp.c $ROOT/core/neon.c $ROOT/core/crypto.c"
+CORE="$ROOT/core/cpu.c $ROOT/core/thumb16.c $ROOT/core/thumb32.c $ROOT/core/a32.c $ROOT/core/vfp.c $ROOT/core/neon.c $ROOT/core/crypto.c"
 
 if [ "$1" = test ]; then
     T=$(mktemp -d)
@@ -21,6 +21,8 @@ if [ "$1" = test ]; then
 fi
 
 OUT=${1:?usage: build.sh OUT [FORWARDERS64] | test [NTDLL32]}
+# the 64-bit forwarders of the image that SysArm32 has no 32-bit counterpart of (gdi32, shlwapi and user32 are there)
+FORWARDERS="advapi32 comctl32 comdlg32 kernel32 ole32 psapi secur32 setupapi shell32 tdh version winmm wtsapi32 xinput1_4"
 mkdir -p "$OUT/forwarders"
 B=$(mktemp -d)
 trap 'rm -rf "$B"' EXIT
@@ -41,10 +43,10 @@ lld-link /dll /nodefaultlib /machine:arm64 /subsystem:windows /entry:DllMain /de
 llvm-dlltool -m arm -d "$ROOT/guest/ntdll32.def" -l "$B/ntdll32.lib"
 F32="--target=thumbv7-pc-windows-msvc -O2 -ffreestanding -fms-extensions -fno-stack-protector -fno-builtin -Wall"
 if [ -n "$2" ]; then
-    for n in kernel32; do python3 -I "$ROOT/guest/gen-forwarder.py" "$2/$n.dll" "$ROOT/guest/$n.def"; done
+    for n in $FORWARDERS; do python3 -I "$ROOT/guest/gen-forwarder.py" "$2/$n.dll" "$ROOT/guest/$n.def"; done
 fi
 clang $F32 -c "$ROOT/guest/forwarder.c" -o "$B/forwarder.obj"
-for n in kernel32; do
+for n in $FORWARDERS; do
     lld-link /dll /nodefaultlib /machine:arm /subsystem:windows /entry:DllMain /def:"$ROOT/guest/$n.def" \
         /out:"$OUT/forwarders/$n.dll" "$B/forwarder.obj" "$B/ntdll32.lib" /noimplib
     python3 -I "$ROOT/guest/fix-forwards.py" "$OUT/forwarders/$n.dll" "$OUT/forwarders/$n.dll"

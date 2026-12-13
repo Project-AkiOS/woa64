@@ -1,4 +1,4 @@
-/* Internal helpers shared by the decoder files. Licence: MIT. */
+/* Internal helpers shared by the decoder files. SPDX-License-Identifier: BSD-2-Clause-Patent */
 #ifndef ARM32INT_H
 #define ARM32INT_H
 
@@ -126,9 +126,50 @@ static inline unsigned it_advance(unsigned it) {
     return (it & 0xe0) | ((it << 1) & 0x1f);
 }
 
+/* ---- semantics shared by the T32 and A32 decoders ------------------------ */
+/* SignedSatQ / UnsignedSatQ to n bits; *q set on saturation */
+static inline uint32_t sat_signed(int64_t v, unsigned n, int *q) {
+    int64_t mx = ((int64_t)1 << (n - 1)) - 1, mn = -((int64_t)1 << (n - 1));
+    if (v > mx) { *q = 1; return (uint32_t)mx; }
+    if (v < mn) { *q = 1; return (uint32_t)mn; }
+    return (uint32_t)v;
+}
+static inline uint32_t sat_unsigned(int64_t v, unsigned n, int *q) {
+    int64_t mx = ((int64_t)1 << n) - 1;
+    if (v > mx) { *q = 1; return (uint32_t)mx; }
+    if (v < 0) { *q = 1; return 0; }
+    return (uint32_t)v;
+}
+/* CRC32{B,H,W} / CRC32C{B,H,W}: bits = 8, 16 or 32 of v, reflected polynomials */
+static inline uint32_t crc32_update(uint32_t crc, uint32_t v, unsigned bits, int castagnoli) {
+    uint32_t poly = castagnoli ? 0x82f63b78u : 0xedb88320u;
+    crc ^= bits == 32 ? v : (v & ((1u << bits) - 1));
+    for (unsigned i = 0; i < bits; i++) crc = (crc >> 1) ^ (poly & (0u - (crc & 1)));
+    return crc;
+}
+static inline uint32_t rbit32(uint32_t x) {
+    uint32_t r = 0;
+    for (int i = 0; i < 32; i++) r |= BIT(x, i) << (31 - i);
+    return r;
+}
+static inline uint32_t rev16_32(uint32_t x) { return ((x & 0x00ff00ffu) << 8) | ((x >> 8) & 0x00ff00ffu); }
+static inline uint32_t revsh32(uint32_t x) { return (uint32_t)(int16_t)(((x & 0xff) << 8) | ((x >> 8) & 0xff)); }
+static inline uint32_t sel_ge(uint32_t cpsr, uint32_t a, uint32_t b) {
+    uint32_t r = 0;
+    for (int i = 0; i < 4; i++) r |= ((BIT(cpsr, 16 + i) ? a : b) & (0xffu << (8 * i)));
+    return r;
+}
+
+uint32_t arm32_excl_load(arm32_cpu *cpu, uint32_t a, unsigned size);
+uint32_t arm32_excl_store(arm32_cpu *cpu, uint32_t a, unsigned size, uint64_t nv);
+int arm32_par_addsub(arm32_cpu *cpu, unsigned op1, unsigned op2, unsigned uns, uint32_t a, uint32_t b, uint32_t *out);
+arm32_event arm32_cp15(arm32_cpu *cpu, uint32_t insn);
+
 /* decoders */
 arm32_event arm32_thumb16(arm32_cpu *cpu, exec_state *es, uint32_t hw, int in_it);
 arm32_event arm32_thumb32(arm32_cpu *cpu, exec_state *es, uint32_t insn);
+arm32_event arm32_a32(arm32_cpu *cpu, exec_state *es, uint32_t insn);
+/* coprocessor, VFP and Advanced SIMD space, in the T32 layout (A32 callers convert: a32.c) */
 arm32_event arm32_vfp_neon(arm32_cpu *cpu, exec_state *es, uint32_t insn, int thumb);
 
 #endif

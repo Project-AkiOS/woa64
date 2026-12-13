@@ -2,7 +2,7 @@
  *   AESE / AESD / AESMC / AESIMC, SHA1C / SHA1P / SHA1M / SHA1SU0 / SHA1H / SHA1SU1,
  *   SHA256H / SHA256H2 / SHA256SU0 / SHA256SU1, and VMULL.P64 (three_diff in neon.c calls arm32_pmull64).
  * Windows reports these to ARM32 code through PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE, which the ARM64 host sets,
- * so 32-bit code (bcrypt, media, D3D) may use them. Instruction in the A32 layout (1111 001U ...). Licence: MIT.
+ * so 32-bit code (bcrypt, media, D3D) may use them. Instruction in the A32 layout (1111 001U ...). SPDX-License-Identifier: BSD-2-Clause-Patent
  */
 #include "arm32int.h"
 

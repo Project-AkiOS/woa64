@@ -1,7 +1,7 @@
 /* Host-side test harness for the arm32cpu interpreter (Linux/x86-64 or any 64-bit host).
  *   arm32test                 run the encoded instruction cases (cases_gen.h)
  *   arm32test ntdll <path>    run real functions of the Windows ARM32 ntdll.dll on the interpreter
- * Licence: MIT. */
+ * SPDX-License-Identifier: BSD-2-Clause-Patent */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,7 +10,7 @@
 #include "../core/arm32cpu.h"
 
 struct kvp { const char *k; unsigned long long v; };
-struct tcase { const char *name, *asm_text; struct kvp init[24]; struct kvp expect[24]; int len; const char *code; };
+struct tcase { const char *name, *asm_text; struct kvp init[24]; struct kvp expect[24]; int len; const char *code; int a32; };
 #include "cases_gen.h"
 
 #define CODE_BASE 0x10000u
@@ -71,8 +71,8 @@ static int run_cases(void) {
         memset(arm32_membase + CODE_BASE, 0, 0x1000);
         memcpy(arm32_membase + CODE_BASE, t->code, t->len);
         ctx.R[13] = STACK_TOP;
-        ctx.R[15] = CODE_BASE | 1;
-        ctx.Cpsr = 0x10 | CPSR_T;
+        ctx.R[15] = t->a32 ? CODE_BASE : CODE_BASE | 1;
+        ctx.Cpsr = t->a32 ? 0x10 : 0x10 | CPSR_T;
         cpu.tpidrurw = 0x7ffde000;
         apply(&cpu, t->init, 0, t->name);
         arm32_event ev = arm32_run(&cpu, 100000);
@@ -81,7 +81,7 @@ static int run_cases(void) {
         int bad = 0;
         if (want_ev >= 0) {
             if ((long)ev != want_ev) { printf("  FAIL %s: event %d, expected %ld\n", t->name, ev, want_ev); bad++; }
-        } else if (ev != ARM32_EV_UDF || cpu.event_imm != TERM_IMM) {
+        } else if ((ev != ARM32_EV_UDF && ev != ARM32_EV_UNDEFINED) || cpu.event_imm != TERM_IMM) {   /* A32 UDF: UNDEFINED */
             printf("  FAIL %s: stopped with event %d imm %u insn 0x%08x at pc 0x%x\n", t->name, ev, cpu.event_imm,
                    cpu.event_insn, ctx.R[15]);
             bad++;

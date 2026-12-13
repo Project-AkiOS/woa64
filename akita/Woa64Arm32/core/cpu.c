@@ -1,4 +1,4 @@
-/* Run loop and Thumb fetch / IT handling. Licence: MIT. */
+/* Run loop and Thumb fetch / IT handling. SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "arm32int.h"
 #include "fpenv.h"
 
@@ -13,9 +13,23 @@ arm32_event arm32_step(arm32_cpu *cpu)
     uint32_t pc = R(15) & ~1u;
 
     if (!(CPSR & CPSR_T)) {
-        /* ARM (A32) state: Windows on ARM runs Thumb-2 only; A32 is not implemented. */
-        cpu->event_insn = rd32(pc);
-        return ARM32_EV_UNDEFINED;
+        /* ARM (A32) state: Windows' own code is Thumb-2 only, but interworking code and other compilers' output
+         * reach it through BX / BLX / LDR PC / POP {PC} to an even address. ITSTATE is zero in ARM state. */
+        uint32_t insn;
+        pc &= ~3u;
+        es.pc = pc;
+        es.next_pc = pc + 4;
+        es.branched = 0;
+        insn = rd32(pc);
+        ev = arm32_a32(cpu, &es, insn);
+        if (ev != ARM32_EV_NONE) {
+            if (ev == ARM32_EV_UNDEFINED) cpu->event_insn = insn;
+            R(15) = pc;
+            return ev;
+        }
+        R(15) = es.next_pc;
+        cpu->insn_count++;
+        return ARM32_EV_NONE;
     }
 
     es.pc = pc;

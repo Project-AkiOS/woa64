@@ -1,4 +1,4 @@
-/* Advanced SIMD (NEON) data processing beyond the fast paths in vfp.c. Licence: MIT.
+/* Advanced SIMD (NEON) data processing beyond the fast paths in vfp.c. SPDX-License-Identifier: BSD-2-Clause-Patent
  *
  * arm32_neon_dp() takes the instruction in the A32 layout (1111 001U ...; Thumb's 111U 1111 is converted by the
  * caller) and covers, per the ARMv7-A ARM (A7.4):
@@ -625,11 +625,11 @@ static arm32_event two_misc(arm32_cpu *cpu, uint32_t a32)
         if (B == 24) {
             vget(cpu, &x, m, 2);
             for (unsigned i = 0; i < 4; i++)
-                setl(&r, i, 2, fp_double_to_half((double)fin(cpu, fl(&x, i)), FPR_N, &FPSCR, 1));
+                setl(&r, i, 2, fp_double_to_half((double)fin(cpu, fl(&x, i)), FPR_N, &FPSCR, 1, BIT(FPSCR, 26)));
             vput(cpu, &r, d, 1);
         } else {
             vget(cpu, &x, m, 1);
-            for (unsigned i = 0; i < 4; i++) setf(&r, i, (float)fp_half_to_double((uint16_t)ul(&x, i, 2), &FPSCR, 1));
+            for (unsigned i = 0; i < 4; i++) setf(&r, i, (float)fp_half_to_double((uint16_t)ul(&x, i, 2), &FPSCR, 1, BIT(FPSCR, 26)));
             vput(cpu, &r, d, 2);
         }
         neon_fp_end(cpu, fpm);

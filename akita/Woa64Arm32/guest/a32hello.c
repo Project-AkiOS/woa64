@@ -3,8 +3,8 @@
  * It computes a few things that need different parts of the interpreter (integer divide, long multiply, VFP, NEON
  * through ntdll's memcpy/memset), writes them to C:\Data\a32hello.txt and also opens a file whose name carries the
  * result, so the EL2 monitor's file-open trace shows it without reading the phone's disk: \??\C:\Data\A32-<x>-<y>.
- * Exit code 0x32 when every check passed, else 0xA0000000 | failed bits << 16 | a diagnostic word (see the end of
- * a32_main). Licence: MIT.
+ * Exit code 0x32 when every check passed, else 0xA0000000 | failed bits 0-11 << 16 | a diagnostic word (see the end
+ * of a32_main; the file name has all 14 bits). Checks 12 and 13 run code in A32 (ARM) state. SPDX-License-Identifier: BSD-2-Clause-Patent
  */
 typedef long NTSTATUS;
 typedef void *HANDLE;
@@ -133,9 +133,93 @@ __asm__(
     "vmsr fpscr, r12\n\tbx lr\n");
 extern void a32_v8(unsigned *out, const unsigned *in);
 
+/* a32_arm(out[20], in[4]): A32 (ARM state) code, entered with BLX from Thumb. Data processing with shifts and
+ * conditions, long multiply, parallel add + SEL, SDIV, CLZ/RBIT/BFI, SSAT + MRS, SMLAD, LDRD, a literal load, a call
+ * to Thumb code (in[2]) with BLX and back, CRC32W, VFP, NEON, AESE; returns to Thumb with POP {.., pc}. in = { 0x12345678,
+ * 5, Thumb helper | 1, 0x80000000 }. Only caller-saved VFP registers (q0, q1, d16, d17) are touched.
+ * a32_afaults(n): fault n in A32 state with r1 = 0x10; the handler sets r0 and skips 4 bytes.
+ * The Windows target only assembles Thumb, so the A32 code is given as words (assembled for ARMv8.1-A, listed beside). */
+__asm__(
+    ".text\n\t.p2align 2\n\t"
+    ".global a32_arm\na32_arm:\n\t"
+    ".word 0xe92d4ff0\n\t"      /* push {r4-r11, lr} */
+    ".word 0xe1a0b000\n\t"      /* mov r11, r0 */
+    ".word 0xe3a06000\n\t"      /* mov r6, #0 */
+    ".word 0xe12cf006\n\t"      /* msr APSR_nzcvqg, r6 */
+    ".word 0xe891003c\n\t"      /* ldm r1, {r2, r3, r4, r5} */
+    ".word 0xe0926203\n\t"      /* adds r6, r2, r3, lsl #4 */
+    ".word 0xe48b6004\n\t"      /* str r6, [r11], #4 */
+    ".word 0xe3530005\n\t"      /* cmp r3, #5 */
+    ".word 0x03a06001\n\t"      /* moveq r6, #1 */
+    ".word 0x13a06002\n\t"      /* movne r6, #2 */
+    ".word 0xc2866008\n\t"      /* addgt r6, r6, #8 */
+    ".word 0xa2866010\n\t"      /* addge r6, r6, #16 */
+    ".word 0xe48b6004\n\t"      /* str r6, [r11], #4 */
+    ".word 0xe0876592\n\t"      /* umull r6, r7, r2, r5 */
+    ".word 0xe8ab00c0\n\t"      /* stm r11!, {r6, r7} */
+    ".word 0xe6526f95\n\t"      /* uadd8 r6, r2, r5 */
+    ".word 0xe6827fb3\n\t"      /* sel r7, r2, r3 */
+    ".word 0xe8ab00c0\n\t"      /* stm r11!, {r6, r7} */
+    ".word 0xe716f315\n\t"      /* sdiv r6, r5, r3 */
+    ".word 0xe16f7f13\n\t"      /* clz r7, r3 */
+    ".word 0xe6ff8f32\n\t"      /* rbit r8, r2 */
+    ".word 0xe8ab01c0\n\t"      /* stm r11!, {r6, r7, r8} */
+    ".word 0xe6a76012\n\t"      /* ssat r6, #0x8, r2 */
+    ".word 0xe10f7000\n\t"      /* mrs r7, apsr */
+    ".word 0xe7cb8413\n\t"      /* bfi r8, r3, #8, #4 */
+    ".word 0xe8ab01c0\n\t"      /* stm r11!, {r6, r7, r8} */
+    ".word 0xe7065312\n\t"      /* smlad r6, r2, r3, r5 */
+    ".word 0xe1c180d0\n\t"      /* ldrd r8, r9, [r1] */
+    ".word 0xe08870e9\n\t"      /* add r7, r8, r9, ror #1 */
+    ".word 0xe59fa044\n\t"      /* ldr r10, [pc, #0x44] */
+    ".word 0xe8ab04c0\n\t"      /* stm r11!, {r6, r7, r10} */
+    ".word 0xe1a00002\n\t"      /* mov r0, r2 */
+    ".word 0xe12fff34\n\t"      /* blx r4 */
+    ".word 0xe48b0004\n\t"      /* str r0, [r11], #4 */
+    ".word 0xe1426043\n\t"      /* crc32w r6, r2, r3 */
+    ".word 0xee003a10\n\t"      /* vmov s0, r3 */
+    ".word 0xeeb80ac0\n\t"      /* vcvt.f32.s32 s0, s0 */
+    ".word 0xee300a00\n\t"      /* vadd.f32 s0, s0, s0 */
+    ".word 0xee107a10\n\t"      /* vmov r7, s0 */
+    ".word 0xee802b90\n\t"      /* vdup.32 d16, r2 */
+    ".word 0xf2e41530\n\t"      /* vshl.i32 d17, d16, #0x4 */
+    ".word 0xec598b31\n\t"      /* vmov r8, r9, d17 */
+    ".word 0xf3000150\n\t"      /* veor q0, q0, q0 */
+    ".word 0xf3022152\n\t"      /* veor q1, q1, q1 */
+    ".word 0xf3b00302\n\t"      /* aese.8 q0, q1 */
+    ".word 0xee109a10\n\t"      /* vmov r9, s0 */
+    ".word 0xe8ab03c0\n\t"      /* stm r11!, {r6, r7, r8, r9} */
+    ".word 0xe8bd8ff0\n\t"      /* pop {r4-r11, pc} */
+    ".word 0xa32a32a3\n\t"      /* literal */
+    ".global a32_afaults\na32_afaults:\n\t"
+    ".word 0xe92d4010\n\t"      /* push {r4, lr} */
+    ".word 0xe3a01010\n\t"      /* mov r1, #16 */
+    ".word 0xe3500001\n\t"      /* cmp r0, #1 */
+    ".word 0x0a000005\n\t"      /* beq 0xec <a32_af1> */
+    ".word 0xe3500002\n\t"      /* cmp r0, #2 */
+    ".word 0x0a000005\n\t"      /* beq 0xf4 <a32_af2> */
+    ".word 0xe3500003\n\t"      /* cmp r0, #3 */
+    ".word 0x0a000005\n\t"      /* beq 0xfc <a32_af3> */
+    ".global a32_af0\na32_af0:\n\t"
+    ".word 0xe7f000f0\n\t"      /* udf #0x0 */
+    ".word 0xea000005\n\t"      /* b 0x104 <a32_af3+0x8> */
+    ".global a32_af1\na32_af1:\n\t"
+    ".word 0xe5910000\n\t"      /* ldr r0, [r1] */
+    ".word 0xea000003\n\t"      /* b 0x104 <a32_af3+0x8> */
+    ".global a32_af2\na32_af2:\n\t"
+    ".word 0xf3666bb3\n\t"      /* vqrdmlah.s32 d22, d22, d19 */
+    ".word 0xea000001\n\t"      /* b 0x104 <a32_af3+0x8> */
+    ".global a32_af3\na32_af3:\n\t"
+    ".word 0xe1012092\n\t"      /* swp r2, r2, [r1] */
+    ".word 0xeaffffff\n\t"      /* b 0x104 <a32_af3+0x8> */
+    ".word 0xe8bd8010\n\t"      /* pop {r4, pc} */
+    ".thumb\n\t.p2align 1\n\t.global a32_thumb_inc\n\t.thumb_func\n"
+    "a32_thumb_inc:\n\tadds r0, #1\n\tbx lr\n");
+extern char a32_arm[], a32_afaults[], a32_thumb_inc[], a32_af0[], a32_af1[], a32_af2[], a32_af3[];
+
 typedef struct { ULONG Code, Flags; void *Record; void *Address; ULONG NumberParameters; ULONG Info[15]; } EXREC32;
 typedef struct { EXREC32 *Record; ULONG *Context; } EXPTRS32;  /* ARM CONTEXT as words: R0 = [1], Pc = [16] */
-static volatile ULONG vh_code, vh_addr, vh_info0, vh_info1, vh_count, vh_skip;
+static volatile ULONG vh_code, vh_addr, vh_info0, vh_info1, vh_count, vh_skip, vh_pc, vh_cpsr;
 
 static long __stdcall veh(EXPTRS32 *ep)
 {
@@ -144,6 +228,8 @@ static long __stdcall veh(EXPTRS32 *ep)
     vh_addr = (ULONG)ep->Record->Address;
     vh_info0 = ep->Record->Info[0];
     vh_info1 = ep->Record->Info[1];
+    vh_pc = ep->Context[16];
+    vh_cpsr = ep->Context[17];
     if (vh_code == 0xE0000A32u) return -1;      /* RtlRaiseException: the context is already its caller's */
     ep->Context[16] += vh_skip;                 /* past the faulting instruction */
     ep->Context[1] = 0x01234A32u;               /* r0 */
@@ -378,6 +464,43 @@ void __stdcall a32_main(void)
         if (!bad) ok |= 2048;
         else { failed |= 2048; if (!diag) diag = 0xB000 | bad; }
     }
+    /* A32 state: integer, media, interworking both ways, CRC32, VFP, NEON and AES in ARM encodings (values from
+     * Unicorn ARMv8); diag = mismatch mask */
+    {
+        static volatile unsigned ain[4] = { 0x12345678u, 5u, 0, 0x80000000u };
+        static const unsigned want[20] = {
+            0x123456c8u, 0x11u, 0, 0x091a2b3cu, 0x92345678u, 5u, 0xe6666667u, 29u, 0x1e6a2c48u, 0x7fu,
+            0x68000010u, 0x1e6a2548u, 0x8001b058u, 0x9234567au, 0xa32a32a3u, 0x12345679u, 0xb9f7a8fcu, 0x41200000u,
+            0x23456780u, 0x63636363u };
+        unsigned out[20], bad = 0;
+        ain[2] = (unsigned)a32_thumb_inc | 1u;
+        ((void (*)(unsigned *, volatile unsigned *))((unsigned)a32_arm & ~1u))(out, ain);
+        for (unsigned i = 0; i < 20; i++) if (out[i] != want[i]) bad |= 1u << i;
+        if (!bad) ok |= 4096;
+        else { failed |= 4096; if (!diag) diag = 0xC000 | (bad & 0xfff) | (bad >> 12 ? 0x1000 : 0); }
+    }
+    /* Faults in A32 state: UDF, a data abort, an ARMv8.1 instruction and SWP; the context must say ARM state
+     * (Pc bit 0 and Cpsr.T clear) and NtContinue must go back to A32 code */
+    {
+        static const ULONG code[4] = { 0xC000001Du, 0xC0000005u, 0xC000001Du, 0xC000001Du };
+        char *const fa[4] = { a32_af0, a32_af1, a32_af2, a32_af3 };
+        void *vh = RtlAddVectoredExceptionHandler(1, (void *)veh);
+        unsigned good = vh != 0;
+        for (unsigned i = 0; good && i < 4; i++) {
+            vh_skip = 4; vh_count = 0;
+            unsigned r = ((unsigned (*)(unsigned))((unsigned)a32_afaults & ~1u))(i);
+            unsigned c_ok = vh_code == code[i], a_ok = vh_addr == ((ULONG)fa[i] & ~1u);
+            unsigned s_ok = !(vh_pc & 1) && !(vh_cpsr & 0x20);
+            unsigned i_ok = i != 1 || (vh_info0 == 0 && vh_info1 == 0x10), r0_ok = r == 0x01234A32u;
+            if (vh_count != 1 || !c_ok || !a_ok || !s_ok || !i_ok || !r0_ok) {
+                if (!diag) diag = 0xD000 | ((i + 1) << 8) | ((vh_count & 3) << 6) | (c_ok << 4) | (a_ok << 3) | (s_ok << 2) |
+                       (i_ok << 1) | r0_ok;
+                good = 0;
+            }
+        }
+        if (vh) RtlRemoveVectoredExceptionHandler(vh);
+        if (good) ok |= 8192; else failed |= 8192;
+    }
 
     char text[256], *t = text;
     const char *hdr = "a32hello: ARM32 code ran on the software WoW64 backend\r\n";
@@ -399,6 +522,7 @@ void __stdcall a32_main(void)
     p = hex(p, ok); *p++ = L'-'; p = hex(p, failed); *p = 0;
     h = create(name);
     if (h) NtClose(h);
-    /* the exit code is what the monitor sees: 0x32, or 0xA | failed (12 bits) << 16 | diag (16 bits) */
+    /* the exit code is what the monitor sees: 0x32, or 0xA | failed (bits 0-11) << 16 | diag (16 bits); all 14 checks
+     * passed: A32-00003FFF-00000000 */
     NtTerminateProcess((HANDLE)-1, failed ? 0xA0000000u | ((failed & 0xfff) << 16) | (diag & 0xffff) : 0x32);
 }

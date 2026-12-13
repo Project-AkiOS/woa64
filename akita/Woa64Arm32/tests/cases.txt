@@ -106,7 +106,7 @@ clrex         | r0=0x2400 r2=1          | ldrex r1, [r0] ; clrex ; strex r3, r2,
 pld_nop       | r0=0x2400               | pld [r0] ; dmb ish ; dsb sy ; isb sy ; movs r1, #1 | r1=1
 # ---------------- coprocessor / system ----------------
 mrc_tpidrurw  |                         | mrc p15, #0, r0, c13, c0, #2     | r0=0x7ffde000
-mrs_msr       | nzcv=0xf                | mrs r0, apsr ; movs r1, #0 ; msr apsr_nzcvq, r1 | r0=0xf0000000 nzcv=0
+mrs_msr       | nzcv=0xf                | mrs r0, apsr ; movs r1, #0 ; msr apsr_nzcvq, r1 | r0=0xf0000010 nzcv=0
 udf_syscall   | r12=0x0f                | udf #248                          | ev=1 r12=0xf
 svc_ev        |                         | svc #1                            | ev=2
 bkpt_ev       |                         | bkpt #3                           | ev=3
@@ -211,3 +211,36 @@ neon_v8_vrint | s0=2.5f s1=-2.5f s2=0.5f s3=0x00000001 | vrinta.f32 q1, q0 ; vri
 neon_vcvt_f16 | s0=1.0f s1=0x3eaaaaab s2=0x7fc00000 s3=0x00000001 | vcvt.f16.f32 d2, q0 ; vcvt.f32.f16 q2, d2 ; vmaxnm.f32 d5, d0, d1 ; vmrs r0, fpscr | s4=0x35553c00 s5=0x00007e00 s8=1.0f s9=0x3eaaa000 s10=1.0f s11=0x3eaaaaab r0=0x90
 neon_v8_cvtnm | s0=2.5f s1=-2.5f s2=0x7fa00000 s3=0x4f800000 | vcvtm.u32.f32 q1, q0 ; vminnm.f32 q2, q0, q1 ; vmrs r0, fpscr | s4=2 s5=0 s6=0 s7=0xffffffff s8=0 s9=-2.5f s10=0x7fc00000 s11=0x4f800000 r0=0x91
 vcmpe_qnan    | s0=0x7fc00000 s1=1.0f r1=0 | vcmpe.f32 s0, s1 ; vmrs r0, fpscr ; vmsr fpscr, r1 ; vcmp.f32 s0, s1 ; vmrs r2, fpscr | r0=0x30000001 r2=0x30000000
+# ---------------- A32 (ARM state): names a32_* start in ARM state ----------------
+a32_dp_flags  | r0=0xff000000           | adds r1, r0, r0 ; mov r2, #0x3fc ; mvn r3, #0 ; rsb r4, r2, #0x400 ; adc r5, r2, r2 | r1=0xfe000000 r2=0x3fc r3=0xffffffff r4=4 r5=0x7f9 nzcv=0xa
+a32_cond      | r0=5 r1=0 r2=0          | cmp r0, #5 ; moveq r1, #1 ; movne r2, #1 ; addgt r1, r1, #8 ; addle r1, r1, #16 | r1=17 r2=0 nzcv=0x6
+a32_shift_reg | r0=0x80000001 r2=33 r3=4 r5=0x40 | mov r1, r0, lsl r3 ; movs r4, r0, lsr r2 ; mov r6, r5, ror r3 ; mov r7, r0, rrx | r1=0x10 r4=0 r6=0x4 r7=0x40000000 nzcv=0x4
+a32_rsc_teq   | r0=10 r1=3 nzcv=0       | rsc r2, r1, r0 ; teq r0, r0 ; sbc r3, r0, r1 | r2=6 r3=6 nzcv=0x4
+a32_pc_read   |                         | mov r0, pc ; add r1, pc, #4 ; nop | r0=0x10008 r1=0x10010
+a32_ldr_modes | r0=0x2000 r1=2 m32@0x2000=1 m32@0x2004=2 m32@0x2008=3 m32@0x200c=4 | ldr r2, [r0], #4 ; ldr r3, [r0, #4]! ; ldr r4, [r0, r1, lsl #1] ; ldr r5, [r0, -r1, lsl #2] ; ldrb r6, [r0, #-4] | r0=0x2008 r2=1 r3=3 r4=4 r5=1 r6=2
+a32_str_modes | r0=0x2100 r1=0x11223344 r2=4 | str r1, [r0, #-4]! ; strb r1, [r0, r2] ; str r1, [r0], -r2 ; strt r2, [r0] | r0=0x20f8 m32@0x20fc=0x11223344 m8@0x2100=0x44 m32@0x20f8=4
+a32_ldr_lit   | m32@0x10100=0x55aa55aa  | ldr r0, [pc, #0xf8] ; nop | r0=0x55aa55aa
+a32_extra     | r0=0x2200 r1=0x8081 r4=0x12345678 r5=0x9abcdef0 | strh r1, [r0, #2]! ; ldrsb r2, [r0] ; ldrsh r3, [r0], #2 ; ldrh r6, [r0, #-2] ; strd r4, r5, [r0, #8] ; ldrd r8, r9, [r0, #8] | r0=0x2204 r2=0xffffff81 r3=0xffff8081 r6=0x8081 r8=0x12345678 r9=0x9abcdef0
+a32_ldm_stm   | r0=0x2300 r1=1 r2=2 r3=3 sp=0x80000 | stmdb r0!, {r1-r3} ; ldmia r0, {r4-r6} ; stmib r0, {r1, r2} ; ldmda r0, {r7} ; push {r1, r2} ; pop {r8, r9} | r0=0x22f4 r4=1 r5=2 r6=3 r7=1 r8=1 m32@0x22fc=2 r9=2 sp=0x80000
+a32_mul       | r0=0x12345678 r1=0x9abcdef0 r2=5 r3=7 | mul r4, r0, r2 ; mla r5, r2, r3, r2 ; umull r6, r7, r0, r1 ; smull r8, r9, r0, r1 ; mls r10, r2, r3, r0 | r4=0x5b05b058 r5=40 r6=0x242d2080 r7=0x0b00ea4e r8=0x242d2080 r9=0xf8cc93d6 r10=0x12345655
+a32_mul_long  | r0=0xffffffff r1=2 r2=1 r3=1 r4=3 r5=4 | umlal r2, r3, r0, r1 ; smlal r4, r5, r0, r1 ; umaal r6, r7, r1, r1 ; muls r8, r0, r0 | r2=0xffffffff r3=2 r4=1 r5=4 r6=4 r7=0 r8=1 nzcv=0
+a32_mul_half  | r0=0x00030002 r1=0xfffe0004 r2=100 | smulbb r3, r0, r1 ; smultt r4, r0, r1 ; smlabt r5, r0, r1, r2 ; smulwb r6, r1, r0 ; smlalbb r7, r8, r0, r1 | r3=8 r4=0xfffffffa r5=96 r6=0xfffffffc r7=8 r8=0
+a32_media     | r0=0x01ff7f80 r1=0x01010101 r2=0x00100010 r3=0x80000000 | uadd8 r4, r0, r1 ; sel r5, r0, r1 ; qadd16 r6, r0, r1 ; usat r7, #8, r3 ; ssat r8, #8, r2, lsl #4 ; rev r9, r0 ; rbit r10, r2 ; uxtab r11, r2, r0, ror #8 | r4=0x02008081 r5=0x01ff0101 r6=0x03007fff r7=0 r8=0x7f r9=0x807fff01 r10=0x08000800 r11=0x0010008f ge=0x4
+a32_media2    | r0=0x00020003 r1=0x00040005 r2=10 r3=0xfffffff9 r4=0xf0f0 | smlad r5, r0, r1, r2 ; smusdx r6, r0, r1 ; sdiv r7, r3, r0 ; udiv r8, r2, r1 ; sbfx r9, r4, #4, #5 ; ubfx r10, r4, #4, #5 ; bfi r4, r2, #0, #4 ; usada8 r11, r0, r1, r2 ; pkhtb r12, r0, r1, asr #16 | r5=33 r6=2 r7=0 r8=0 r9=0xf r10=0xf r4=0xf0fa r11=14 r12=0x00020004
+a32_misc      | r0=0x00f00000 r1=0x7fffffff r2=1 | clz r3, r0 ; qadd r4, r1, r2 ; qdsub r5, r2, r1 ; crc32b r6, r2, r0 ; mrs r7, apsr | r3=8 r4=0x7fffffff r5=0x80000002 r6=0x77073096 q=1 r7=0x08000010
+a32_msr       | r0=0xf00f0000           | msr APSR_nzcvqg, r0 ; mrs r1, apsr ; msr APSR_nzcvq, #0x40000000 ; mrs r2, apsr | r1=0xf00f0010 r2=0x400f0010
+a32_vfp_neon  | s0=1.5f s1=2.0f d2=0x0000000100000002 d3=0x0000000300000004 r0=0x2400 | vadd.f32 s2, s0, s1 ; vmovne.f32 s3, s0 ; vadd.i32 d4, d2, d3 ; vstr d4, [r0] ; vldr d5, [r0] ; vmov r1, s2 ; vcvt.s32.f32 s6, s2 ; vmrs r2, fpscr | s2=3.5f d5=0x0000000400000006 r1=0x40600000 s6=3 r2=0x10 s3=1.5f
+a32_vfp_lit   |                         | vldr s0, [pc, #4] ; b 1f ; nop ; .word 0x3fc00000 ; 1: nop | s0=1.5f
+a32_bl        |                         | .inst 0xeb000001 ; mov r1, #7 ; b 2f ; mov r0, #5 ; bx lr ; 2: nop | r0=5 r1=7 lr=0x10004
+a32_blx_thumb |                         | .inst 0xfa000001 ; mov r1, #7 ; b 2f ; .thumb ; movs r0, #6 ; bx lr ; .arm ; 2: nop | r0=6 r1=7
+a32_ldr_pc    | sp=0x80000 m32@0x80000=0x10011 | ldr pc, [sp] ; nop ; nop ; nop ; .thumb ; movs r0, #1 ; adr r1, 1f ; bx r1 ; .p2align 2 ; .arm ; 1: mov r2, #3 | r0=1 r2=3
+a32_pop_pc    | sp=0x80000 m32@0x80000=0x10010 | pop {pc} ; mov r0, #1 ; mov r0, #2 ; mov r0, #3 ; mov r1, #9 | r0=0 r1=9 sp=0x80004
+a32_mov_pc    | lr=0x10011              | mov pc, lr ; nop ; nop ; nop ; .thumb ; movs r0, #4 ; udf #240 | r0=4
+a32_svc       |                         | svc #0x1234                       | ev=2
+a32_swp_undef | r0=0x2400               | .inst 0xe1002092                  | ev=4
+a32_setend    |                         | setend be                         | ev=4
+a32_ldrex     | r0=0x2400 m32@0x2400=5 m32@0x2404=0 r2=9 r6=1 r7=2 | ldrex r1, [r0] ; strex r3, r2, [r0] ; ldrexd r4, r5, [r0] ; strexd r8, r6, r7, [r0] ; clrex ; dmb ish | r1=5 r3=0 r4=9 r5=0 r8=0 m32@0x2404=2
+thumb_bx_arm  | r0=0                    | adr r1, 1f ; bx r1 ; .p2align 2 ; .arm ; 1: add r0, r0, #1 ; adr r2, 2f ; add r2, r2, #1 ; bx r2 ; .thumb ; 2: adds r0, #1 | r0=2
+thumb_bxj     |                         | adr r1, 1f ; adds r1, #1 ; bxj r1 ; movs r0, #9 ; .p2align 2 ; 1: movs r2, #3 | r2=3 r0=0
+v8_vcvt_ahp   | r0=0x04000000 s0=0x00007c00 s3=0x7f800000 s4=0x7fc00000 s5=0x47c35000 s6=0x48000000 s20=0x7c007e00 | vmsr fpscr, r0 ; vcvtb.f32.f16 s1, s0 ; vcvtb.f16.f32 s10, s3 ; vcvtt.f16.f32 s10, s4 ; vcvtb.f16.f32 s11, s5 ; vcvtt.f16.f32 s11, s6 ; vcvt.f32.f16 q4, d10 ; vmrs r1, fpscr | s1=0x47800000 s10=0x00007fff s11=0x7fff7e1a s16=0x47c00000 s17=0x47800000 r1=0x04000011
+thumb_cps     | r0=1                    | cpsid i ; cpsie f ; adds r0, #1  | r0=2

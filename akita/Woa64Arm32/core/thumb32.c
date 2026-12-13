@@ -1,4 +1,4 @@
-/* 32-bit Thumb-2 instructions (ARMv7-A ARM, A6.3), integer part. Licence: MIT. */
+/* 32-bit Thumb-2 instructions (ARMv7-A ARM, A6.3), integer part. SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "arm32int.h"
 
 #define PCV (es->pc + 4)
@@ -82,8 +82,10 @@ static arm32_event ldm_stm(arm32_cpu *cpu, exec_state *es, uint32_t insn)
     return ARM32_EV_NONE;
 }
 
-/* ---------------- exclusive monitor ---------------- */
-static uint32_t excl_load(arm32_cpu *cpu, uint32_t a, unsigned size) {
+/* ---------------- exclusive monitor (shared with a32.c) ---------------- */
+#define excl_load arm32_excl_load
+#define excl_store arm32_excl_store
+uint32_t excl_load(arm32_cpu *cpu, uint32_t a, unsigned size) {
     uint64_t v;
     switch (size) {
     case 1: v = rd8(a); break;
@@ -95,7 +97,7 @@ static uint32_t excl_load(arm32_cpu *cpu, uint32_t a, unsigned size) {
     return (uint32_t)v;
 }
 /* returns 0 on success (STREX status) */
-static uint32_t excl_store(arm32_cpu *cpu, uint32_t a, unsigned size, uint64_t nv) {
+uint32_t excl_store(arm32_cpu *cpu, uint32_t a, unsigned size, uint64_t nv) {
     if (cpu->excl_size != size || cpu->excl_addr != a) { cpu->excl_size = 0; return 1; }
     cpu->excl_size = 0;
     int ok;
@@ -182,19 +184,6 @@ static arm32_event ldrd_strd_excl(arm32_cpu *cpu, exec_state *es, uint32_t insn)
 }
 
 /* ---------------- data processing (plain binary immediate) ---------------- */
-static uint32_t sat_signed(int64_t v, unsigned n, int *q) {
-    int64_t mx = ((int64_t)1 << (n - 1)) - 1, mn = -((int64_t)1 << (n - 1));
-    if (v > mx) { *q = 1; return (uint32_t)mx; }
-    if (v < mn) { *q = 1; return (uint32_t)mn; }
-    return (uint32_t)v;
-}
-static uint32_t sat_unsigned(int64_t v, unsigned n, int *q) {
-    int64_t mx = ((int64_t)1 << n) - 1;
-    if (v > mx) { *q = 1; return (uint32_t)mx; }
-    if (v < 0) { *q = 1; return 0; }
-    return (uint32_t)v;
-}
-
 static arm32_event dp_plain_imm(arm32_cpu *cpu, exec_state *es, uint32_t insn)
 {
     unsigned op = BITS(insn, 24, 20), rn = BITS(insn, 19, 16), rd = BITS(insn, 11, 8);
@@ -289,9 +278,13 @@ static arm32_event branch_misc(arm32_cpu *cpu, exec_state *es, uint32_t insn)
             if (mask & 1) CPSR = (CPSR & ~0x000f0000u) | (v & 0x000f0000u);
             return ARM32_EV_NONE;
         }
+        if (op == 0x3c) {                       /* BXJ: ARMv8 has only the trivial Jazelle, so BXJ is BX */
+            bx_write_pc(cpu, es, R(BITS(insn, 19, 16)));
+            return ARM32_EV_NONE;
+        }
         if ((op & 0x7e) == 0x3e) {              /* MRS APSR */
             if (BIT(insn, 20)) UNDEF();
-            R(BITS(insn, 11, 8)) = CPSR & 0xf80f0000u;
+            R(BITS(insn, 11, 8)) = (CPSR & 0xf80f0000u) | 0x10;   /* User mode; IT and T read as zero */
             return ARM32_EV_NONE;
         }
         if (op == 0x7f && op1 == 2) {           /* UDF.W (permanently undefined) */
@@ -375,10 +368,18 @@ static int32_t sat_u(int32_t v, int bits) { int32_t mx = (1 << bits) - 1; return
 
 static arm32_event parallel_addsub(arm32_cpu *cpu, uint32_t insn)
 {
-    unsigned op1 = BITS(insn, 22, 20), op2 = BITS(insn, 5, 4), uns = BIT(insn, 6);
-    unsigned rn = BITS(insn, 19, 16), rd = BITS(insn, 11, 8), rm = insn & 15;
-    uint32_t a = R(rn), b = R(rm), res = 0, ge = 0;
-    /* op1: 001 ADD16, 010 ASX, 110 SAX, 101 SUB16, 000 ADD8, 100 SUB8 */
+    uint32_t res;
+    if (!arm32_par_addsub(cpu, BITS(insn, 22, 20), BITS(insn, 5, 4), BIT(insn, 6), R(BITS(insn, 19, 16)), R(insn & 15), &res))
+        return ARM32_EV_UNDEFINED;
+    R(BITS(insn, 11, 8)) = res;
+    return ARM32_EV_NONE;
+}
+
+/* the parallel add / subtract family (shared with a32.c). op1: 001 ADD16, 010 ASX, 110 SAX, 101 SUB16, 000 ADD8,
+ * 100 SUB8; op2: 0 modular (sets GE), 1 saturating, 2 halving; 0 = no such instruction */
+int arm32_par_addsub(arm32_cpu *cpu, unsigned op1, unsigned op2, unsigned uns, uint32_t a, uint32_t b, uint32_t *out)
+{
+    uint32_t res = 0, ge = 0;
     int lanes8 = (op1 == 0 || op1 == 4);
     int n = lanes8 ? 4 : 2, w = lanes8 ? 8 : 16;
     for (int i = 0; i < n; i++) {
@@ -397,7 +398,7 @@ static arm32_event parallel_addsub(arm32_cpu *cpu, uint32_t insn)
         case 4: case 5: add = 0; break;
         case 2: add = (i == 1); break;   /* ASX: lo = a.lo - b.hi, hi = a.hi + b.lo */
         case 6: add = (i == 0); break;   /* SAX: lo = a.lo + b.hi, hi = a.hi - b.lo */
-        default: return ARM32_EV_UNDEFINED;
+        default: return 0;
         }
         r = add ? x + y : x - y;
         uint32_t lane;
@@ -408,13 +409,13 @@ static arm32_event parallel_addsub(arm32_cpu *cpu, uint32_t insn)
             break;
         case 1: lane = (uint32_t)(uns ? sat_u(r, w) : sat_s(r, w)) & m; break;   /* Q / UQ */
         case 2: lane = (uint32_t)(r >> 1) & m; break;                             /* SH / UH */
-        default: return ARM32_EV_UNDEFINED;
+        default: return 0;
         }
         res |= lane << sh;
     }
-    R(rd) = res;
+    *out = res;
     if (op2 == 0) CPSR = (CPSR & ~(0xfu << 16)) | (ge << 16);
-    return ARM32_EV_NONE;
+    return 1;
 }
 
 /* ---------------- data processing (register) ---------------- */
@@ -464,15 +465,10 @@ static arm32_event dp_register(arm32_cpu *cpu, exec_state *es, uint32_t insn)
         case 0x3: { int64_t d = (int64_t)(int32_t)R(rn) * 2; uint32_t dd = sat_signed(d, 32, &q);
                     R(rd) = sat_signed((int64_t)(int32_t)x - (int32_t)dd, 32, &q); break; }               /* QDSUB */
         case 0x4: R(rd) = __builtin_bswap32(x); break;                                                   /* REV */
-        case 0x5: R(rd) = ((x & 0x00ff00ffu) << 8) | ((x >> 8) & 0x00ff00ffu); break;                    /* REV16 */
-        case 0x6: { uint32_t r = 0; for (int i = 0; i < 32; i++) r |= BIT(x, i) << (31 - i); R(rd) = r; break; } /* RBIT */
-        case 0x7: R(rd) = (uint32_t)(int16_t)(((x & 0xff) << 8) | ((x >> 8) & 0xff)); break;             /* REVSH */
-        case 0x8: {                                                                                      /* SEL */
-            uint32_t a = R(rn), r = 0;
-            for (int i = 0; i < 4; i++)
-                r |= ((BIT(CPSR, 16 + i) ? a : x) & (0xffu << (8 * i)));
-            R(rd) = r; break;
-        }
+        case 0x5: R(rd) = rev16_32(x); break;                                                            /* REV16 */
+        case 0x6: R(rd) = rbit32(x); break;                                                              /* RBIT */
+        case 0x7: R(rd) = revsh32(x); break;                                                             /* REVSH */
+        case 0x8: R(rd) = sel_ge(CPSR, R(rn), x); break;                                                 /* SEL */
         case 0xc: R(rd) = x ? __builtin_clz(x) : 32; break;                                              /* CLZ */
         default: UNDEF();
         }
@@ -480,12 +476,7 @@ static arm32_event dp_register(arm32_cpu *cpu, exec_state *es, uint32_t insn)
         return ARM32_EV_NONE;
     }
     if ((op1 == 0xc || op1 == 0xd) && (op2 & 0xc) == 8 && (op2 & 3) != 3) {   /* ARMv8 CRC32{B,H,W} / CRC32C */
-        unsigned bits = 8u << (op2 & 3);
-        uint32_t poly = op1 == 0xd ? 0x82f63b78u : 0xedb88320u, crc = R(rn);
-        uint32_t v = bits == 32 ? R(rm) : (R(rm) & ((1u << bits) - 1));
-        crc ^= v;
-        for (unsigned i = 0; i < bits; i++) crc = (crc >> 1) ^ (poly & (0u - (crc & 1)));
-        R(rd) = crc;
+        R(rd) = crc32_update(R(rn), R(rm), 8u << (op2 & 3), op1 == 0xd);
         return ARM32_EV_NONE;
     }
     UNDEF();
@@ -651,6 +642,7 @@ arm32_event arm32_thumb32(arm32_cpu *cpu, exec_state *es, uint32_t insn)
             unsigned imm5 = (BITS(insn, 14, 12) << 2) | BITS(insn, 7, 6), t, n, c;
             if (dop == 6) {                  /* PKHBT / PKHTB */
                 unsigned tb = BIT(insn, 5);
+                if (s || BIT(insn, 4)) return ARM32_EV_UNDEFINED;
                 decode_imm_shift(tb << 1, imm5, &t, &n);
                 uint32_t sh = shift_c(R(rm), t, n, 0, &c);
                 R(rd) = tb ? (R(rn) & 0xffff0000u) | (sh & 0xffff) : (sh & 0xffff0000u) | (R(rn) & 0xffff);

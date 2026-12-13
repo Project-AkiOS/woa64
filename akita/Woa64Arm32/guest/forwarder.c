@@ -1,6 +1,6 @@
 /*
  * The code of a generated ARM32 forwarder DLL (gen-forwarder.py): its entry point and the one function behind every
- * export the 64-bit forwarder implements itself. Thumb-2, no CRT, imports ntdll only. Licence: MIT.
+ * export the 64-bit forwarder implements itself. Thumb-2, no CRT, imports ntdll only. SPDX-License-Identifier: BSD-2-Clause-Patent
  */
 __declspec(dllimport) void __stdcall RtlSetLastWin32Error(unsigned long Error);
 

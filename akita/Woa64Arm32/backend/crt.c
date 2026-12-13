@@ -1,4 +1,4 @@
-/* Minimal runtime for the freestanding backend DLL. Licence: MIT. */
+/* Minimal runtime for the freestanding backend DLL. SPDX-License-Identifier: BSD-2-Clause-Patent */
 typedef int BOOL;
 typedef unsigned long DWORD;
 

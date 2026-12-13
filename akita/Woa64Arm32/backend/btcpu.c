@@ -5,7 +5,7 @@
  * through the kernel's `svc #0xffff` mode switch.
  *
  * Imports: ntdll.dll and wow64.dll only, like the real backend.
- * Licence: MIT (see LICENSE in the repository root).
+ * SPDX-License-Identifier: BSD-2-Clause-Patent
  */
 #include "arm32cpu.h"
 
@@ -154,8 +154,12 @@ NTSTATUS BTCpuThreadInit(ULONG *PerThread)
 
 ULONG BTCpuGetBopCode(void) { return 0; }
 
+/* The host's answer, except for features whose AArch32 instructions the interpreter leaves undefined (ARMv8.1 and
+ * later): PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE (43, VSDOT/VUDOT) and PF_ARM_V83_JSCVT_INSTRUCTIONS_AVAILABLE (44,
+ * VJCVT). The rest the guest can ask about are ARMv8.0 (VFP/NEON, CRC32, crypto: implemented) or AArch64-only. */
 BOOLEAN BTCpuIsProcessorFeaturePresent(ULONG Feature)
 {
+    if (Feature == 43 || Feature == 44) return 0;
     return RtlIsProcessorFeaturePresent(Feature);
 }
 

@@ -10,7 +10,7 @@
  * arm32_membase is 0 (guest and host share the low 4 GB). In the host test harness it
  * points at a reserved 4 GB region.
  *
- * Licence: MIT (see LICENSE in the repository root).
+ * SPDX-License-Identifier: BSD-2-Clause-Patent
  */
 #ifndef ARM32CPU_H
 #define ARM32CPU_H

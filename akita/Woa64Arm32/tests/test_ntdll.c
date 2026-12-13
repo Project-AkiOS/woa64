@@ -1,7 +1,7 @@
 /* Run real code from the Windows 10 Mobile 14901 ARM32 ntdll.dll on the interpreter.
  * The image is mapped at its preferred base inside the 4 GB guest window (no relocation needed),
  * exports are called with the AAPCS (r0-r3 + stack) and compared with host results.
- * Licence: MIT. */
+ * SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

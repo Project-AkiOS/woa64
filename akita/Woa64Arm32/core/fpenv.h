@@ -1,4 +1,4 @@
-/* The host floating-point environment while guest code runs. Licence: MIT.
+/* The host floating-point environment while guest code runs. SPDX-License-Identifier: BSD-2-Clause-Patent
  *
  * Scalar VFP instructions are done with the host's FPU in the guest's mode: FPSCR's control bits (AHP, DN, FZ,
  * RMode: 26..22) go to the host, and the host's cumulative exception flags (IOC DZC OFC UFC IXC, IDC: bits 0..4, 7)
@@ -100,12 +100,13 @@ static inline uint32_t fp_to_i32(double v, int uns, unsigned mode, uint32_t *fps
     return (uint32_t)(int64_t)r;
 }
 
-/* IEEE half precision (FPSCR.AHP, the alternative format, is not implemented) */
-static inline double fp_half_to_double(uint16_t h, uint32_t *fpscr, int dn)
+/* Half precision: IEEE, or with ahp (FPSCR.AHP) the alternative format, whose exponent 31 encodes normal numbers
+ * (no infinities or NaNs, largest magnitude 131008) */
+static inline double fp_half_to_double(uint16_t h, uint32_t *fpscr, int dn, int ahp)
 {
     unsigned s = h >> 15, e = (h >> 10) & 0x1f, m = h & 0x3ff;
     double v;
-    if (e == 0x1f) {
+    if (e == 0x1f && !ahp) {
         if (!m) v = __builtin_inf();
         else {
             uint64_t b;
@@ -119,20 +120,24 @@ static inline double fp_half_to_double(uint16_t h, uint32_t *fpscr, int dn)
     return s ? -v : v;
 }
 
-static inline uint16_t fp_double_to_half(double v, unsigned mode, uint32_t *fpscr, int dn)
+static inline uint16_t fp_double_to_half(double v, unsigned mode, uint32_t *fpscr, int dn, int ahp)
 {
     uint64_t b;
     __builtin_memcpy(&b, &v, 8);
     uint16_t s = (uint16_t)((b >> 63) << 15);
     if (v != v) {
+        if (ahp) { *fpscr |= 1; return 0; }                                  /* no NaN to give: zero, IOC */
         if (!(b & 0x0008000000000000ull)) *fpscr |= 1;
         return dn ? 0x7e00 : (uint16_t)(s | 0x7e00 | ((b >> 42) & 0x1ff));
     }
     double a = __builtin_fabs(v);
-    if (__builtin_isinf(a)) return s | 0x7c00;
+    if (__builtin_isinf(a)) {
+        if (ahp) { *fpscr |= 1; return s | 0x7fff; }                         /* the largest magnitude, IOC */
+        return s | 0x7c00;
+    }
     if (a == 0) return s;
-    int E = (int)((b >> 52) & 0x7ff) - 1023;
-    if (E > 15) goto overflow;
+    int E = (int)((b >> 52) & 0x7ff) - 1023, emax = ahp ? 32 : 31;
+    if (E > 16) goto overflow;
     int step = (E < -14 ? -14 : E) - 10;                                     /* the result's unit in the last place */
     double q = a * fp_pow2(-step);                                           /* exact */
     double r = __builtin_fabs(fp_round_int(s ? -q : q, mode));
@@ -141,12 +146,13 @@ static inline uint16_t fp_double_to_half(double v, unsigned mode, uint32_t *fpsc
     else {
         int e = E + 15;
         if (M == 2048) { M = 1024; e++; }
-        if (e >= 31) goto overflow;
+        if (e >= emax) goto overflow;
         bits = ((uint32_t)e << 10) | (M - 1024);
     }
     if (r != q) *fpscr |= 0x10 | (E < -14 ? 0x08 : 0);                       /* IXC; tiny and inexact: UFC */
     return (uint16_t)(s | bits);
 overflow:
+    if (ahp) { *fpscr |= 1; return s | 0x7fff; }                             /* saturates with IOC only */
     *fpscr |= 0x04 | 0x10;                                                   /* OFC IXC */
     return (uint16_t)(s | ((mode == FPR_Z || (mode == FPR_P && s) || (mode == FPR_M && !s)) ? 0x7bff : 0x7c00));
 }

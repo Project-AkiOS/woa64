@@ -1,4 +1,4 @@
-/* VFPv3 + Advanced SIMD (NEON) subset for Thumb-2. Licence: MIT.
+/* VFPv3 + Advanced SIMD (NEON) subset for Thumb-2. SPDX-License-Identifier: BSD-2-Clause-Patent
  *
  * Implemented: VLDR/VSTR, VLDM/VSTM/VPUSH/VPOP, VMOV (core<->S, 2core<->D/2S, core<->scalar, imm, reg),
  * VMRS/VMSR, VDUP (core), VFP arithmetic (VMLA/VMLS/VNMLA/VNMLS/VMUL/VNMUL/VADD/VSUB/VDIV/VFMA/VFMS/
@@ -8,7 +8,7 @@
  * VBSL/VBIT/VBIF), VADD/VSUB/VCEQ/VTST/VMAX/VMIN (integer), 1-reg modified immediate (VMOV/VMVN/VORR/VBIC),
  * VDUP (scalar), VEXT; everything else of NEON data processing is in neon.c.
  * Rounding, FZ, DN and the cumulative flags come from the host FPU in the guest's mode (fpenv.h).
- * Not implemented: FPSCR.AHP (the alternative half format), floating-point exception traps.
+ * Not implemented: floating-point exception traps.
  */
 #include "arm32int.h"
 #include "fpenv.h"
@@ -152,14 +152,14 @@ static arm32_event vfp_dp(arm32_cpu *cpu, uint32_t insn)
     }
     case 2: case 3: {                            /* VCVTB / VCVTT: half <-> single / double (bit 7 = top half) */
         if (!op) break;
-        unsigned top = BIT(insn, 7), dn = BIT(FPSCR, 25);
+        unsigned top = BIT(insn, 7), dn = BIT(FPSCR, 25), ahp = BIT(FPSCR, 26);
         if (opc2 == 2) {                         /* from half (Sm) to Sd / Dd: exact */
             uint32_t w = *sreg(cpu, SNUM(vm, M));
-            double v = fp_half_to_double((uint16_t)(top ? w >> 16 : w), &FPSCR, dn);
+            double v = fp_half_to_double((uint16_t)(top ? w >> 16 : w), &FPSCR, dn, ahp);
             if (dbl) setD(cpu, DNUM(vd, D), v); else setS(cpu, SNUM(vd, D), (float)v);
         } else {                                 /* to half in Sd, the other half kept; FPSCR rounding */
             double v = cvt_src(cpu, dbl, dbl ? DNUM(vm, M) : SNUM(vm, M));
-            uint16_t h = fp_double_to_half(v, BITS(FPSCR, 23, 22), &FPSCR, dn);
+            uint16_t h = fp_double_to_half(v, BITS(FPSCR, 23, 22), &FPSCR, dn, ahp);
             uint32_t *p = sreg(cpu, SNUM(vd, D));
             *p = top ? (*p & 0xffffu) | ((uint32_t)h << 16) : (*p & 0xffff0000u) | h;
         }
@@ -204,9 +204,14 @@ static arm32_event vfp_dp(arm32_cpu *cpu, uint32_t insn)
         if (frac < 0) return ARM32_EV_UNDEFINED;
         double scale = pow2i(frac);
         if (to_fixed) {
-            double v = cvt_src(cpu, dbl, d) * scale;
-            uint32_t r = fp_to_int(cpu, v, !uns, 3, size);
-            if (dbl) cpu->ctx->D[d] = r; else *sreg(cpu, d) = r;   /* lower word, upper zero */
+            /* FPToFixed scales exactly: a magnitude this large saturates anyway, so cap it before the host's
+             * multiply could overflow (and raise OFC / IXC, which the instruction does not) */
+            double v = cvt_src(cpu, dbl, d);
+            if (__builtin_fabs(v) > 0x1p40) v = __builtin_copysign(0x1p40, v);
+            uint32_t r = fp_to_int(cpu, v * scale, !uns, 3, size);
+            /* the result extended to the register's width: Extend(result, 32 or 64, unsigned) */
+            if (dbl) cpu->ctx->D[d] = uns ? (uint64_t)r : (uint64_t)(int64_t)(int32_t)r;
+            else *sreg(cpu, d) = r;
         } else {
             uint32_t x = dbl ? (uint32_t)cpu->ctx->D[d] : *sreg(cpu, d);
             double v;
@@ -333,7 +338,10 @@ static arm32_event neon_ldst(arm32_cpu *cpu, uint32_t insn)
         case 1:  nelem = 4; nregs = 1; inc = 2; break;
         default: return ARM32_EV_UNDEFINED;
         }
+        unsigned align = BITS(insn, 5, 4);
         if (nelem > 1 && esz == 8) return ARM32_EV_UNDEFINED;
+        if ((type == 7 || type == 6 || nelem == 3) && (align & 2)) return ARM32_EV_UNDEFINED;   /* align 128 or 256 */
+        if ((type == 10 || type == 8 || type == 9) && align == 3) return ARM32_EV_UNDEFINED;   /* align 256 */
         unsigned lanes = 8 / esz;
         uint32_t a = addr;
         if (nelem == 1) {                         /* VLD1/VST1: registers in sequence */
@@ -351,7 +359,8 @@ static arm32_event neon_ldst(arm32_cpu *cpu, uint32_t insn)
         if (size == 3) {                          /* single structure to all lanes (load only) */
             if (!l) return ARM32_EV_UNDEFINED;
             unsigned esz = 1u << BITS(insn, 7, 6), t = BIT(insn, 5);
-            if (esz == 8) { if (nelem != 4) return ARM32_EV_UNDEFINED; esz = 4; }   /* VLD4.32 align 128 form */
+            if (esz == 8) { if (nelem != 4 || !BIT(insn, 4)) return ARM32_EV_UNDEFINED; esz = 4; }   /* VLD4.32 align 128 */
+            else if (BIT(insn, 4) && ((nelem == 1 && esz == 1) || nelem == 3)) return ARM32_EV_UNDEFINED;   /* bad a */
             unsigned inc = (nelem == 1) ? 1 : (t ? 2 : 1);
             unsigned nreg1 = (nelem == 1) ? t + 1 : 1;
             for (unsigned k = 0; k < nelem; k++) {
@@ -365,6 +374,11 @@ static arm32_event neon_ldst(arm32_cpu *cpu, uint32_t insn)
             bytes = nelem * esz;
         } else {                                  /* single lane */
             unsigned esz = 1u << size, ia = BITS(insn, 7, 4), idx, inc = 1;
+            static const uint8_t bad[4][3] = {                     /* index_align bits that must be clear, per n, size */
+                { 0x1, 0x2, 0x4 }, { 0x0, 0x0, 0x2 }, { 0x1, 0x1, 0x3 }, { 0x0, 0x0, 0x0 } };
+            if (ia & bad[nelem - 1][size]) return ARM32_EV_UNDEFINED;
+            if ((nelem == 1 && size == 2 && ((ia & 3) == 1 || (ia & 3) == 2)) || (nelem == 4 && size == 2 && (ia & 3) == 3))
+                return ARM32_EV_UNDEFINED;
             switch (size) {
             case 0: idx = ia >> 1; break;
             case 1: idx = ia >> 2; inc = (nelem > 1 && BIT(ia, 1)) ? 2 : 1; break;
@@ -569,7 +583,7 @@ arm32_event arm32_vfp_neon(arm32_cpu *cpu, exec_state *es, uint32_t insn, int th
                 if (reg == 1) { FPSCR |= host_fp_flags(); v = FPSCR; }   /* the host holds the cumulative flags */
                 else if (reg == 0) v = 0x410330c0u;           /* FPSID: VFPv3 (informational) */
                 else if (reg == 5) v = 0x00000043u;           /* MVFR2: VRINT / VSEL / VMAXNM / VCVT{A,N,P,M}, NEON v8 FP */
-                else if (reg == 6) v = 0x11111111u;           /* MVFR1 */
+                else if (reg == 6) v = 0x12111111u;           /* MVFR1: FPHP 2 = half <-> single and double */
                 else if (reg == 7) v = 0x10110222u;           /* MVFR0 */
                 else return ARM32_EV_UNDEFINED;
                 if (rt == 15) CPSR = (CPSR & 0x0fffffffu) | (FPSCR & 0xf0000000u);
@@ -590,6 +604,7 @@ arm32_event arm32_vfp_neon(arm32_cpu *cpu, exec_state *es, uint32_t insn, int th
             unsigned b = BIT(insn, 22), e = BIT(insn, 5), Q = BIT(insn, 21);
             unsigned d = DNUM(BITS(insn, 19, 16), BIT(insn, 7));
             uint64_t v = R(rt), rep;
+            if (BIT(insn, 6) || (Q && (d & 1))) return ARM32_EV_UNDEFINED;
             if (b && !e)       rep = (v & 0xff) * 0x0101010101010101ull;
             else if (!b && e)  rep = (v & 0xffff) * 0x0001000100010001ull;
             else if (!b && !e) rep = (v & 0xffffffffu) * 0x0000000100000001ull;

@@ -1,15 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Woa64Arm32: ARM32 programs on a CPU without AArch32 (Tensor G3).
      wowarmsw.dll is a software ARM32 CPU for WoW64, a drop-in for Microsoft's wowarmhw.dll (which switches the core
-     into AArch32 and cannot work here). wow64.dll picks the backend per program: a value named after the program's
-     file under SOFTWARE\Microsoft\Wow64\arm, else that key's default (wowarmhw.dll).
-     Every ARM32 exe of the image (with the kit's guest packages) gets such a value: the stock wowarmhw.dll asks the kernel for AArch32 EL0 with
-     svc #0xffff, the kernel's ERET to AArch32 is illegal on these cores and ends in BUGCHECK 2B (seen r17-r19, from
-     the 32-bit WerFault that WER started for a32hello). The key's default is set to wowarmsw.dll as well, by `ak images` in the built MainOS (PkgGen takes no empty
-     value name; ARM32 exception to the no-patching rule, user 2026-12-09), so Store-installed ARM32 apps with any exe name get it; without it, opening the Store
-     (WinStore.App.exe, unlisted) bugchecked the phone. The per-program values stay as an explicit list.
-     SysArm32\forwarders\kernel32.dll: the 32-bit forwarder the image lacks (generated from the 64-bit one); the 32-bit
-     ntdll loads it into every Win32 process.
+     into AArch32 and cannot work here: the kernel's ERET to AArch32 is illegal on these cores and ends in BUGCHECK
+     2B). wow64.dll picks the backend per program: a value named after the program's file under
+     SOFTWARE\Microsoft\Wow64\arm, else that key's default (wowarmhw.dll in the kit).
+     The key's default is set to wowarmsw.dll by `ak images` in the built MainOS (PkgGen takes no empty value name;
+     the ARM32 exception to the no-patching rule, user 2026-12-09). That covers every ARM32 program, the image's and
+     any installed later, whatever its file is called, so the programs are not listed here (each exe of the image was,
+     before the default existed). The one value left is our own test's: it also makes sure the key is there for
+     `ak images`.
+     SysArm32\forwarders\*.dll: the 32-bit forwarders the image lacks, one for every 64-bit one in System32\forwarders
+     without a 32-bit DLL of its name (generated from the 64-bit ones: each export forwards to the same API set). The
+     32-bit ntdll loads kernel32 into every Win32 process; the others are imported by name by applications (Office's
+     telemetry library wants ADVAPI32.dll and ole32.dll, and Word and Excel end themselves when it does not load).
      a32hello.exe: the first test, started once by the A32Hello service (delayed autostart, so a backend fault cannot stop the boot before OOBE); it leaves C:\Data\a32hello.txt and
      opens C:\Data\A32-<passed>-<failed>, which the monitor's file trace shows. -->
 <Package xmlns="urn:Microsoft.WindowsPhone/PackageSchema.v8.00" Owner="AkiWP" OwnerType="OEM" ReleaseType="Production" Platform="akita" Component="akita" SubComponent="Woa64Arm32">
@@ -17,130 +20,25 @@
     <OSComponent>
       <Files>
         <File Source="Woa64Arm32\wowarmsw.dll" DestinationDir="$(runtime.system32)"/>
+        <File Source="Woa64Arm32\forwarders\advapi32.dll" DestinationDir="$(runtime.windows)\SysArm32\forwarders"/>
+        <File Source="Woa64Arm32\forwarders\comctl32.dll" DestinationDir="$(runtime.windows)\SysArm32\forwarders"/>
+        <File Source="Woa64Arm32\forwarders\comdlg32.dll" DestinationDir="$(runtime.windows)\SysArm32\forwarders"/>
         <File Source="Woa64Arm32\forwarders\kernel32.dll" DestinationDir="$(runtime.windows)\SysArm32\forwarders"/>
+        <File Source="Woa64Arm32\forwarders\ole32.dll" DestinationDir="$(runtime.windows)\SysArm32\forwarders"/>
+        <File Source="Woa64Arm32\forwarders\psapi.dll" DestinationDir="$(runtime.windows)\SysArm32\forwarders"/>
+        <File Source="Woa64Arm32\forwarders\secur32.dll" DestinationDir="$(runtime.windows)\SysArm32\forwarders"/>
+        <File Source="Woa64Arm32\forwarders\setupapi.dll" DestinationDir="$(runtime.windows)\SysArm32\forwarders"/>
+        <File Source="Woa64Arm32\forwarders\shell32.dll" DestinationDir="$(runtime.windows)\SysArm32\forwarders"/>
+        <File Source="Woa64Arm32\forwarders\tdh.dll" DestinationDir="$(runtime.windows)\SysArm32\forwarders"/>
+        <File Source="Woa64Arm32\forwarders\version.dll" DestinationDir="$(runtime.windows)\SysArm32\forwarders"/>
+        <File Source="Woa64Arm32\forwarders\winmm.dll" DestinationDir="$(runtime.windows)\SysArm32\forwarders"/>
+        <File Source="Woa64Arm32\forwarders\wtsapi32.dll" DestinationDir="$(runtime.windows)\SysArm32\forwarders"/>
+        <File Source="Woa64Arm32\forwarders\xinput1_4.dll" DestinationDir="$(runtime.windows)\SysArm32\forwarders"/>
         <File Source="Woa64Arm32\a32hello.exe" DestinationDir="$(runtime.windows)\SysArm32"/>
       </Files>
       <RegKeys>
         <RegKey KeyName="$(hklm.software)\Microsoft\Wow64\arm">
           <RegValue Name="a32hello.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="AgHost.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="AlarmsMigrator.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="aphcheck.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="apmuxcpl.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="AppCornerCpl.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="appidtel.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="AppsDataMigrator.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="AuthHost.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="backgroundTaskHost.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="BackgroundTransferHost.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="BattTool.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="BattUi.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="Bmr2RoamingCpl.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="BmrCpl.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="btuxcpl.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="ByteCodeGenerator.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="CallsApp.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="celluxcpl.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="CertEnrollCtrl.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="CertInstaller.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="CloudStorageCpl.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="cmd.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="CommsEnhancementApp.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="CspVpn.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="DateTimeCPL.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="DebugMenu.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="DevicesFlow.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="dllhost.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="DLMNotification.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="DrivingModeManager.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="DrivingModeSettings.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="dtdump.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="DuaCallback.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="DuaClient.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="DuaNotification.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="DuFeatureDiscoveryUX.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="Dummy.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="DuPostUpdateUX.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="edpnotify.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="FieldMedic.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="fltMC.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="HeadlessHost.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="hfahost.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="HungryApp.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="HungryAppUi.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="InetCacheAuditTool.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="InstallAgent.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="InstallAgentUserBroker.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="KeyboardCPL2.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="KidZoneConfigurationHost.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="KidZoneCustomizationHost.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="LanguageCPL.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="LangUpdateLauncher.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="LegacyRcsDisabler.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="LexiconUpdate.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="livetoken.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="LockCPL.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="MDILBinder.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="MessagingApplication.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="MeUx.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="mfpmp.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="Microsoft.AAD.BrokerPlugin.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="Microsoft.CameraApp.WP.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="Microsoft.OneDrive.App.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="Microsoft.Photos.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="Microsoft.PrintDialog.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="Microsoft.Wallet.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="MicrosoftEdge.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="MicrosoftEdgeCP.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="MiracastView.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="MuiUnattend.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="NabSanTrigger.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="NavBarCPL.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="PeopleApp.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="PickerHost.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="PilotshubApp.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="powercfg.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="ProfileUpdateCPLHost.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="ProximitySharingApp.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="PurchaseApp.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="rdrleakdiag.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="RegionCPL.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="SaveRingtone.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="SearchFilterHost.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="SearchIndexer.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="SearchProtocolHost.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="sensorview.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="sensq.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="SettingsUI.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="SettingSyncHost.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="SpeechModelDownload.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="svchost.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="SystemInfoExe.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="TaskHost.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="TaskSchUtil.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="tdlrecover.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="Time.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="TokenBrokerCookies.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="tzautoupdate_helper.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="userinit.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="UssScan.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="utkuxcpl.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="VPNUXCPL.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="WebBrowserControlDebugger.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="WerFault.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="WerFaultSecure.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="wermgr.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="WiFiCPBrowserUX.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="Windows.Media.BackgroundPlayback.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="WinsockSec.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="WinStore.App.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="wlanext.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="WPNarrator.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="WpPerfMonServer.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="WWAHost.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="XBFGenerator.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="XboxIdp.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
-          <RegValue Name="ZMFTaskLaunch.exe" Value="wowarmsw.dll" Type="REG_SZ"/>
         </RegKey>
         <RegKey KeyName="$(hklm.currentcontrolset)\Services\A32Hello">
           <RegValue Name="Type" Value="00000010" Type="REG_DWORD"/>
