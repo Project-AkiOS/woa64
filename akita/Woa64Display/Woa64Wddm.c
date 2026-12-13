@@ -568,6 +568,23 @@ static EXT_CALLBACK                             W64VsyncTimer;
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 
+static volatile LONG gTraceMore = 600;
+
+BOOLEAN W64TraceMore(VOID)
+{
+    const CHAR *Name;
+
+    if (gTraceMore <= 0 || KeGetCurrentIrql() > APC_LEVEL) {
+        return FALSE;
+    }
+    Name = PsGetProcessImageFileName(PsGetCurrentProcess());
+    if (Name == NULL || (Name[0] == 'd' && Name[1] == 'w' && Name[2] == 'm') ||
+        (Name[0] == 'S' && Name[1] == 'y' && Name[2] == 's') || (Name[0] == 'c' && Name[1] == 's' && Name[2] == 'r')) {
+        return FALSE;
+    }
+    return InterlockedDecrement(&gTraceMore) >= 0;
+}
+
 static ULONG64 ProcessName8(VOID)
 {
     const CHAR *Name = PsGetProcessImageFileName(PsGetCurrentProcess());
@@ -619,6 +636,73 @@ static BOOLEAN SurfCoversDesk(const PWOA64_DISPLAY Dev, const W64_SURF *S)
 {
     return SurfUsable(S) && S->Width >= Dev->DeskWidth && S->Height >= Dev->DeskHeight &&
            S->Width >= Dev->Width && S->Height >= Dev->Height;
+}
+
+/* The allocations a thread's last CreateAllocation made, for the OpenAllocation that follows it on that thread:
+ * (r133) on the WDDMv2 path DxgkCbGetHandleData does not give the allocation back there. */
+#define W64_PEND_THREADS    8
+#define W64_PEND_MOST       16
+static struct {
+    PVOID       Thread;
+    ULONG       Count;
+    PVOID       Alloc[W64_PEND_MOST];
+} gPend[W64_PEND_THREADS];
+static KSPIN_LOCK gPendLock;
+static ULONG gPendNext;
+
+static VOID PendSet(const DXGKARG_CREATEALLOCATION *p)
+{
+    PVOID Thread = (PVOID)PsGetCurrentThread();
+    KIRQL Irql;
+    ULONG i, Slot;
+
+    KeAcquireSpinLock(&gPendLock, &Irql);
+    for (Slot = 0; Slot < W64_PEND_THREADS && gPend[Slot].Thread != Thread; Slot++) {
+    }
+    if (Slot == W64_PEND_THREADS) {
+        Slot = gPendNext++ % W64_PEND_THREADS;
+    }
+    gPend[Slot].Thread = Thread;
+    gPend[Slot].Count = p->NumAllocations <= W64_PEND_MOST ? p->NumAllocations : 0;
+    for (i = 0; i < gPend[Slot].Count; i++) {
+        gPend[Slot].Alloc[i] = p->pAllocationInfo[i].hAllocation;
+    }
+    KeReleaseSpinLock(&gPendLock, Irql);
+}
+
+static PVOID PendGet(ULONG Index, ULONG Count)
+{
+    PVOID Thread = (PVOID)PsGetCurrentThread(), A = NULL;
+    KIRQL Irql;
+    ULONG Slot;
+
+    KeAcquireSpinLock(&gPendLock, &Irql);
+    for (Slot = 0; Slot < W64_PEND_THREADS; Slot++) {
+        if (gPend[Slot].Thread == Thread && gPend[Slot].Count == Count && Index < Count) {
+            A = gPend[Slot].Alloc[Index];
+            break;
+        }
+    }
+    KeReleaseSpinLock(&gPendLock, Irql);
+    return A;
+}
+
+static VOID PendDrop(PVOID Alloc)
+{
+    KIRQL Irql;
+    ULONG Slot, i;
+
+    KeAcquireSpinLock(&gPendLock, &Irql);
+    for (Slot = 0; Slot < W64_PEND_THREADS; Slot++) {
+        for (i = 0; i < gPend[Slot].Count; i++) {
+            if (gPend[Slot].Alloc[i] == Alloc) {
+                gPend[Slot].Count = 0;
+                gPend[Slot].Thread = NULL;
+                break;
+            }
+        }
+    }
+    KeReleaseSpinLock(&gPendLock, Irql);
 }
 
 static W64_ALLOC *AllocFromHandle(HANDLE h)
@@ -1830,8 +1914,9 @@ VOID Woa64FullVisibility(PWOA64_DISPLAY Dev, BOOLEAN Visible)
 
 static ULONG PagingSegment(VOID)
 {
-    /* WDDMv2: system memory, as the WDDMv2 sample does without GPU VA; WDDMv1.3: the aperture, as its sample does */
-    return gWddmCaps == 1 ? W64_SEG_APERTURE : 0;
+    /* the aperture on both paths: (r132) the WDDMv2 memory manager makes its paging buffer pool in this segment at
+       adapter start and refuses 0 or a segment that is not an aperture */
+    return W64_SEG_APERTURE;
 }
 
 static VOID FillSegment3(W64_FULL *F, DXGK_SEGMENTDESCRIPTOR3 *D, ULONG Seg)
@@ -2109,7 +2194,7 @@ static NTSTATUS APIENTRY W64DestroyDevice(IN_CONST_HANDLE hDevice)
 {
     W64_DEVICE *D = (W64_DEVICE *)hDevice;
 
-    TRACE_FEW("DDEV", hDevice, 0);
+    TRACE_FEW("DDEV", hDevice, ProcessName8());
     if (D == NULL || D->Magic != W64_MAGIC_DEVICE) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -2286,6 +2371,7 @@ static VOID FreeAlloc(W64_FULL *F, W64_ALLOC *A)
     if (A->Kind == W64_KIND_UMD && F != NULL) {
         InterlockedDecrement(&F->Cnt.UmAllocs);
     }
+    PendDrop(A);
     A->Magic = W64_DEAD;
     ExFreePoolWithTag(A, WOA64_TAG);
 }
@@ -2470,6 +2556,7 @@ static NTSTATUS APIENTRY W64CreateAllocation(IN_CONST_HANDLE hAdapter,
         Res->Reserved = 0;
         p->hResource = Res;
     }
+    PendSet(p);
     return STATUS_SUCCESS;
 }
 
@@ -2554,8 +2641,35 @@ static NTSTATUS APIENTRY W64OpenAllocation(IN_CONST_HANDLE hDevice, IN_CONST_PDX
         Get.hObject = Oi->hAllocation;
         Get.Type = DXGK_HANDLE_ALLOCATION;
         Get.Flags.Value = 0;
-        A = AllocFromHandle(D->Dev->Dxgk.DxgkCbGetHandleData(&Get));
+        {
+            /* (r134) DxgkCbGetHandleData is refused for a WDDMv2 adapter: acquire and release, on this thread and
+               before returning, as the graphics kernel expects of one (it serves the WDDMv1.3 path as well) */
+            PVOID Raw;
+
+            if (D->Dev->Dxgk.Size >= RTL_SIZEOF_THROUGH_FIELD(DXGKRNL_INTERFACE, DxgkCbReleaseHandleData) &&
+                D->Dev->Dxgk.DxgkCbAcquireHandleData != NULL && D->Dev->Dxgk.DxgkCbReleaseHandleData != NULL) {
+                DXGKARG_RELEASE_HANDLE Rel = NULL;
+
+                Raw = D->Dev->Dxgk.DxgkCbAcquireHandleData(&Get, &Rel);
+                if (Rel != NULL) {
+                    DXGKARGCB_RELEASEHANDLEDATA R;
+
+                    R.ReleaseHandle = Rel;
+                    R.Type = DXGK_HANDLE_ALLOCATION;
+                    D->Dev->Dxgk.DxgkCbReleaseHandleData(R);
+                }
+            } else {
+                Raw = D->Dev->Dxgk.DxgkCbGetHandleData(&Get);
+            }
+
+            A = AllocFromHandle(Raw);
+            if (A == NULL) {
+                A = AllocFromHandle(PendGet(i, p->NumAllocations));
+                TRACE_FEW("OAFB", Raw, A);
+            }
+        }
         if (A == NULL) {
+            TRACE_FEW("OALX", Oi->hAllocation, ((ULONG64)p->Flags.Value << 32) | i);
             Status = STATUS_INVALID_PARAMETER;
             break;
         }
@@ -2636,7 +2750,7 @@ static NTSTATUS APIENTRY W64CreateContext(IN_CONST_HANDLE hDevice, INOUT_PDXGKAR
     Ci = &pCreateContext->ContextInfo;
     RtlZeroMemory(Ci, sizeof(*Ci));
     Ci->DmaBufferSize = W64_DMA_SIZE;
-    Ci->DmaBufferSegmentSet = gWddmCaps == 1 ? W64_SEGSET_APERTURE : 0;
+    Ci->DmaBufferSegmentSet = W64_SEGSET_APERTURE;
     Ci->DmaBufferPrivateDataSize = sizeof(W64_DMA_PRIV);
     Ci->AllocationListSize = pCreateContext->Flags.GdiContext ? DXGK_ALLOCATION_LIST_SIZE_GDICONTEXT : W64_LIST_SIZE;
     Ci->PatchLocationListSize = Ci->AllocationListSize;
@@ -2649,7 +2763,7 @@ static NTSTATUS APIENTRY W64DestroyContext(IN_CONST_HANDLE hContext)
 {
     W64_CONTEXT *C = (W64_CONTEXT *)hContext;
 
-    TRACE_FEW("DCTX", hContext, 0);
+    TRACE_FEW("DCTX", hContext, ProcessName8());
     if (C == NULL || C->Magic != W64_MAGIC_CONTEXT) {
         return STATUS_INVALID_PARAMETER;
     }
