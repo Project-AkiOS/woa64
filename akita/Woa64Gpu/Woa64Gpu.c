@@ -609,7 +609,8 @@ static volatile UCHAR *gDoorbell;
 static volatile UCHAR *gUserDoorbell;           /* doorbell 1 */
 static volatile ULONG *gRing, *gTarget, *gDesc;
 static volatile UCHAR *gCode, *gData;
-static ULONG gRingUsed, gSeq;                   /* the ring's bytes written ever; the last job's number */
+static ULONG64 gRingUsed;                       /* the ring's bytes written ever (the 64-bit insert) */
+static ULONG gSeq;                              /* the last job's number */
 static volatile ULONG *gGlbIn, *gGlbOut;
 
 static volatile UCHAR *GpuMem(ULONG Size, ULONG64 GpuVa)
@@ -1292,7 +1293,7 @@ static ULONG Stage2b(PDEVICE_CONTEXT Ctx)
         /* the next job starts on a line of its own: the stream had fetched the rest of this one (as NOPs: the ring's
          * zeros), and instructions written into it later were lost -- r96's first job ran its WAIT and sequence store
          * but not its compute work (AkIOS saw the same and pads every submission to whole lines) */
-        gRingUsed = (RingUsed + 63) & ~63u;
+        gRingUsed = ((ULONG64)RingUsed + 63) & ~63ULL;
         TRACE("GCMP", PACK(gUserOut[CS_EXTRACT / 4], RingUsed), PACK(Target[4], Target[8]));
         Status = Target[4] == 0x600df00d && Target[8] == 0x9a55ed00;
         /* the group's status words, filled in on request (STATUS_UPDATE toggled, doorbell 0) */
@@ -1337,7 +1338,6 @@ typedef struct _GPU_CLIENT {
     struct { ULONG64 Phys; ULONG64 *Va; } Tables[CLIENT_TABLES];
     ULONG TableCount;
     GPU_BO Bos[W64GPU_BOS_MOST];
-    ULONG64 NextVa;
     ULONG Bytes;
     BOOLEAN Made;
     W64GPU_HEAP Heap;               /* (Chunks 0: none) */
@@ -1411,10 +1411,15 @@ static BOOLEAN ClientMake(PGPU_CLIENT C)
         C->Root = ClientTable(C);
         C->Level1 = C->Root ? ClientTable(C) : NULL;
         if (C->Level1 == NULL) {
+            /* nothing kept: the next try starts from no tables again */
+            while (C->TableCount != 0) {
+                C->TableCount--;
+                MmFreeContiguousMemorySpecifyCache((PVOID)C->Tables[C->TableCount].Va, GPU_PAGE, MmNonCached);
+            }
+            C->Root = NULL;
             return FALSE;
         }
         C->Root[0] = C->Tables[1].Phys | PTE_VALID_TABLE;
-        C->NextVa = W64GPU_CLIENT_VA;
         C->Made = TRUE;
         gClients++;
     }
@@ -1454,6 +1459,29 @@ static VOID BoRelease(GPU_BO *B)
         ExFreePool(B->Mdl);
     }
     RtlZeroMemory(B, sizeof(*B));
+}
+
+/* The lowest free address for a new buffer object: each at a 2 MiB boundary and owning whole 2 MiB steps, so a
+ * freed object's addresses (and the tables under them) serve the next one. */
+static ULONG64 ClientVa(const GPU_CLIENT *C, ULONG Bytes)
+{
+    ULONG64 Span = ((ULONG64)Bytes + 0x1fffff) & ~0x1fffffULL, Va = W64GPU_CLIENT_VA;
+    ULONG i;
+
+    for (i = 0; i < W64GPU_BOS_MOST; i++) {
+        const GPU_BO *B = &C->Bos[i];
+        ULONG64 End;
+
+        if (B->Mdl == NULL || B->Bytes == 0) {
+            continue;
+        }
+        End = B->GpuVa + (((ULONG64)B->Bytes + 0x1fffff) & ~0x1fffffULL);
+        if (Va < End && B->GpuVa < Va + Span) {
+            Va = End;
+            i = (ULONG)-1;              /* again from the first */
+        }
+    }
+    return Va;
 }
 
 /* a buffer object: pages, the client's GPU mapping, the caller's mapping (in the caller's process) */
@@ -1497,7 +1525,7 @@ static NTSTATUS BoCreate(PDEVICE_CONTEXT Ctx, PGPU_CLIENT C, const W64GPU_BO_CRE
             return STATUS_INSUFFICIENT_RESOURCES;
         }
     }
-    B->GpuVa = C->NextVa;
+    B->GpuVa = ClientVa(C, Bytes);
     B->Bytes = Bytes;
     B->Flags = In->Flags;
     Pfn = MmGetMdlPfnArray(B->Mdl);
@@ -1505,8 +1533,7 @@ static NTSTATUS BoCreate(PDEVICE_CONTEXT Ctx, PGPU_CLIENT C, const W64GPU_BO_CRE
         volatile ULONG64 *E = ClientEntry(C, B->GpuVa + (ULONG64)i * GPU_PAGE, TRUE);
 
         if (E == NULL) {
-            /* (entries written so far stay: the addresses are never given out again, and the pages' entries are
-             * cleared here) */
+            /* (the pages' entries written so far are cleared here) */
             while (i-- != 0) {
                 *ClientEntry(C, B->GpuVa + (ULONG64)i * GPU_PAGE, FALSE) = 0;
             }
@@ -1517,7 +1544,6 @@ static NTSTATUS BoCreate(PDEVICE_CONTEXT Ctx, PGPU_CLIENT C, const W64GPU_BO_CRE
              (ULONG64)ATTR_CACHED << 2 | PTE_SH_OS | PTE_AF | PTE_VALID_TABLE;
     }
     __dsb(_ARM64_BARRIER_SY);
-    C->NextVa += ((ULONG64)Bytes + 0x1fffff) & ~0x1fffffULL;    /* (each at a 2 MiB boundary, a gap after it) */
     C->Bytes += Bytes;
     gBos++;
     Out->GpuVa = B->GpuVa;
@@ -1816,8 +1842,8 @@ static BOOLEAN GpuStream(PDEVICE_CONTEXT Ctx, ULONG64 *Cmd, ULONG N, ULONG Seq, 
     }
     gRingUsed += N * 8;
     __dsb(_ARM64_BARRIER_SY);
-    gUserIn[CS_INSERT / 4] = gRingUsed;
-    gUserIn[CS_INSERT / 4 + 1] = 0;
+    gUserIn[CS_INSERT / 4] = (ULONG)gRingUsed;
+    gUserIn[CS_INSERT / 4 + 1] = (ULONG)(gRingUsed >> 32);
     (void)FlushGpu(Ctx);
     /* (the last job's events acked: idle and sync update in CSG_REQ set to the ACK's, so the next raise the interrupt) */
     gCsgIn[CSG_REQ / 4] = (gCsgIn[CSG_REQ / 4] & ~(CSG_REQ_IDLE | CSG_REQ_SYNC_UPDATE)) |
@@ -1928,7 +1954,7 @@ static BOOLEAN GpuStream(PDEVICE_CONTEXT Ctx, ULONG64 *Cmd, ULONG N, ULONG Seq, 
             TRACE("GJFT", PACK(Seq, Fatal), PACK(gCsOut[CS_FAULT / 4], Result->Extract));
         } else {
             Result->Status = STATUS_IO_TIMEOUT;
-            TRACE("GJTO", PACK(Seq, Result->Extract), PACK(gRingUsed, *SeqWord));
+            TRACE("GJTO", PACK(Seq, Result->Extract), PACK((ULONG)gRingUsed, *SeqWord));
             FwState(Ctx);
         }
         GpuRestart(Ctx);
@@ -2118,7 +2144,7 @@ VOID GpuInCallerContext(WDFDEVICE Device, WDFREQUEST Request)
                         (In.StreamBytes & 7) == 0 && In.StreamBytes <= W64GPU_STREAM_MOST && (In.StreamVa & 7) == 0 &&
                         In.TimeoutMs != 0 && In.TimeoutMs <= 5000; i++) {
                 if (C->Bos[i].Mdl != NULL && !(C->Bos[i].Flags & BO_KERNEL) && In.StreamVa >= C->Bos[i].GpuVa &&
-                    In.StreamVa - C->Bos[i].GpuVa <= C->Bos[i].Bytes - In.StreamBytes) {
+                    In.StreamBytes <= C->Bos[i].Bytes && In.StreamVa - C->Bos[i].GpuVa <= C->Bos[i].Bytes - In.StreamBytes) {
                     Status = STATUS_SUCCESS;
                     break;
                 }
@@ -2239,7 +2265,8 @@ static VOID Stage2aFree(VOID)
 {
     gRing = gTarget = gDesc = NULL;
     gCode = gData = NULL;
-    gRingUsed = gSeq = 0;
+    gRingUsed = 0;
+    gSeq = 0;
     gCsgIn = gCsgOut = gCsIn = gCsOut = gUserIn = gUserOut = NULL;
     gGlbIn = gGlbOut = NULL;
     if (gUserDoorbell != NULL) {
