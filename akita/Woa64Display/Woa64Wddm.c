@@ -2219,7 +2219,7 @@ static NTSTATUS QaiDriverCaps(const DXGKARG_QUERYADAPTERINFO *Q)
     Caps.SchedulingCaps.PreemptionAware = 1;
     Caps.SchedulingCaps.VSyncPowerSaveAware = 0;
     Caps.SchedulingCaps.NoDmaPatching = 0;
-    Caps.SchedulingCaps.CancelCommandAware = 0;
+    Caps.SchedulingCaps.CancelCommandAware = gWddmCaps != 1;    /* with W64CancelCommand */
     Caps.MemoryManagementCaps.CrossAdapterResource = 1;
     /*
      * (r127) A primary of the UMD is CPU drawn and CPU read (our scanout copy). Without this, VidMm takes a cached
@@ -3828,6 +3828,57 @@ static NTSTATUS APIENTRY W64SubmitCommandVirtual(IN_CONST_HANDLE hAdapter,
     return STATUS_SUCCESS;
 }
 
+/* a submission the scheduler drops before it reached us. For a wait of the UMD (WDDMv2 protocol) the UMD's task is
+   let go, as it would be had the wait run; nothing else was ours to undo */
+static NTSTATUS APIENTRY W64CancelCommand(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_CANCELCOMMAND pCancelCommand)
+{
+    const DXGKARG_CANCELCOMMAND *p = pCancelCommand;
+    W64_CONTEXT *C;
+    ULONG Index = W64_PAIRS;
+
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (p == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    C = (W64_CONTEXT *)p->hContext;
+    if (C != NULL && C->Magic == W64_MAGIC_CONTEXT && C->UmVirtual) {
+        if (p->pDmaBufferPrivateData != NULL && p->DmaBufferPrivateDataSize >= W64_UM_PRIV2) {
+            Index = *(const ULONG *)((const UCHAR *)p->pDmaBufferPrivateData + W64_UM_PRIV2_INDEX);
+        }
+        if (Index < (ULONG)C->Pairs) {
+            (VOID)KeSetEvent(C->Start[Index], 0, FALSE);
+        }
+    }
+    TRACE_FEW("CNCL", p->hContext, ((ULONG64)p->DmaBufferPrivateDataSize << 32) | Index);
+    return STATUS_SUCCESS;
+}
+
+/* GPU time is CPU time here: both readings are the performance counter */
+static NTSTATUS APIENTRY W64CalibrateGpuClock(IN_CONST_HANDLE hAdapter, IN UINT32 NodeOrdinal, IN UINT32 EngineOrdinal,
+                                              OUT_PDXGKARG_CALIBRATEGPUCLOCK pClockCalibration)
+{
+    LARGE_INTEGER Freq, Now;
+
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(NodeOrdinal);
+    UNREFERENCED_PARAMETER(EngineOrdinal);
+    if (pClockCalibration == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    Now = KeQueryPerformanceCounter(&Freq);
+    pClockCalibration->GpuFrequency = (ULONGLONG)Freq.QuadPart;
+    pClockCalibration->GpuClockCounter = (ULONGLONG)Now.QuadPart;
+    pClockCalibration->CpuClockCounter = (ULONGLONG)Now.QuadPart;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS APIENTRY W64SetStablePowerState(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_SETSTABLEPOWERSTATE pArgs)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    TRACE_FEW("SSPS", pArgs != NULL ? pArgs->Enabled : 0, 0);
+    return STATUS_SUCCESS;              /* no clock or voltage of ours to pin */
+}
+
 static NTSTATUS APIENTRY W64CreateProcess(IN_CONST_HANDLE hAdapter, INOUT_PDXGKARG_CREATEPROCESS pArgs)
 {
     UNREFERENCED_PARAMETER(hAdapter);
@@ -4439,6 +4490,11 @@ VOID Woa64FullFillInit(PDRIVER_INITIALIZATION_DATA Init)
     Init->DxgkDdiPatch = W64Patch;
     Init->DxgkDdiSubmitCommand = W64SubmitCommand;
     Init->DxgkDdiSubmitCommandVirtual = W64SubmitCommandVirtual;
+    if (gWddmCaps != 1) {
+        Init->DxgkDdiCancelCommand = W64CancelCommand;
+        Init->DxgkDdiCalibrateGpuClock = W64CalibrateGpuClock;
+        Init->DxgkDdiSetStablePowerState = W64SetStablePowerState;
+    }
     Init->DxgkDdiCreateProcess = W64CreateProcess;
     Init->DxgkDdiDestroyProcess = W64DestroyProcess;
     Init->DxgkDdiPreemptCommand = W64PreemptCommand;
