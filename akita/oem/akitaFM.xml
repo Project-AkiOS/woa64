@@ -27,6 +27,7 @@
     <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64MsRoots.spkg"/>
     <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64SecPolicy.spkg"/>
     <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64GuestData.spkg"/>
+    <PackageFile Path="@PKGS@" Name="AkiWP.akita.Woa64Apps.spkg"/>
   </BasePackages>
   <DeviceLayoutPackages>
     <PackageFile SOC="TENSOR_G3" Path="@PKGS@" Name="AkiWP.akita.DeviceLayout.spkg"/>
