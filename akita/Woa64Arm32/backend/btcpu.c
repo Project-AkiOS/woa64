@@ -63,6 +63,9 @@ __declspec(dllimport) BOOLEAN RtlIsProcessorFeaturePresent(ULONG);
 __declspec(dllimport) void RtlRaiseStatus(NTSTATUS);
 __declspec(dllimport) NTSTATUS LdrDisableThreadCalloutsForDll(void *);
 __declspec(dllimport) NTSTATUS NtDelayExecution(BOOLEAN Alertable, long long *Interval);
+__declspec(dllimport) NTSTATUS NtAllocateVirtualMemory(HANDLE, void **Base, ULONG64 ZeroBits, SIZE_T *Size, ULONG Type, ULONG Protect);
+__declspec(dllimport) NTSTATUS NtFreeVirtualMemory(HANDLE, void **Base, SIZE_T *Size, ULONG Type);
+__declspec(dllimport) NTSTATUS NtQueryVirtualMemory(HANDLE, void *Base, ULONG Class, void *Info, SIZE_T Len, SIZE_T *Ret);
 /* wow64 */
 __declspec(dllimport) NTSTATUS Wow64SystemServiceEx(ULONG Service, ULONG *Args);
 __declspec(dllimport) void Wow64PassExceptionToGuest(EXCEPTION_POINTERS *);
@@ -115,6 +118,36 @@ static uint64_t read_cntvct(arm32_cpu *cpu)
     return v;
 }
 
+/* ---- the block cache's memory (core/block.c): 64-bit allocations, top-down so they stay out of the guest's 4 GB ---- */
+static void *host_alloc(size_t size)
+{
+    void *base = 0;
+    SIZE_T sz = size;
+    if (NtAllocateVirtualMemory((HANDLE)(long long)-1, &base, 0, &sz, 0x3000 | 0x100000 /* COMMIT RESERVE TOP_DOWN */,
+                                4 /* PAGE_READWRITE */) < 0)
+        return 0;
+    return base;
+}
+
+static void host_free(void *p, size_t size)
+{
+    SIZE_T sz = 0;
+    (void)size;
+    NtFreeVirtualMemory((HANDLE)(long long)-1, &p, &sz, 0x8000 /* MEM_RELEASE */);
+}
+
+/* This thread's block cache, kept in its CPU reserved area (offset 8; offset 0 holds the flags below) so that nested
+ * BTCpuSimulate calls (callbacks) share it and BTCpuThreadTerm can free it. Allocated on first use; NULL (the plain
+ * interpreter) when there is no memory. */
+static struct arm32_cache *thread_cache(void)
+{
+    ULONG *reserved;
+    cpu_area(&reserved);
+    struct arm32_cache **slot = (struct arm32_cache **)((unsigned char *)reserved + 8);
+    if (!*slot) *slot = arm32_cache_new();
+    return *slot;
+}
+
 /* ---- exports ---- */
 
 NTSTATUS BTCpuProcessInit(const WCHAR *ImageName, SIZE_T *CpuReservedSize)
@@ -139,8 +172,29 @@ NTSTATUS BTCpuProcessInit(const WCHAR *ImageName, SIZE_T *CpuReservedSize)
      * has stopped between two guest instructions, and Get/SetThreadContext from another thread see and change a
      * complete context. For an ARM guest wow64's other uses of the flag are harmless (checked in 15254). */
     *(ULONG *)(info + 4) |= 1 | 2;
-    *CpuReservedSize = 4;   /* per-thread data is unused; the interpreter state lives in BTCpuSimulate */
+    /* per thread: flags (ULONG at 0) and the block cache (pointer at 8); wow64 zeroes it. The rest of the interpreter
+     * state lives in BTCpuSimulate. */
+    *CpuReservedSize = 16;
+    arm32_host_alloc = host_alloc;
+    arm32_host_free = host_free;
+    arm32_blocks_init();        /* if it fails, every thread runs the plain interpreter */
     return STATUS_SUCCESS;
+}
+
+/* wow64's NtTerminateThread thunk calls this first. For this thread the cache goes now (nothing runs from it: we are in
+ * a system call); if the thread lives on after all (the call failed), BTCpuSimulate makes a new one. Another thread's
+ * cache cannot be freed safely from here: it stays until the process ends (TerminateThread of a thread running guest
+ * code is the only way to get there). */
+void BTCpuThreadTerm(HANDLE Thread, NTSTATUS ExitStatus)
+{
+    (void)ExitStatus;
+    if (Thread != (HANDLE)(long long)-2 && Thread != 0) return;
+    ULONG *reserved;
+    cpu_area(&reserved);
+    struct arm32_cache **slot = (struct arm32_cache **)((unsigned char *)reserved + 8);
+    struct arm32_cache *k = *slot;
+    *slot = 0;
+    arm32_cache_free(k);
 }
 
 NTSTATUS BTCpuThreadInit(ULONG *PerThread)
@@ -166,8 +220,9 @@ BOOLEAN BTCpuIsProcessorFeaturePresent(ULONG Feature)
 /*
  * Called by wow64!Wow64SuspendLocalThread in the suspending thread while Thread is suspended inside the interpreter
  * (TLS slot 2 == 1). With Wait, wow64 has stored its {event, ...} in Thread's TLS slot 17 and resumes Thread until
- * Thread calls Wow64NotifyUnsimulateComplete. Nothing to do here: arm32_run polls that slot before every instruction
- * (cpu.interrupt) and run_guest makes the call, so Thread parks between two instructions with its CPU area complete.
+ * Thread calls Wow64NotifyUnsimulateComplete. Nothing to do here: arm32_run polls that slot between instructions (with
+ * the block cache: at every block entry, so after at most 64 instructions and at every taken branch; cpu.interrupt)
+ * and run_guest makes the call, so Thread parks between two instructions with its CPU area complete.
  */
 NTSTATUS BTCpuSuspendLocalThread(HANDLE Thread, void *Context, void *CpuPrivate, ULONG Wait)
 {
@@ -175,11 +230,35 @@ NTSTATUS BTCpuSuspendLocalThread(HANDLE Thread, void *Context, void *CpuPrivate,
     return STATUS_SUCCESS;
 }
 
+/* Guest code in the range may have changed: the blocks decoded from it go (every thread, at its next block boundary).
+ * 15254's wow64 calls this, for a software CPU (CpuFlags bit 1) and always about this process (other processes' requests
+ * are queued and replayed here), after NtFlushInstructionCache (Reason 0), NtFreeVirtualMemory (1),
+ * NtAllocateVirtualMemory (2) and NtProtectVirtualMemory (3) of the guest. Pages that never had a block cost nothing,
+ * so heap commits and decommits are cheap. NULL / 0 is the whole address space. */
 NTSTATUS BTCpuFlushInstructionCache(HANDLE Process, void *Base, ULONG Length, ULONG Reason)
 {
-    /* The interpreter fetches from memory every time; it caches no translations. */
-    (void)Process; (void)Base; (void)Length; (void)Reason;
+    ULONG64 b = (ULONG64)Base;
+    (void)Process; (void)Reason;
+    if (!b && !Length) arm32_invalidate_all();
+    else if (b < 0x100000000ull) arm32_invalidate((uint32_t)b, (uint32_t)(Length < 0x100000000ull - b ? Length : 0x100000000ull - b));
     return STATUS_SUCCESS;
+}
+
+/* Called by wow64's NtUnmapViewOfSection thunks (this process) before the view goes: its blocks go first, so code
+ * mapped at the same address later is decoded afresh. Only the base is given; the view is the allocation there. */
+void BTCpuNotifyDllUnload(void *Base)
+{
+    struct { void *BaseAddress, *AllocationBase; ULONG AllocationProtect; ULONG PartitionId; SIZE_T RegionSize;
+             ULONG State, Protect, Type, pad; } mbi;
+    ULONG64 a = (ULONG64)Base, end = a;
+    SIZE_T got;
+    if (a >= 0x100000000ull) return;
+    while (end < 0x100000000ull &&
+           NtQueryVirtualMemory((HANDLE)(long long)-1, (void *)end, 0 /* MemoryBasicInformation */, &mbi, sizeof mbi, &got) >= 0 &&
+           mbi.AllocationBase == Base && mbi.RegionSize)
+        end = (ULONG64)mbi.BaseAddress + mbi.RegionSize;
+    if (end == a) arm32_invalidate_all();
+    else arm32_invalidate((uint32_t)a, (uint32_t)((end < 0x100000000ull ? end : 0x100000000ull) - a));
 }
 
 NTSTATUS BTCpuSetContext(HANDLE Thread, HANDLE Process, void *Unused, ARM32_CONTEXT *Ctx)
@@ -209,8 +288,9 @@ NTSTATUS BTCpuSetContext(HANDLE Thread, HANDLE Process, void *Unused, ARM32_CONT
  * Called by wow64!Wow64PrepareForException for every 64-bit exception on this thread, before
  * dispatch. If it happened while the interpreter was running guest code (TLS slot 2 == 1), the
  * fault is the guest's: the CPU-area context already names the faulting instruction (arm32_step
- * leaves R15 and the IT bits untouched until an instruction retires), so mark the exception as the
- * guest's and let the __except filter in BTCpuSimulate pass it on.
+ * leaves R15 and the IT bits untouched until an instruction retires; a predecoded block stores
+ * R15 before each instruction that can fault), so mark the exception as the guest's and let the
+ * __except filter in BTCpuSimulate pass it on.
  */
 void BTCpuResetToConsistentState(EXCEPTION_POINTERS *ep)
 {
@@ -303,6 +383,7 @@ void BTCpuSimulate(void)
 
     for (;;) {
         arm32_event ev = ARM32_EV_NONE;
+        cpu.cache = thread_cache();         /* again each time: a system call may have ended it (BTCpuThreadTerm) */
         __try {
             ev = run_guest(&cpu);
         } __except (guest_filter((EXCEPTION_POINTERS *)_exception_info())) {

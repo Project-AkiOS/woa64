@@ -93,6 +93,11 @@ arm32_event arm32_run(arm32_cpu *cpu, uint64_t max_insns)
     /* normalise: Windows keeps the Thumb bit in Pc as well as in Cpsr.T */
     if (R(15) & 1) { CPSR |= CPSR_T; R(15) &= ~1u; }
     arm32_fp_enter(cpu);
+    if (cpu->cache) {
+        ev = arm32_run_blocks(cpu, max_insns);
+        arm32_fp_leave(cpu);
+        return ev;
+    }
     for (uint64_t n = 0; !max_insns || n < max_insns; n++) {
         if (cpu->interrupt && *cpu->interrupt) { ev = ARM32_EV_INTERRUPT; break; }
         ev = arm32_step(cpu);

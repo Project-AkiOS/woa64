@@ -82,15 +82,38 @@ typedef struct arm32_cpu {
     uint64_t (*read_timer)(struct arm32_cpu *);
     uint32_t cntfrq;
     uint32_t pmselr;            /* PMU event counter selection (reads back) */
-    /* optional: polled before every instruction; non-zero makes arm32_run return ARM32_EV_INTERRUPT with the context
-     * complete and consistent (another thread wants this one stopped between instructions) */
+    /* optional: polled between instructions (with a block cache: at every block entry, so within MAXN instructions and
+     * at every taken branch); non-zero makes arm32_run return ARM32_EV_INTERRUPT with the context complete and
+     * consistent (another thread wants this one stopped between instructions) */
     const volatile uint64_t *interrupt;
+    /* optional: this thread's predecoded block cache (arm32_cache_new); NULL = the plain interpreter */
+    struct arm32_cache *cache;
+    /* the block engine's run state (block.c) */
+    const volatile uint64_t *bl_intr;
+    uint64_t bl_stop;
+    void *bl_tab, *bl_patch;
 } arm32_cpu;
 
 extern uint8_t *arm32_membase;
 
 /* Run until an event or until max_insns instructions have retired (0 = unlimited). */
 arm32_event arm32_run(arm32_cpu *cpu, uint64_t max_insns);
+
+/*
+ * The predecoded block cache (block.c). Blocks are per thread; the invalidation state is per process.
+ * arm32_host_alloc / arm32_host_free: zero-filled host memory (at least 16-byte aligned), set before arm32_blocks_init.
+ * arm32_blocks_init: once per process, 0 if there is no block cache (no memory, or built with ARM32_NO_BLOCKS).
+ * arm32_invalidate: guest code in [addr, addr + len) changed or went away; any thread, any time. Every thread stops
+ * entering blocks of those pages at its next block boundary.
+ */
+extern void *(*arm32_host_alloc)(size_t size);
+extern void (*arm32_host_free)(void *p, size_t size);
+int arm32_blocks_init(void);
+struct arm32_cache *arm32_cache_new(void);
+void arm32_cache_free(struct arm32_cache *cache);
+void arm32_invalidate(uint32_t addr, uint32_t len);
+void arm32_invalidate_all(void);
+void arm32_cache_stats(struct arm32_cache *cache, uint64_t *builds, uint64_t *resets, uint32_t *bytes);
 
 /* Execute exactly one instruction (ARM32_EV_NONE if it retired normally). Callers of arm32_step bracket it with
  * arm32_fp_enter / arm32_fp_leave (arm32_run does): the host FPU runs in the guest's FPSCR mode in between, and its

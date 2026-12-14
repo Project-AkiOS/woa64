@@ -13,6 +13,7 @@
 #define STACK_TOP  0x00800000u
 #define TEB32      0x7ffd0000u
 
+extern struct arm32_cache *test_cache;
 static uint32_t img_base, exp_rva, exp_size;
 static ARM32_CONTEXT g_ctx;
 static arm32_cpu g_cpu;
@@ -119,6 +120,8 @@ int ntdll_tests(const char *path)
     if (load_pe(path)) return 1;
     memset(&g_cpu, 0, sizeof g_cpu);
     g_cpu.ctx = &g_ctx;
+    g_cpu.cache = test_cache;
+    fails = passes = 0;
     g_cpu.tpidrurw = TEB32;
     uint16_t udf = 0xdef0; memcpy(G(RET_MAGIC), &udf, 2);
     heap_ptr = HEAP;
@@ -275,6 +278,6 @@ int ntdll_tests(const char *path)
             break;
         }
     }
-    printf("ntdll real-code tests: %d passed, %d failed\n", passes, fails);
+    printf("ntdll real-code tests: %d passed, %d failed (%s)\n", passes, fails, test_cache ? "block cache" : "plain interpreter");
     return fails;
 }

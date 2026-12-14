@@ -9,3 +9,5 @@ EXPORTS
   BTCpuIsProcessorFeaturePresent
   BTCpuSetContext
   BTCpuSuspendLocalThread
+  BTCpuThreadTerm
+  BTCpuNotifyDllUnload

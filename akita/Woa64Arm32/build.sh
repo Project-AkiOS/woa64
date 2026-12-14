@@ -2,20 +2,31 @@
 # Woa64Arm32: ARM32 programs on akita (Tensor G3 has no AArch32): a software CPU backend for WoW64 and the 32-bit
 # pieces the image lacks. Run in WSL (clang/lld/llvm-dlltool 19):
 #   bash build.sh OUT [FORWARDERS64]   wowarmsw.dll (ARM64), forwarders/*.dll and a32hello.exe (ARM32) into OUT
-#   bash build.sh test [NTDLL32]       host tests of the interpreter (x86-64), optionally against a 32-bit ntdll
+#   bash build.sh test [NTDLL32]       host tests of the interpreter (x86-64), optionally against a 32-bit ntdll: the
+#                                      plain interpreter (built with ARM32_NO_BLOCKS) and the predecoded block cache
+# ARM32_NO_BLOCKS=1 bash build.sh OUT: a backend without the block cache (the plain interpreter only)
 # FORWARDERS64: the image's System32\forwarders (64-bit) to regenerate guest/*.def from; the committed ones are used
 # otherwise. `ak --target woa64 drivers Woa64Arm32` calls this and kit-signs the results.
 set -e
 ROOT=$(cd "$(dirname "$0")" && pwd)
-CORE="$ROOT/core/cpu.c $ROOT/core/thumb16.c $ROOT/core/thumb32.c $ROOT/core/a32.c $ROOT/core/vfp.c $ROOT/core/neon.c $ROOT/core/crypto.c"
+CORE="$ROOT/core/cpu.c $ROOT/core/thumb16.c $ROOT/core/thumb32.c $ROOT/core/a32.c $ROOT/core/vfp.c $ROOT/core/neon.c $ROOT/core/crypto.c
+      $ROOT/core/block.c"
 
 if [ "$1" = test ]; then
     T=$(mktemp -d)
     (cd "$ROOT/tests" && python3 -I gen_cases.py)
-    ${CC:-cc} -O2 -g -Wall -Wno-unused-function -fno-strict-aliasing -ffp-contract=off -frounding-math -std=gnu11 -I"$ROOT/core" -o "$T/arm32test" \
-        $CORE "$ROOT/tests/test_main.c" "$ROOT/tests/test_ntdll.c" -lm
-    "$T/arm32test"
-    [ -n "$2" ] && "$T/arm32test" ntdll "$2"
+    # the block engine needs clang (musttail); the compiled workloads of the lockstep test are Thumb-2 C
+    TF="-O2 -g -Wall -Wno-unused-function -fno-strict-aliasing -ffp-contract=off -frounding-math -std=gnu11 -I$ROOT/core"
+    TESTS="$ROOT/tests/test_main.c $ROOT/tests/test_ntdll.c $ROOT/tests/test_blocks.c"
+    ${CC:-clang} $TF -DARM32_NO_BLOCKS -o "$T/arm32test-plain" $CORE $TESTS -lm -lpthread
+    ${CC:-clang} $TF -o "$T/arm32test" $CORE $TESTS -lm -lpthread
+    clang --target=armv7a-none-eabi -mthumb -mcpu=cortex-a15 -mfloat-abi=hard -mfpu=vfpv4 -O2 -ffreestanding -fno-builtin \
+        -ffunction-sections -c "$ROOT/tests/lockstep_guest.c" -o "$T/guest.o"
+    ld.lld -T "$ROOT/tests/guest.ld" -o "$T/guest.elf" "$T/guest.o"
+    llvm-objcopy -O binary "$T/guest.elf" "$T/guest.bin"
+    NT=${2:+ntdll $2}
+    "$T/arm32test-plain" $NT
+    "$T/arm32test" $NT blocks "$T/guest.bin"
     rm -rf "$T"
     exit 0
 fi
@@ -31,7 +42,8 @@ trap 'rm -rf "$B"' EXIT
 llvm-dlltool -m arm64 -d "$ROOT/backend/ntdll.def" -l "$B/ntdll64.lib"
 llvm-dlltool -m arm64 -d "$ROOT/backend/wow64.def" -l "$B/wow64.lib"
 F64="--target=aarch64-pc-windows-msvc -O2 -ffreestanding -fms-extensions -fno-stack-protector -fno-math-errno -ffp-contract=off -frounding-math
-     -fno-builtin -fasynchronous-unwind-tables -Wall -Wno-unused-function -D_ARM64_ -I$ROOT/core"
+     -fno-builtin -fasynchronous-unwind-tables -Wall -Wno-unused-function -D_ARM64_ -DARM32_MEMBASE_ZERO -I$ROOT/core
+     ${ARM32_NO_BLOCKS:+-DARM32_NO_BLOCKS}"
 objs=""
 for f in $CORE "$ROOT/backend/btcpu.c" "$ROOT/backend/crt.c"; do
     o="$B/$(basename "${f%.c}").obj"; clang $F64 -c "$f" -o "$o"; objs="$objs $o"

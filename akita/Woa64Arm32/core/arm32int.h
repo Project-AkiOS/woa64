@@ -9,7 +9,12 @@
 #define FPSCR   (cpu->ctx->Fpscr)
 
 /* ---- guest memory ---------------------------------------------------- */
+#ifdef ARM32_MEMBASE_ZERO
+/* WoW64: the guest's addresses are the host's, so no base to load on every access */
+static inline uint8_t *gptr(uint32_t a) { return (uint8_t *)(uintptr_t)a; }
+#else
 static inline uint8_t *gptr(uint32_t a) { return arm32_membase + a; }
+#endif
 static inline uint8_t  rd8(uint32_t a)  { return *(volatile uint8_t *)gptr(a); }
 static inline uint16_t rd16(uint32_t a) { uint16_t v; __builtin_memcpy(&v, gptr(a), 2); return v; }
 static inline uint32_t rd32(uint32_t a) { uint32_t v; __builtin_memcpy(&v, gptr(a), 4); return v; }
@@ -164,6 +169,7 @@ uint32_t arm32_excl_load(arm32_cpu *cpu, uint32_t a, unsigned size);
 uint32_t arm32_excl_store(arm32_cpu *cpu, uint32_t a, unsigned size, uint64_t nv);
 int arm32_par_addsub(arm32_cpu *cpu, unsigned op1, unsigned op2, unsigned uns, uint32_t a, uint32_t b, uint32_t *out);
 arm32_event arm32_cp15(arm32_cpu *cpu, uint32_t insn);
+arm32_event arm32_run_blocks(arm32_cpu *cpu, uint64_t max_insns);
 
 /* decoders */
 arm32_event arm32_thumb16(arm32_cpu *cpu, exec_state *es, uint32_t hw, int in_it);

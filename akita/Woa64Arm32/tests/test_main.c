@@ -18,6 +18,15 @@ struct tcase { const char *name, *asm_text; struct kvp init[24]; struct kvp expe
 #define TERM_IMM  240
 
 int ntdll_tests(const char *path);   /* test_ntdll.c */
+int block_tests(const char *guestbin);   /* test_blocks.c */
+extern struct arm32_cache *test_cache;   /* the cache test_ntdll.c and the cases run with (NULL: plain) */
+struct arm32_cache *test_cache;
+
+static void *host_alloc(size_t n) {
+    void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+static void host_free(void *p, size_t n) { munmap(p, n); }
 
 static int regno(const char *k) {
     if (!strcmp(k, "sp")) return 13;
@@ -68,8 +77,10 @@ static int run_cases(void) {
         memset(&ctx, 0, sizeof ctx);
         memset(&cpu, 0, sizeof cpu);
         cpu.ctx = &ctx;
+        cpu.cache = test_cache;
         memset(arm32_membase + CODE_BASE, 0, 0x1000);
         memcpy(arm32_membase + CODE_BASE, t->code, t->len);
+        arm32_invalidate(CODE_BASE, 0x1000);
         ctx.R[13] = STACK_TOP;
         ctx.R[15] = t->a32 ? CODE_BASE : CODE_BASE | 1;
         ctx.Cpsr = t->a32 ? 0x10 : 0x10 | CPSR_T;
@@ -89,12 +100,33 @@ static int run_cases(void) {
         bad += apply(&cpu, t->expect, 1, t->name);
         if (bad) { printf("  (asm: %s)\n", t->asm_text); fails++; }
     }
-    printf("%d/%d instruction cases passed\n", n - fails, n);
+    printf("%d/%d instruction cases passed (%s)\n", n - fails, n, test_cache ? "block cache" : "plain interpreter");
     return fails;
 }
 
+/*   arm32test [blocks GUEST.bin] [ntdll NTDLL32]: the cases on the plain interpreter, then (when built with the block
+ *   cache) the cases, the ntdll functions and the block tests on the cache */
 int main(int argc, char **argv) {
+    const char *guest = 0, *ntdll = 0;
+    for (int i = 1; i + 1 < argc; i += 2) {
+        if (!strcmp(argv[i], "blocks")) guest = argv[i + 1];
+        else if (!strcmp(argv[i], "ntdll")) ntdll = argv[i + 1];
+    }
+    int bad = 0;
     map_guest();
-    if (argc >= 3 && !strcmp(argv[1], "ntdll")) return ntdll_tests(argv[2]) ? 1 : 0;
-    return run_cases() ? 1 : 0;
+    arm32_host_alloc = host_alloc;
+    arm32_host_free = host_free;
+    bad |= run_cases();
+    if (ntdll) bad |= ntdll_tests(ntdll);
+    if (arm32_blocks_init()) {
+        munmap(arm32_membase, 1ull << 32);      /* the same start as the plain run had */
+        map_guest();
+        test_cache = arm32_cache_new();
+        bad |= run_cases();
+        if (ntdll) bad |= ntdll_tests(ntdll);
+        arm32_cache_free(test_cache);
+        test_cache = 0;
+        bad |= block_tests(guest);
+    }
+    return bad ? 1 : 0;
 }

@@ -13,3 +13,6 @@ EXPORTS
   memset
   memmove
   NtDelayExecution
+  NtAllocateVirtualMemory
+  NtFreeVirtualMemory
+  NtQueryVirtualMemory
