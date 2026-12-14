@@ -106,6 +106,15 @@ typedef struct W64UMD_CHUNK {
 } W64UMD_CHUNK;                         /* 0x20 */
 
 /*
+ * Stage 3 step A: a replay job (..\umd\w64rj.h) for the miniport to run on the Mali, sent once by dwm.exe's UMD with
+ * the census that follows its build, in W64UMD_CHUNKs of Version W64UMD_ESC_REPLAY (Generation 1, Total = the job's
+ * bytes). Total 0: the UMD could not build one, Reserved says why (w64u_replay_a0's reasons; 7 an exception, 8
+ * unknown, 9 no compile thread). The miniport runs the first complete job of the boot only.
+ */
+#define W64UMD_ESC_REPLAY       3u
+#define W64UMD_REPLAY_LIMIT     0x400000u       /* W64RJ_MOST */
+
+/*
  * Configuration the miniport gives the UMD: QueryAdapterInfo(UMDRIVERPRIVATE) with an output of at least
  * W64UMD_CFG_QUERY_SIZE bytes (the rasterizer asks for 12) gets, after the rasterizer's three ULONGs, ULONG [4] =
  * W64UMD_CFG_MAGIC and ULONG [5] = the service's Parameters\UmdConfig (REG_DWORD, absent: 0).
@@ -116,6 +125,8 @@ typedef struct W64UMD_CHUNK {
                                            rasterizer underneath */
 #define W64UMD_CFG_NO_COMPILE   0x02u   /* no in-process shader compile */
 #define W64UMD_CFG_NO_OBSERVE   0x04u   /* counting only (stage 1): no observers, no report */
+#define W64UMD_CFG_NO_REPLAY    0x08u   /* no replay job (stage 3): neither built by the UMD nor run by the miniport */
+#define W64UMD_CFG_REPLAY_SOON  0x10u   /* the replay armed 30 s after boot instead of 120 s (tests) */
 
 /*
  * What the miniport writes at each census dump (W64_UMD_DUMP1_S, W64_UMD_DUMP2_S): \??\C:\Data\Woa64Umd-<n>.bin

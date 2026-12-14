@@ -256,6 +256,8 @@ static void Send(const W64U_DEVREC *Dev, W64UMD_CENSUS *Census)
     (void)EscapeCb(Dev, Census, sizeof(*Census));        /* a miniport without the census refuses it: fine */
 }
 
+static void SendReplay(const W64U_DEVREC *Dev);
+
 /* under the census lock (w64u_send) */
 static void SendReport(const W64U_DEVREC *Dev)
 {
@@ -275,6 +277,7 @@ static void SendReport(const W64U_DEVREC *Dev)
         w64u_observe_fault(GetExceptionCode());
     }
     if (n == 0) {
+        SendReplay(Dev);
         return;
     }
     Generation++;
@@ -293,6 +296,41 @@ static void SendReport(const W64U_DEVREC *Dev)
             break;                                      /* the miniport drops the incomplete report */
         }
     }
+    SendReplay(Dev);
+}
+
+/* the replay job, once (under the census lock, after the census and report): in pieces, or the reason it failed */
+static void SendReplay(const W64U_DEVREC *Dev)
+{
+    static UCHAR Chunk[sizeof(W64UMD_CHUNK) + W64UMD_CHUNK_DATA];
+    W64UMD_CHUNK *c = (W64UMD_CHUNK *)Chunk;
+    const UCHAR *Job;
+    ULONG n = 0, Why = 0, Off, Len;
+
+    Job = (const UCHAR *)w64u_replay_job(&n, &Why);
+    if (Job == NULL && Why == 0) {
+        return;
+    }
+    Off = 0;
+    do {
+        Len = n - Off < W64UMD_CHUNK_DATA ? n - Off : W64UMD_CHUNK_DATA;
+        c->Code = W64UMD_ESC_CODE;
+        c->Version = W64UMD_ESC_REPLAY;
+        c->Size = (ULONG)sizeof(*c) + Len;
+        c->Generation = 1;
+        c->Total = n;
+        c->Offset = Off;
+        c->Length = Len;
+        c->Reserved = Why;
+        if (Len != 0) {
+            CopyMemory(c + 1, Job + Off, Len);
+        }
+        if (FAILED(EscapeCb(Dev, c, c->Size))) {
+            break;                                      /* the miniport drops the incomplete job */
+        }
+        Off += Len;
+    } while (Off < n);
+    w64u_replay_sent();                                 /* once, whatever the miniport answered */
 }
 
 static void Observe(ULONG Slot, const ULONG64 *Args)
@@ -428,6 +466,43 @@ static int Compile(const W64U_JOB *Job, W64U_CRESULT *Out)
         Stop = Code == EXCEPTION_STACK_OVERFLOW;
     }
     return Stop;
+}
+
+static ULONG64 UptimeMs(void)
+{
+    return GetTickCount64();
+}
+
+/* the replay job's build (the compile thread), contained as a compile is */
+static ULONG Build(void *Out, ULONG Size, ULONG *Why)
+{
+    ULONG Bytes = 0;
+
+    __try {
+        Bytes = w64u_replay_a0(Out, Size, Why);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Bytes = 0;
+        *Why = 7;
+    }
+    return Bytes;
+}
+
+/* this process is dwm.exe (the only one that replays) */
+static BOOL IsDwm(void)
+{
+    WCHAR Path[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, Path, MAX_PATH), i;
+    const WCHAR *b = Path;
+
+    if (n == 0 || n >= MAX_PATH) {
+        return FALSE;
+    }
+    for (i = 0; i < n; i++) {
+        if (Path[i] == L'\\' || Path[i] == L'/') {
+            b = Path + i + 1;
+        }
+    }
+    return CompareStringOrdinal(b, -1, L"dwm.exe", -1, TRUE) == CSTR_EQUAL;
 }
 
 static int ModuleOf(ULONG64 Address, char Name[32], ULONG64 *ModBase, ULONG *Size)
@@ -635,6 +710,12 @@ static void SetUp(const D3D10DDIARG_OPENADAPTER *a)
         O.Wake = Wake;
         O.Wait = Wait;
         O.Compile = Compile;
+        /* stage 3 step A: dwm's first captured frame after 120 s (30 s with REPLAY_SOON) sends one replay job */
+        if (!(gConfig & W64UMD_CFG_NO_REPLAY) && IsDwm()) {
+            O.UptimeMs = UptimeMs;
+            O.Build = Build;
+            O.ReplayAfterMs = (gConfig & W64UMD_CFG_REPLAY_SOON) ? 30000 : 120000;
+        }
     }
     O.ModuleOf = ModuleOf;
     O.FrameOk = FrameOk;

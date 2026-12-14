@@ -54,6 +54,7 @@
   <ItemGroup>
     <ClCompile Include="Woa64Display.c" />
     <ClCompile Include="Woa64Wddm.c" />
+    <ClCompile Include="Woa64Replay.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Woa64Display.h" />

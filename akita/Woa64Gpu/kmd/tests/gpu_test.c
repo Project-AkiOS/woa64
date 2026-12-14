@@ -67,7 +67,7 @@ static void Setup(void)
     KeInitializeMutex(&Ctx->Lock, 0);
     KeInitializeEvent(&Ctx->JobEvent, SynchronizationEvent, FALSE);
     gBound = NULL;
-    gClients = gBos = gBinds = gSubmits = gHeapGrows = gMmuNoFault = 0;
+    gClients = gBos = gBinds = gSubmits = gHeapGrows = gMmuNoFault = gKernelVms = gKernelSubmits = 0;
     gTestHang = gKeep = gSelfTest = gAgain = FALSE;
     kshim.Errors = 0;
     kshim.FailPool = kshim.FailContig = kshim.FailMdl = kshim.FailUserMap = kshim.FailKernelMap = 0;
@@ -766,6 +766,123 @@ static void compute_rejects_bad_input_and_frees_its_copy(void)
 
 static void FillDataAndComplete(void) { *(volatile ULONG *)gData = 0x600df00d; CompleteJob(); }
 
+/* ---- the kernel interface (w64csf.h) ------------------------------------------------------------------------------ */
+
+static NTSTATUS KernelIoctl(KSHIM_OBJ *File, KPROCESSOR_MODE Mode, W64CSF_INTERFACE *I)
+{
+    KSHIM_REQUEST R;
+
+    memset(&R, 0, sizeof(R));
+    R.Code = IOCTL_W64GPU_KERNEL_INTERFACE;
+    R.OutBuf = I;
+    R.OutLength = sizeof(*I);
+    R.Mode = Mode;
+    R.File = File;
+    GpuInCallerContext(&gDev, &R);
+    if (R.Enqueued) {
+        GpuIoctl(&gQueue, &R, sizeof(*I), 0, R.Code);
+    }
+    CHECK(R.Completed);
+    return R.Status;
+}
+
+static void kernel_interface_only_for_kernel_callers(void)
+{
+    KSHIM_OBJ *F = NewFile();
+    W64CSF_INTERFACE I;
+
+    memset(&I, 0, sizeof(I));
+    CHECK(KernelIoctl(F, UserMode, &I) == STATUS_ACCESS_DENIED && I.Submit == NULL);
+    CHECK(KernelIoctl(F, KernelMode, &I) == STATUS_SUCCESS);
+    CHECK(I.Size == sizeof(I) && I.Version == W64CSF_VERSION && I.Device == Ctx && I.Submit == KiSubmit &&
+          I.VmCreate == KiVmCreate && I.VmDestroy == KiVmDestroy && I.BoCreate == KiBoCreate &&
+          I.HeapCreate == KiHeapCreate && I.Info == KiInfo);
+}
+
+static void kernel_vm_bos_are_kernel_mapped_and_freed_with_it(void)
+{
+    KSHIM_OBJ *F = NewFile();
+    W64CSF_INTERFACE I;
+    W64CSF_VM *Vm = NULL;
+    W64CSF_BO A, B, X;
+    W64GPU_HEAP H;
+    W64GPU_INFO Info;
+    GPU_CLIENT *C;
+    volatile ULONG64 *E;
+
+    Keep();
+    CHECK(KernelIoctl(F, KernelMode, &I) == STATUS_SUCCESS);
+    CHECK(w64csf_info(&I, &Info) == STATUS_SUCCESS && Info.Ready == 1 && Info.Version == W64GPU_VERSION);
+    CHECK(w64csf_vm_create(&I, &Vm) == STATUS_SUCCESS && Vm != NULL);
+    C = (GPU_CLIENT *)Vm;
+    /* a target bigger than a user-mode object may be (1440 x 3200 x 4), then code */
+    CHECK(w64csf_bo_create(&I, Vm, 1440 * 3200 * 4, 0, &A) == STATUS_SUCCESS);
+    CHECK(A.GpuVa == W64GPU_CLIENT_VA && A.Cpu != NULL && A.Bytes == 1440 * 3200 * 4 && A.Flags == 0);
+    CHECK(w64csf_bo_create(&I, Vm, 100, W64CSF_BO_EXECUTE, &X) == STATUS_SUCCESS && X.Bytes == 0x1000);
+    CHECK(X.GpuVa >= A.GpuVa + A.Bytes && (X.GpuVa & 0x1fffff) == 0);
+    E = ClientEntry(C, X.GpuVa, FALSE);
+    CHECK(E != NULL && (*E & PTE_NX) == 0);
+    E = ClientEntry(C, A.GpuVa + A.Bytes - 1, FALSE);
+    CHECK(E != NULL && (*E & PTE_NX) != 0 && (*E & 1) != 0);
+    CHECK(C->Bos[0].UserVa == NULL && C->Bos[0].KernelVa == A.Cpu && (C->Bos[0].Flags & (BO_KERNEL | BO_KMAP)) ==
+          (BO_KERNEL | BO_KMAP));
+    /* limits: one object, the flags, the space's bytes */
+    CHECK(w64csf_bo_create(&I, Vm, W64CSF_BO_MOST + 1, 0, &B) == STATUS_INVALID_PARAMETER && B.Cpu == NULL);
+    CHECK(w64csf_bo_create(&I, Vm, 0, 0, &B) == STATUS_INVALID_PARAMETER);
+    CHECK(w64csf_bo_create(&I, Vm, 4096, BO_KERNEL, &B) == STATUS_INVALID_PARAMETER);
+    CHECK(w64csf_bo_create(&I, Vm, W64CSF_BO_MOST, 0, &B) == STATUS_SUCCESS);
+    CHECK(w64csf_bo_create(&I, Vm, W64CSF_BO_MOST, 0, &B) == STATUS_QUOTA_EXCEEDED);
+    kshim.FailKernelMap = 1;
+    CHECK(w64csf_bo_create(&I, Vm, 4096, 0, &B) == STATUS_INSUFFICIENT_RESOURCES);
+    CHECK(w64csf_heap_create(&I, Vm, 0x20000, 2, &H) == STATUS_SUCCESS && H.Chunks == 2);
+    CHECK(w64csf_heap_create(&I, Vm, 0x20001, 2, &H) == STATUS_INVALID_PARAMETER);
+    w64csf_vm_destroy(&I, Vm);
+    CHECK(Ctx->Lock.Held == 0);
+}
+
+static void kernel_submit_runs_streams_in_its_own_objects_only(void)
+{
+    KSHIM_OBJ *F = NewFile(), *U = NewFile();
+    W64CSF_INTERFACE I;
+    W64CSF_VM *Vm = NULL;
+    W64CSF_BO A;
+    W64GPU_HEAP H;
+    W64GPU_BO Ub;
+    W64GPU_RESULT R;
+
+    Keep();
+    gOnUserDoorbell = CompleteJob;
+    CHECK(KernelIoctl(F, KernelMode, &I) == STATUS_SUCCESS);
+    CHECK(w64csf_vm_create(&I, &Vm) == STATUS_SUCCESS);
+    CHECK(w64csf_bo_create(&I, Vm, 0x2000, 0, &A) == STATUS_SUCCESS);
+    CHECK(w64csf_heap_create(&I, Vm, 0x20000, 1, &H) == STATUS_SUCCESS);
+    CHECK(w64csf_submit(&I, Vm, A.GpuVa + 0x100, 0x40, 100, &R) == STATUS_SUCCESS && R.Status == 0);
+    CHECK(gBound == (GPU_CLIENT *)Vm && Ctx->Lock.Held == 0);
+    /* the call from the ring: CALL at the stream's address and length */
+    CHECK(RingWord(gRingUsed - 0x80) == (1ULL << 56 | 86ULL << 48 | (A.GpuVa + 0x100)) ||
+          RingWord(gRingUsed - 0x40) == (1ULL << 56 | 86ULL << 48 | (A.GpuVa + 0x100)));
+    /* outside the objects, past one's end, inside the heap, misaligned, too long a timeout */
+    CHECK(w64csf_submit(&I, Vm, A.GpuVa + 0x2000, 8, 100, &R) == STATUS_INVALID_PARAMETER);
+    CHECK(w64csf_submit(&I, Vm, A.GpuVa + 0x1ff8, 0x10, 100, &R) == STATUS_INVALID_PARAMETER);
+    CHECK(w64csf_submit(&I, Vm, H.FirstChunkVa, 8, 100, &R) == STATUS_INVALID_PARAMETER);
+    CHECK(w64csf_submit(&I, Vm, A.GpuVa + 4, 8, 100, &R) == STATUS_INVALID_PARAMETER);
+    CHECK(w64csf_submit(&I, Vm, A.GpuVa, 8, 5001, &R) == STATUS_INVALID_PARAMETER);
+    /* a user-mode client in turn, then the kernel's again: each bound for its own job */
+    CHECK(BoNew(U, 4096, 0, &Ub) == STATUS_SUCCESS);
+    CHECK(Submit(U, Ub.GpuVa, 8, 100, &R) == STATUS_SUCCESS && R.Status == 0 && gBound == Client(U));
+    CHECK(w64csf_submit(&I, Vm, A.GpuVa, 8, 100, &R) == STATUS_SUCCESS && R.Status == 0);
+    CHECK(gBound == (GPU_CLIENT *)Vm);
+    /* destroyed while bound: AS1 back at the driver's tables */
+    w64csf_vm_destroy(&I, Vm);
+    CHECK(gBound == NULL);
+    /* not kept: not ready */
+    CHECK(w64csf_vm_create(&I, &Vm) == STATUS_SUCCESS);
+    CHECK(w64csf_bo_create(&I, Vm, 0x1000, 0, &A) == STATUS_SUCCESS);
+    Ctx->Kept = FALSE;
+    CHECK(w64csf_submit(&I, Vm, A.GpuVa, 8, 100, &R) == STATUS_DEVICE_NOT_READY);
+    w64csf_vm_destroy(&I, Vm);
+}
+
 static void compute_job_runs_in_shared_buffer(void)
 {
     UCHAR Buf[sizeof(W64GPU_RESULT) + 0x100] = { 0 };
@@ -829,6 +946,9 @@ static const TEST gTests[] = {
     T(submit_rejects_stream_longer_than_object),
     T(compute_rejects_bad_input_and_frees_its_copy),
     T(compute_job_runs_in_shared_buffer),
+    T(kernel_interface_only_for_kernel_callers),
+    T(kernel_vm_bos_are_kernel_mapped_and_freed_with_it),
+    T(kernel_submit_runs_streams_in_its_own_objects_only),
 };
 
 int main(void)

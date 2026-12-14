@@ -135,6 +135,15 @@ static ULONG MessageHash(const char *m)
 
 static int gInit;                                       /* 1 ready, -1 failed */
 
+/* the compiler, set up once (on the compile thread): 0 when it is ready */
+int w64u_cc_ready(void)
+{
+    if (gInit == 0) {
+        gInit = w64gpucc_init() == 0 ? 1 : -1;
+    }
+    return gInit > 0 ? 0 : -1;
+}
+
 int w64u_compile(const W64U_JOB *Job, W64U_CRESULT *Out)
 {
     struct w64gpucc_dxbc_options Options;
@@ -145,10 +154,7 @@ int w64u_compile(const W64U_JOB *Job, W64U_CRESULT *Out)
     int Ret;
 
     memset(Out, 0, sizeof(*Out));
-    if (gInit == 0) {
-        gInit = w64gpucc_init() == 0 ? 1 : -1;
-    }
-    if (gInit < 0) {
+    if (w64u_cc_ready() != 0) {
         Out->Status = W64UMD_C_INIT;
         return 0;
     }

@@ -147,6 +147,10 @@ static W64U_JOB        *gQHead, *gQTail;
 static ULONG            gQLen, gWorkerAlive, gWorkerStarts, gDirty;
 static ULONG            gCompileUsTotal, gCompileUsMax;
 
+/* the replay (stage 3 step A): armed once, built on the compile thread, sent once */
+static ULONG            gRp, gRpWhy, gRpBytes, gRpTold;
+static void            *gRpJob;
+
 /* -------------------------------------------------------------------------------------------------------------- */
 
 void w64u_observe_init(const W64U_OBS_PLATFORM *Platform)
@@ -827,6 +831,62 @@ static void CreateShader(const ULONG *Code, const W64D_SIGNATURES *Sigs, const v
     }
 }
 
+/* the replay job, built on the compile thread when armed (the lock not held while building) */
+static void BuildReplay(void)
+{
+    void *Buf = gO.Alloc(W64U_REPLAY_BUF);
+    ULONG Bytes = 0, Why = 4;
+
+    if (Buf != NULL) {
+        Bytes = gO.Build(Buf, W64U_REPLAY_BUF, &Why);
+    }
+    w64u_lock();
+    if (Bytes != 0) {
+        gRpJob = Buf;
+        gRpBytes = Bytes;
+        gRp = W64U_RP_READY;
+    } else {
+        gRpWhy = Why != 0 ? Why : 8;
+        gRp = W64U_RP_FAILED;
+    }
+    __atomic_store_n(&gDirty, 1, __ATOMIC_RELAXED);     /* the next call sends a census, and with it the job */
+    w64u_unlock();
+    if (Bytes == 0 && Buf != NULL) {
+        gO.Free(Buf);
+    }
+}
+
+ULONG w64u_replay_state(void)
+{
+    return __atomic_load_n(&gRp, __ATOMIC_RELAXED);
+}
+
+const void *w64u_replay_job(ULONG *Bytes, ULONG *Why)
+{
+    *Bytes = 0;
+    *Why = 0;
+    if (gRp == W64U_RP_READY) {
+        *Bytes = gRpBytes;
+        return gRpJob;
+    }
+    if (gRp == W64U_RP_FAILED && !gRpTold) {
+        *Why = gRpWhy;
+    }
+    return NULL;
+}
+
+void w64u_replay_sent(void)
+{
+    if (gRp == W64U_RP_READY) {
+        gRp = W64U_RP_SENT;
+        if (gO.Free != NULL) {
+            gO.Free(gRpJob);
+        }
+        gRpJob = NULL;
+    }
+    gRpTold = 1;
+}
+
 void w64u_worker(void)
 {
     W64U_JOB *j;
@@ -836,6 +896,9 @@ void w64u_worker(void)
     int Stop;
 
     for (;;) {
+        if (__atomic_load_n(&gRp, __ATOMIC_RELAXED) == W64U_RP_ARMED) {
+            BuildReplay();
+        }
         w64u_lock();
         j = Dequeue();
         w64u_unlock();
@@ -1132,6 +1195,17 @@ static void Present(void *hDev)
         gCapValid = 1;
         gCapNumber = gFrames - 1;
         gCur ^= 1;
+        /* the replay: armed once, by the first captured frame late enough (its job is built on the compile thread) */
+        if (gRp == W64U_RP_OFF && gO.Build != NULL && gO.UptimeMs != NULL && gO.Alloc != NULL &&
+            gO.UptimeMs() >= gO.ReplayAfterMs) {
+            if (Worker() == 0) {
+                gRp = W64U_RP_ARMED;
+                gO.Wake();
+            } else {
+                gRpWhy = 9;
+                gRp = W64U_RP_FAILED;
+            }
+        }
     }
     gEvN[gCur] = 0;
     gEvDraws[gCur] = 0;

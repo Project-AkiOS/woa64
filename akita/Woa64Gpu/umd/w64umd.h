@@ -122,6 +122,11 @@ typedef struct W64U_OBS_PLATFORM {
     /* call chains: the module holding Address (name, base, size; 0: none), and whether a frame pointer can be read */
     int     (*ModuleOf)(ULONG64 Address, char Name[32], ULONG64 *Base, ULONG *Size);
     int     (*FrameOk)(ULONG64 Fp);
+    /* stage 3 step A, optional (NULL: no replay): the time since boot (ms), and the job's build on the compile
+       thread, contained (w64u_replay_a0's contract; *Why 7: it raised an exception) */
+    ULONG64 (*UptimeMs)(void);
+    ULONG   (*Build)(void *Out, ULONG Size, ULONG *Why);
+    ULONG64 ReplayAfterMs;          /* the first captured frame this long after boot arms the replay */
 } W64U_OBS_PLATFORM;
 
 void   w64u_observe_init(const W64U_OBS_PLATFORM *Platform);
@@ -155,5 +160,30 @@ int    w64u_compile(const W64U_JOB *Job, W64U_CRESULT *Out);
 /* the DXBC container the compile builds from the runtime's token stream and signatures (also for the tests);
    returns its size, 0 when Size is too small; Buffer NULL: the size it needs */
 size_t w64u_container(const W64U_JOB *Job, void *Buffer, size_t Size);
+/* shader.c: the compiler set up (once, on the compile thread); 0: ready */
+int    w64u_cc_ready(void);
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+/* stage 3 step A: a replay job for the miniport (replay.c builds it, w64rj.h)                                       */
+
+/* A0: a clear and one triangle of the compiler's test shaders into a 256 x 256 BGRA8 target. Builds the job into
+   Out (at most Size bytes) on the compile thread; returns its bytes, 0 when it could not (*Why: 1 compiler, 2 test
+   shaders, 3 shaders not as expected, 4 memory, 5 too large, 6 failed its own check) */
+ULONG  w64u_replay_a0(void *Out, ULONG Size, ULONG *Why);
+
+/* observe.c: the replay's state. The first Present of the captured device at least Platform.ReplayAfterMs after the
+   start arms it; the compile thread then builds the job (Platform.Build), and the next census send carries it
+   (Platform.SendReplay, once). */
+#define W64U_RP_OFF         0u      /* not armed yet (or switched off) */
+#define W64U_RP_ARMED       1u      /* the compile thread builds it */
+#define W64U_RP_READY       2u      /* built: goes out with the next census */
+#define W64U_RP_SENT        3u
+#define W64U_RP_FAILED      4u
+#define W64U_REPLAY_BUF     0x40000u    /* bytes the job may take (A0: a few KiB) */
+ULONG  w64u_replay_state(void);
+/* under the census lock, at a census send: the job to send (READY: *Bytes of it), or NULL; *Why: the build's failure
+   once FAILED (0: nothing to tell). The caller sends what it got and calls w64u_replay_sent */
+const void *w64u_replay_job(ULONG *Bytes, ULONG *Why);
+void   w64u_replay_sent(void);
 
 #endif

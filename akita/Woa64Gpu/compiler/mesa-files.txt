@@ -360,3 +360,6 @@ src/util/u_worklist.c
 src/util/u_worklist.h
 src/util/u_ycbcr.h
 src/util/xxhash.h
+src/compiler/libcl/libcl.h
+src/panfrost/genxml/pan_pack_helpers.h
+src/util/bitpack_helpers.h

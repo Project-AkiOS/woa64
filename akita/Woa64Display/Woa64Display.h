@@ -82,3 +82,6 @@ VOID     Woa64FullRemove(PWOA64_DISPLAY Dev);
 NTSTATUS Woa64FullQueryAdapterInfo(PWOA64_DISPLAY Dev, const DXGKARG_QUERYADAPTERINFO *Query);
 VOID     Woa64FullCommitVidPn(PWOA64_DISPLAY Dev, const DXGKARG_COMMITVIDPN *Commit);
 VOID     Woa64FullVisibility(PWOA64_DISPLAY Dev, BOOLEAN Visible);
+
+/* the replay of stage 3 step A (Woa64Replay.c): a piece of the UMD's job (escape W64UMD_ESC_REPLAY) */
+NTSTATUS W64ReplayEscape(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULONG64 Name);

@@ -23,3 +23,5 @@ src/util/format/u_format_gen.h
 src/util/format/u_format_pack.h
 src/util/format/u_format_table.c
 src/util/shader_stats.h
+src/panfrost/genxml/common_pack.h
+src/panfrost/genxml/v10_pack.h

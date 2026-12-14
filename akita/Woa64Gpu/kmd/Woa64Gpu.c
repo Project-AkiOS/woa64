@@ -38,7 +38,10 @@
  * cores off when idle) and \\.\Woa64Gpu takes jobs (w64gpu.h: a caller's shader on a data buffer; SYSTEM and
  * administrators only). It is stopped when the device leaves D0 (shutdown, removal). A job that does not finish in its
  * time leaves the GPU taking no more. Parameters\SelfTest = 1: then the driver's own thread opens \\.\Woa64Gpu and
- * runs the step-11 shader through it twelve times over three grids (traces GIO*).
+ * runs the step-11 shader through it twelve times over three grids (traces GIO*). Kernel-mode drivers get a table of
+ * direct calls instead (w64csf.h, IOCTL_W64GPU_KERNEL_INTERFACE; traces GKIF the table given, GKSB their first eight
+ * submissions: status << 32 | the job's, microseconds << 32 | fault word): address spaces of their own with buffer
+ * objects mapped in the kernel, run on the same kept group as every other client's jobs.
  * From step 2 on the GPU is stopped and reset again at the end: nothing outlives the run (the MCU off, the GPU reset,
  * then its memory given back).
  *
@@ -65,7 +68,7 @@
  */
 #include <ntifs.h>
 #include <wdf.h>
-#include "w64gpu.h"
+#include "w64csf.h"
 
 /* the PMU (the power domains' status, read only): hakios.akita_mali.c PMU_G3D_STATUS, PMU_EMBEDDED_G3D_STATUS */
 #define PMU_PAGE_PHYS           0x15461000ULL
@@ -1329,6 +1332,7 @@ static ULONG Stage2b(PDEVICE_CONTEXT Ctx)
 typedef struct _GPU_BO {
     PMDL Mdl;
     PVOID UserVa;
+    PVOID KernelVa;                 /* (BO_KMAP: a kernel client's) */
     ULONG64 GpuVa;
     ULONG Bytes, Flags;
 } GPU_BO;
@@ -1344,6 +1348,7 @@ typedef struct _GPU_CLIENT {
 } GPU_CLIENT, *PGPU_CLIENT;
 
 #define BO_KERNEL               0x80000000u     /* the driver's in a client's space (a heap): not in its process */
+#define BO_KMAP                 0x40000000u     /* (with BO_KERNEL) a kernel client's (w64csf.h): mapped in the kernel */
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(GPU_CLIENT, GetClient)
 
 static PGPU_CLIENT gBound;          /* whose tables AS1 has (NULL: the driver's own, gLevel1) */
@@ -1454,6 +1459,9 @@ static VOID BoRelease(GPU_BO *B)
     if (B->UserVa != NULL) {
         MmUnmapLockedPages(B->UserVa, B->Mdl);
     }
+    if (B->KernelVa != NULL) {
+        MmUnmapLockedPages(B->KernelVa, B->Mdl);
+    }
     if (B->Mdl != NULL) {
         MmFreePagesFromMdl(B->Mdl);
         ExFreePool(B->Mdl);
@@ -1521,6 +1529,13 @@ static NTSTATUS BoCreate(PDEVICE_CONTEXT Ctx, PGPU_CLIENT C, const W64GPU_BO_CRE
             B->UserVa = NULL;
         }
         if (B->UserVa == NULL) {
+            BoRelease(B);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    } else if (In->Flags & BO_KMAP) {
+        B->KernelVa = MmMapLockedPagesSpecifyCache(B->Mdl, KernelMode, MmWriteCombined, NULL, FALSE,
+                                                   NormalPagePriority | MdlMappingNoExecute);
+        if (B->KernelVa == NULL) {
             BoRelease(B);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
@@ -1651,14 +1666,12 @@ static VOID BoFree(PDEVICE_CONTEXT Ctx, PGPU_CLIENT C, GPU_BO *B)
     BoRelease(B);
 }
 
-/* a handle closed (EvtFileCleanup, in the closing process): its buffer objects and tables freed */
-VOID GpuFileCleanup(WDFFILEOBJECT File)
+/* a client's buffer objects and tables freed (AS1 back at the driver's tables if it was the bound one). Ctx->Lock held;
+ * a user-mode client's in its own process. */
+static VOID ClientFree(PDEVICE_CONTEXT Ctx, PGPU_CLIENT C)
 {
-    PDEVICE_CONTEXT Ctx = GetContext(WdfFileObjectGetDevice(File));
-    PGPU_CLIENT C = GetClient(File);
     ULONG i;
 
-    (void)KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
     if (C->Made) {
         if (gBound == C) {
             if (Ctx->Kept) {
@@ -1676,7 +1689,18 @@ VOID GpuFileCleanup(WDFFILEOBJECT File)
             MmFreeContiguousMemorySpecifyCache((PVOID)C->Tables[C->TableCount].Va, GPU_PAGE, MmNonCached);
         }
         C->Made = FALSE;
+        C->Bytes = 0;
+        RtlZeroMemory(&C->Heap, sizeof(C->Heap));
     }
+}
+
+/* a handle closed (EvtFileCleanup, in the closing process): its buffer objects and tables freed */
+VOID GpuFileCleanup(WDFFILEOBJECT File)
+{
+    PDEVICE_CONTEXT Ctx = GetContext(WdfFileObjectGetDevice(File));
+
+    (void)KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+    ClientFree(Ctx, GetClient(File));
     (void)KeReleaseMutex(&Ctx->Lock, FALSE);
 }
 
@@ -1963,6 +1987,175 @@ static BOOLEAN GpuStream(PDEVICE_CONTEXT Ctx, ULONG64 *Cmd, ULONG N, ULONG Seq, 
     return TRUE;
 }
 
+/* a client's stream (already checked to lie inside one of its buffer objects) called from the ring (CALL: address and
+ * length registers; Mesa's genxml), then every scoreboard waited for and the stream's mask as the flush after it
+ * needs. Ctx->Lock held. STATUS_DEVICE_NOT_READY: the GPU is not kept (or broken); else R says how the job ended. */
+static NTSTATUS ClientCall(PDEVICE_CONTEXT Ctx, PGPU_CLIENT C, ULONG64 StreamVa, ULONG StreamBytes, ULONG TimeoutMs,
+                           W64GPU_RESULT *R)
+{
+    ULONG64 Cmd[24];
+    ULONG N = 0;
+
+    if (!Ctx->Kept || Ctx->Broken || !ClientBind(Ctx, C, FALSE)) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    Cmd[N++] = 1ULL << 56 | 86ULL << 48 | StreamVa;
+    Cmd[N++] = 2ULL << 56 | 88ULL << 48 | StreamBytes;
+    Cmd[N++] = 32ULL << 56 | 86ULL << 40 | 88ULL << 32;             /* CALL */
+    Cmd[N++] = 3ULL << 56 | 0xffffULL << 16;                        /* WAIT on every scoreboard */
+    Cmd[N++] = 28ULL << 56 | 8ULL << 32 | 0xf0;                     /* SB_MASK_STREAM 0xf0 */
+    (void)GpuStream(Ctx, Cmd, N, ++gSeq, TimeoutMs, R);
+    return STATUS_SUCCESS;
+}
+
+
+/* -- the kernel interface (w64csf.h): another driver's address spaces, buffer objects mapped in the kernel -------------- */
+
+static ULONG gKernelVms, gKernelSubmits;
+
+static NTSTATUS KiInfo(PVOID Device, W64GPU_INFO *I)
+{
+    PDEVICE_CONTEXT Ctx = (PDEVICE_CONTEXT)Device;
+
+    (void)KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+    RtlZeroMemory(I, sizeof(*I));
+    I->Version = W64GPU_VERSION;
+    I->Ready = Ctx->Kept && !Ctx->Broken;
+    I->Jobs = Ctx->Jobs;
+    I->Restarts = Ctx->Restarts;
+    if (Ctx->Kept) {
+        I->GpuId = Rd(Ctx, GPU_ID);
+        I->TilerFeatures = Rd(Ctx, 0x0c);
+        I->HeapGrows = gHeapGrows;
+        I->CsfId = Rd(Ctx, CSF_ID);
+        I->GlbVersion = gIface[GLB_VERSION_W];
+        I->ShaderPresent = Rd64(Ctx, SHADER_PRESENT);
+    }
+    (void)KeReleaseMutex(&Ctx->Lock, FALSE);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS KiVmCreate(PVOID Device, W64CSF_VM **Vm)
+{
+    PGPU_CLIENT C;
+
+    UNREFERENCED_PARAMETER(Device);
+    *Vm = NULL;
+    C = (PGPU_CLIENT)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(GPU_CLIENT), POOL_TAG);
+    if (C == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlZeroMemory(C, sizeof(*C));
+    *Vm = (W64CSF_VM *)C;
+    gKernelVms++;
+    return STATUS_SUCCESS;
+}
+
+static VOID KiVmDestroy(PVOID Device, W64CSF_VM *Vm)
+{
+    PDEVICE_CONTEXT Ctx = (PDEVICE_CONTEXT)Device;
+
+    if (Vm == NULL) {
+        return;
+    }
+    (void)KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+    ClientFree(Ctx, (PGPU_CLIENT)Vm);
+    (void)KeReleaseMutex(&Ctx->Lock, FALSE);
+    ExFreePoolWithTag(Vm, POOL_TAG);
+}
+
+static NTSTATUS KiBoCreate(PVOID Device, W64CSF_VM *Vm, ULONG Bytes, ULONG Flags, W64CSF_BO *Out)
+{
+    PDEVICE_CONTEXT Ctx = (PDEVICE_CONTEXT)Device;
+    PGPU_CLIENT C = (PGPU_CLIENT)Vm;
+    W64GPU_BO_CREATE In;
+    W64GPU_BO Bo;
+    NTSTATUS Status;
+    ULONG i;
+
+    RtlZeroMemory(Out, sizeof(*Out));
+    if (C == NULL || Bytes == 0 || Bytes > W64CSF_BO_MOST || (Flags & ~W64CSF_BO_EXECUTE) != 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    RtlZeroMemory(&In, sizeof(In));
+    In.Version = W64GPU_VERSION;
+    In.Bytes = Bytes;
+    In.Flags = Flags | BO_KERNEL | BO_KMAP;
+    (void)KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+    Status = BoCreate(Ctx, C, &In, &Bo);
+    if (NT_SUCCESS(Status)) {
+        for (i = 0; i < W64GPU_BOS_MOST; i++) {
+            if (C->Bos[i].Mdl != NULL && C->Bos[i].GpuVa == Bo.GpuVa) {
+                Out->GpuVa = Bo.GpuVa;
+                Out->Cpu = C->Bos[i].KernelVa;
+                Out->Bytes = Bo.Bytes;
+                Out->Flags = Flags;
+                break;
+            }
+        }
+        if (gBound == C && Ctx->Kept) {
+            (void)ClientBind(Ctx, C, TRUE);         /* (the new pages' table entries seen) */
+        }
+    }
+    (void)KeReleaseMutex(&Ctx->Lock, FALSE);
+    return Status;
+}
+
+static NTSTATUS KiHeapCreate(PVOID Device, W64CSF_VM *Vm, ULONG ChunkBytes, ULONG Chunks, W64GPU_HEAP *Out)
+{
+    PDEVICE_CONTEXT Ctx = (PDEVICE_CONTEXT)Device;
+    W64GPU_HEAP_CREATE In;
+    NTSTATUS Status;
+
+    RtlZeroMemory(Out, sizeof(*Out));
+    if (Vm == NULL || ChunkBytes < 0x20000 || ChunkBytes > 0x200000 || (ChunkBytes & (ChunkBytes - 1)) != 0 ||
+        Chunks == 0 || Chunks > W64GPU_HEAP_CHUNKS_MOST) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    RtlZeroMemory(&In, sizeof(In));
+    In.Version = W64GPU_VERSION;
+    In.ChunkBytes = ChunkBytes;
+    In.Chunks = Chunks;
+    (void)KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+    Status = HeapCreate(Ctx, (PGPU_CLIENT)Vm, &In, Out);
+    (void)KeReleaseMutex(&Ctx->Lock, FALSE);
+    return Status;
+}
+
+static NTSTATUS KiSubmit(PVOID Device, W64CSF_VM *Vm, ULONG64 StreamVa, ULONG StreamBytes, ULONG TimeoutMs,
+                         W64GPU_RESULT *R)
+{
+    PDEVICE_CONTEXT Ctx = (PDEVICE_CONTEXT)Device;
+    PGPU_CLIENT C = (PGPU_CLIENT)Vm;
+    NTSTATUS Status = STATUS_INVALID_PARAMETER;
+    ULONG i;
+
+    RtlZeroMemory(R, sizeof(*R));
+    if (C == NULL || StreamBytes == 0 || (StreamBytes & 7) != 0 || StreamBytes > W64GPU_STREAM_MOST ||
+        (StreamVa & 7) != 0 || TimeoutMs == 0 || TimeoutMs > 5000) {
+        return Status;
+    }
+    (void)KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+    for (i = 0; i < W64GPU_BOS_MOST; i++) {
+        const GPU_BO *B = &C->Bos[i];
+
+        /* (the stream inside one of the caller's own objects: not a heap chunk) */
+        if (B->Mdl != NULL && (B->Flags & BO_KMAP) && StreamVa >= B->GpuVa && StreamBytes <= B->Bytes &&
+            StreamVa - B->GpuVa <= B->Bytes - StreamBytes) {
+            Status = STATUS_SUCCESS;
+            break;
+        }
+    }
+    if (NT_SUCCESS(Status)) {
+        Status = ClientCall(Ctx, C, StreamVa, StreamBytes, TimeoutMs, R);
+        if (gKernelSubmits++ < 8) {
+            TRACE("GKSB", PACK(Status, R->Status), PACK(R->Microseconds, R->Fault));
+        }
+    }
+    (void)KeReleaseMutex(&Ctx->Lock, FALSE);
+    return Status;
+}
+
 VOID GpuIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLength, size_t InLength, ULONG Code)
 {
     PDEVICE_CONTEXT Ctx = GetContext(WdfIoQueueGetDevice(Queue));
@@ -1991,6 +2184,26 @@ VOID GpuIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLength, size_t InLen
             }
             (void)KeReleaseMutex(&Ctx->Lock, FALSE);
             Info = sizeof(*I);
+        }
+    } else if (Code == IOCTL_W64GPU_KERNEL_INTERFACE) {
+        /* the table of direct calls, for kernel-mode callers only */
+        Status = WdfRequestGetRequestorMode(Request) != KernelMode ? STATUS_ACCESS_DENIED :
+                 WdfRequestRetrieveOutputBuffer(Request, sizeof(W64CSF_INTERFACE), &OutBuf, NULL);
+        if (NT_SUCCESS(Status)) {
+            W64CSF_INTERFACE *I = (W64CSF_INTERFACE *)OutBuf;
+
+            RtlZeroMemory(I, sizeof(*I));
+            I->Size = sizeof(*I);
+            I->Version = W64CSF_VERSION;
+            I->Device = Ctx;
+            I->Info = KiInfo;
+            I->VmCreate = KiVmCreate;
+            I->VmDestroy = KiVmDestroy;
+            I->BoCreate = KiBoCreate;
+            I->HeapCreate = KiHeapCreate;
+            I->Submit = KiSubmit;
+            Info = sizeof(*I);
+            TRACE("GKIF", (ULONG)(ULONG_PTR)PsGetCurrentProcessId(), 0);
         }
     } else if (Code == IOCTL_W64GPU_COMPUTE) {
         const W64GPU_COMPUTE *J;
@@ -2150,21 +2363,10 @@ VOID GpuInCallerContext(WDFDEVICE Device, WDFREQUEST Request)
                 }
             }
             RtlZeroMemory(R, sizeof(*R));
-            if (NT_SUCCESS(Status) && (!Ctx->Kept || Ctx->Broken || !ClientBind(Ctx, C, FALSE))) {
-                Status = STATUS_DEVICE_NOT_READY;
+            if (NT_SUCCESS(Status)) {
+                Status = ClientCall(Ctx, C, In.StreamVa, In.StreamBytes, In.TimeoutMs, R);
             }
             if (NT_SUCCESS(Status)) {
-                /* the client's stream called from the ring (CALL: address and length registers; Mesa's genxml), then
-                 * every scoreboard waited for and the stream's mask as the flush after it needs */
-                ULONG64 Cmd[24];
-                ULONG N = 0;
-
-                Cmd[N++] = 1ULL << 56 | 86ULL << 48 | In.StreamVa;
-                Cmd[N++] = 2ULL << 56 | 88ULL << 48 | In.StreamBytes;
-                Cmd[N++] = 32ULL << 56 | 86ULL << 40 | 88ULL << 32;             /* CALL */
-                Cmd[N++] = 3ULL << 56 | 0xffffULL << 16;                        /* WAIT on every scoreboard */
-                Cmd[N++] = 28ULL << 56 | 8ULL << 32 | 0xf0;                     /* SB_MASK_STREAM 0xf0 */
-                (void)GpuStream(Ctx, Cmd, N, ++gSeq, In.TimeoutMs, R);
                 if (gSubmits++ < 12) {
                     TRACE("GSUB", PACK((ULONG)(ULONG_PTR)PsGetCurrentProcessId(), R->Status),
                           PACK(R->Microseconds, gBinds));

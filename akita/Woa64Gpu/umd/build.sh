@@ -10,6 +10,8 @@
 #                        decoded by census.py; the in-DLL compile path (shader.c, contained compiler) natively over
 #                        dwmcore's shaders (tests/shader_test.c, W64UMD_BLOBS, default /mnt/c/AkiWP/re/gpu/dxbc/blobs;
 #                        then W64UMD_EXTRA, report only, default .../blobs-d2d; a missing directory is skipped);
+#                        the replay job natively (tests/replay_test.c: A0 against Woa64GpuTest's proven draw words,
+#                        genxml round trips, the job checker, the picture model);
 #                        the SDK header's tables against the sizes the DLL assumes (census.py --check), then the
 #                        DLL built and its exports and imports checked
 # `ak --target woa64 drivers Woa64GpuUmd` calls `build.sh OUT` and kit-signs the result.
@@ -23,6 +25,9 @@ OUT=${1:?usage: build.sh OUT | test}
 VC="/mnt/c/Program Files (x86)/Microsoft Visual Studio/2017/Community/VC/Tools/MSVC/14.16.27023"
 KITS="/mnt/c/Program Files (x86)/Windows Kits/10"
 SDK=10.0.16299.0
+# Mesa's genxml pack headers (vendored with the compiler, MIT) for replay.c
+CM="$CC_ROOT/mesa"
+GENXML=(-I"$CM/src" -I"$CM/src/panfrost" -I"$CM/generated/src" -I"$CM/generated/src/panfrost" -I"$CM/include")
 
 dll() { # $1 = output directory
     local B
@@ -37,13 +42,15 @@ dll() { # $1 = output directory
     clang "${CFLAGS[@]}" -c "$ROOT/census.c" -o "$B/census.obj"
     clang "${CFLAGS[@]}" -c "$ROOT/observe.c" -o "$B/observe.obj"
     clang "${CFLAGS[@]}" -I"$CC_ROOT" -c "$ROOT/shader.c" -o "$B/shader.obj"
+    clang "${CFLAGS[@]}" -I"$CC_ROOT" "${GENXML[@]}" -c "$ROOT/replay.c" -o "$B/replay.obj"
     clang --target=aarch64-pc-windows-msvc -I"$ROOT" -c "$ROOT/thunks.S" -o "$B/thunks.obj"
     llvm-rc /nologo /FO "$B/umd.res" "$ROOT/Woa64GpuUmd.rc"
     # the compiler, contained: its abort/exit/unreachable call our w64gpucc_fatal (umd.c)
     W64GPUCC_CONTAIN=1 bash "$CC_ROOT/build.sh" lib "$B/cc" > "$B/cc.log" 2>&1 || { cat "$B/cc.log"; exit 1; }
     # no /guard:cf: the runtime calls our thunks through its CFG check, and a module without CFG data is all valid
     lld-link /nologo /dll /noimplib /machine:arm64 /subsystem:windows /opt:ref /opt:icf /dynamicbase /nxcompat \
-        /out:"$1/Woa64GpuUmd.dll" "$B/umd.obj" "$B/census.obj" "$B/observe.obj" "$B/shader.obj" "$B/thunks.obj" \
+        /out:"$1/Woa64GpuUmd.dll" "$B/umd.obj" "$B/census.obj" "$B/observe.obj" "$B/shader.obj" "$B/replay.obj" \
+        "$B/thunks.obj" \
         "$B/umd.res" "$B/cc/w64gpucc.lib" \
         /libpath:"$VC/lib/onecore/arm64" /libpath:"$KITS/Lib/$SDK/ucrt/arm64" /libpath:"$KITS/Lib/$SDK/um/arm64" \
         libcmt.lib libvcruntime.lib libucrt.lib oldnames.lib OneCore.lib ntdll.lib \
@@ -69,7 +76,7 @@ if [ "$OUT" = test ]; then
     qemu-aarch64 "$B/observe_test" "$B/report.bin"
     python3 "$ROOT/census.py" --report "$B/report.bin" > "$B/report.txt" || { cat "$B/report.txt"; exit 1; }
     grep -E "^(draws|shaders:|captured)|shader 1 |pipeline 1:" "$B/report.txt"
-    grep -q "^captured frame after 1 presents: 1 events, 1 draws" "$B/report.txt" || { echo "FAIL report decode"; exit 1; }
+    grep -q "^captured frame after 4 presents: 1 events, 1 draws" "$B/report.txt" || { echo "FAIL report decode"; exit 1; }
     # the miniport's file around it (W64UMD_FILE: header, one process, an empty census, the report), decoded
     python3 - "$B/report.bin" "$B/file.bin" <<'PY'
 import struct, sys, zlib
@@ -85,6 +92,11 @@ PY
     clang -std=gnu11 -O2 -g -Wall -Werror -I"$ROOT" -I"$CC_ROOT" -o "$B/shader_test" "$ROOT/tests/shader_test.c" \
         "$ROOT/shader.c" -fuse-ld=lld "$B/cchost/libw64gpucc.a" -lm -lpthread
     "$B/shader_test" "${W64UMD_BLOBS:-/mnt/c/AkiWP/re/gpu/dxbc/blobs}"
+    # the replay job (stage 3 step A): built as the DLL builds it, checked, loaded, against TestDraw's words
+    clang -std=gnu11 -O1 -g -Wall -Werror -DHAVE_ENDIAN_H -fsanitize=address,undefined -I"$ROOT" -I"$CC_ROOT" \
+        "${GENXML[@]}" -o "$B/replay_test" "$ROOT/tests/replay_test.c" "$ROOT/replay.c" "$ROOT/shader.c" \
+        -fuse-ld=lld "$B/cchost/libw64gpucc.a" -lm -lpthread
+    ASAN_OPTIONS=detect_leaks=0 "$B/replay_test"
     "$B/shader_test" "${W64UMD_EXTRA:-/mnt/c/AkiWP/re/gpu/dxbc/blobs-d2d}" --report-only
     python3 "$ROOT/census.py" --check
     dll "$B"

@@ -242,6 +242,23 @@ static int WellFormed(const UCHAR *R, ULONG Size)
 
 /* -------------------------------------------------------------------------------------------------------------- */
 
+/* the replay (stage 3 step A): the clock it is armed by and a stand-in for the job's build */
+static volatile ULONG64 gUptime;
+static int gBuilds;
+
+static ULONG64 UptimeMs(void)
+{
+    return gUptime;
+}
+
+static ULONG Build(void *Out, ULONG Size, ULONG *Why)
+{
+    __atomic_add_fetch(&gBuilds, 1, __ATOMIC_RELAXED);
+    *Why = 0;
+    memset(Out, 0xA5, 5000);
+    return Size >= 5000 ? 5000 : 0;
+}
+
 int main(int argc, char **argv)
 {
     static UCHAR Report[W64UMD_REPORT_MAX];
@@ -262,6 +279,9 @@ int main(int argc, char **argv)
     O.Compile = Compile;
     O.ModuleOf = ModuleOf;
     O.FrameOk = FrameOk;
+    O.UptimeMs = UptimeMs;
+    O.Build = Build;
+    O.ReplayAfterMs = 1000;
     w64u_observe_init(&O);
     for (i = 0; i < DEV_SLOTS; i++) {
         gTable[i] = (void *)Fake;
@@ -443,11 +463,42 @@ int main(int argc, char **argv)
         n = w64u_report(Report, sizeof(Report));
         Fr = FindSection(Report, W64UMD_S_FRAME, &i);
         CHECK(Fr != NULL && Fr->Events == 1 && Fr->Draws == 1 && Fr->Number == 1, "frame 2");
+        /* the replay: frames 1 and 2 came too early; frame 3, late enough, arms it; it is built once, sent once */
+        CHECK(w64u_replay_state() == W64U_RP_OFF && gBuilds == 0, "replay armed too early");
+        gUptime = 5000;
+        C(W64D_DRAW, gDevB, 3, 0, 0);                       /* (not the captured device: no frame) */
+        ((FN)gDxgi[W64D_DXGI_PRESENT])((ULONG64)(uintptr_t)&(struct { void *h; }){ gDevB }, 0, 0, 0, 0, 0, 0, 0);
+        CHECK(w64u_replay_state() == W64U_RP_OFF, "replay armed by another device");
+        C(W64D_DRAW, gDevA, 3, 0, 0);
+        ((FN)gDxgi[W64D_DXGI_PRESENT])((ULONG64)(uintptr_t)&Present, 0, 0, 0, 0, 0, 0, 0);
+        for (i = 0; i < 2000 && w64u_replay_state() != W64U_RP_READY; i++) {
+            usleep(1000);
+        }
+        {
+            ULONG Bytes = 0, Why = 1;
+            const UCHAR *Job;
+            w64u_lock();
+            Job = (const UCHAR *)w64u_replay_job(&Bytes, &Why);
+            CHECK(Job != NULL && Bytes == 5000 && Why == 0 && Job[0] == 0xA5 && Job[4999] == 0xA5, "replay job");
+            w64u_replay_sent();
+            Job = (const UCHAR *)w64u_replay_job(&Bytes, &Why);
+            CHECK(Job == NULL && Bytes == 0 && Why == 0 && w64u_replay_state() == W64U_RP_SENT, "replay sent once");
+            w64u_unlock();
+        }
+        C(W64D_DRAW, gDevA, 3, 0, 0);
+        ((FN)gDxgi[W64D_DXGI_PRESENT])((ULONG64)(uintptr_t)&Present, 0, 0, 0, 0, 0, 0, 0);
+        usleep(20000);
+        CHECK(gBuilds == 1 && w64u_replay_state() == W64U_RP_SENT, "replay built %d times", gBuilds);
+        printf("replay: armed by the first captured frame after the time, built once, sent once\n");
+        n = w64u_report(Report, sizeof(Report));
+        Fr = FindSection(Report, W64UMD_S_FRAME, &i);
+        CHECK(Fr != NULL && Fr->Events == 1 && Fr->Draws == 1 && Fr->Number == 4, "frame 4: %u",
+              Fr != NULL ? Fr->Number : 0);
         /* a present without draws keeps it */
         ((FN)gDxgi[W64D_DXGI_PRESENT])((ULONG64)(uintptr_t)&Present, 0, 0, 0, 0, 0, 0, 0);
         n = w64u_report(Report, sizeof(Report));
         Fr = FindSection(Report, W64UMD_S_FRAME, &i);
-        CHECK(Fr != NULL && Fr->Number == 1, "empty frame kept the capture");
+        CHECK(Fr != NULL && Fr->Number == 4, "empty frame kept the capture");
 
         /* 3: the compile thread (4 shaders queued: vs, ps, ps2, the bad one; the duplicate and cs not) */
         for (i = 0; i < 2000 && __atomic_load_n(&gCompiles, __ATOMIC_RELAXED) < 4; i++) {
@@ -464,13 +515,13 @@ int main(int argc, char **argv)
                   "compile summary %u %u %u %u %u %u", Sum->ShadersCreated, Sum->ShadersDistinct, Sum->CompiledOk,
                   Sum->CompileFailed, Sum->CompileSkipped, Sum->CompilePending);
             CHECK(Sh[0].Stage == 1 && Sh[0].Status == 0 && Sh[0].Tokens == 8 && Sh[0].OutBytes == 32 &&
-                  Sh[0].DxbcInstructions == 2 * 16 + 2 && Sh[0].Draws == 3 && Sh[0].Binds == 1, "vs record");
+                  Sh[0].DxbcInstructions == 2 * 16 + 2 && Sh[0].Draws == 5 && Sh[0].Binds == 1, "vs record");
             CHECK(Sh[1].Stage == 0 && Sh[1].Created == 2 && Sh[1].Draws == 1 && Sh[1].DxbcInstructions == 2 * 16 + 1,
                   "ps record");
             CHECK(Sh[3].Status == W64UMD_C_EXCEPTION && Sh[3].Detail == 0xC00000FD, "bad shader record");
             CHECK(Sh[4].Stage == 5 && Sh[4].Status == W64UMD_C_STAGE, "cs record");
-            CHECK(Sum->Draws == 4 && Sum->DrawsIndexed == 2 && Sum->Devices == 2 && Sum->Frames == 3 &&
-                  Sum->FramesWithDraws == 2 && Sum->UnknownHandles == 0, "draw summary");
+            CHECK(Sum->Draws == 7 && Sum->DrawsIndexed == 2 && Sum->Devices == 2 && Sum->Frames == 6 &&
+                  Sum->FramesWithDraws == 4 && Sum->UnknownHandles == 0, "draw summary");
             CHECK(Sum->MaxBound[W64UMD_B_VB] == 1 && Sum->MaxBound[W64UMD_B_PS_SRV] == 1 &&
                   Sum->MaxBound[W64UMD_B_RTV] == 1 && Sum->MaxBound[W64UMD_B_VIEWPORTS] == 1, "bound maxima");
         }

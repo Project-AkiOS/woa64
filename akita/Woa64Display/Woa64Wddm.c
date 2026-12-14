@@ -142,6 +142,7 @@
  *         complete reports<<32 | compile ms in all
  *   UMFW  file written: where (0 Data, 1 SystemRoot)<<40 | dump<<32 | NTSTATUS, bytes<<32 | processes
  *   UMDX  4: chunk escape of a bad size (refused): 4, size
+ *   Stage 3 step A: dwm's replay job (W64UMD_ESC_REPLAY pieces) runs in Woa64Replay.c: RPL* tags, listed there.
  */
 
 #include "Woa64Display.h"
@@ -838,6 +839,9 @@ static NTSTATUS EscUmdCensus(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User)
         }
         if (Version == W64UMD_ESC_CHUNK) {
             return EscUmdChunk(p, Size, User);
+        }
+        if (Version == W64UMD_ESC_REPLAY) {
+            return W64ReplayEscape(p, Size, User, ProcessName8());     /* stage 3 step A (Woa64Replay.c) */
         }
     }
     if (Size != sizeof(W64UMD_CENSUS)) {
