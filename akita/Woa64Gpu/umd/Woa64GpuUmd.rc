@@ -1,0 +1,32 @@
+// Woa64GpuUmd.rc: the version resource (dxgkrnl reads a user-mode driver's VERSIONINFO for
+// KMTQAITYPE_UMD_DRIVER_VERSION, which dxgi asks for every adapter).
+//
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+
+1 VERSIONINFO
+FILEVERSION 10,0,15254,1
+PRODUCTVERSION 10,0,15254,1
+FILEFLAGSMASK 0x3F
+FILEFLAGS 0x0
+FILEOS 0x40004
+FILETYPE 0x3
+FILESUBTYPE 0x4
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "Akita WoA"
+            VALUE "FileDescription", "Direct3D user-mode driver (Tensor G3 display adapter)"
+            VALUE "FileVersion", "10.0.15254.1"
+            VALUE "InternalName", "Woa64GpuUmd"
+            VALUE "OriginalFilename", "Woa64GpuUmd.dll"
+            VALUE "ProductName", "Woa64Gpu"
+            VALUE "ProductVersion", "10.0.15254.1"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

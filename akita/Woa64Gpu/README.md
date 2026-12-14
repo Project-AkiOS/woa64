@@ -7,6 +7,9 @@ The Pixel 8a Mali-G715 for Windows 10 Mobile, in one place:
 - `compiler/` the shader compiler (w64gpucc): a vendored subset of Mesa under an interface of our own, and the
   DXBC front end (`bash compiler/build.sh test`)
 - `test/` the on-device test program (Woa64GpuTest.exe)
+- `umd/` the Direct3D user-mode driver (Woa64GpuUmd.dll). Stage 1: a pass-through to the system's software
+  rasterizer that counts the DDI calls and reports them to the miniport (`bash umd/build.sh test`; a boot's census:
+  `python3 umd/census.py LOG`)
 
-`ak --target woa64 drivers Woa64Gpu Woa64GpuTest` builds the two binaries (devices/akita/device.toml names
+`ak --target woa64 drivers Woa64Gpu Woa64GpuTest Woa64GpuUmd` builds the three binaries (devices/akita/device.toml names
 their directories).

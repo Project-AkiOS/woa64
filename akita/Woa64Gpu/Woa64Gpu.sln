@@ -9,6 +9,8 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "w64gpucc", "compiler\w64gpu
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Woa64GpuTest", "test\Woa64GpuTest.vcxproj", "{347A1D17-C22F-527A-A560-4A826C644253}"
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Woa64GpuUmd", "umd\Woa64GpuUmd.vcxproj", "{4F55C4D7-D114-587F-9873-ED3EBBBF0B0F}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Release|ARM64 = Release|ARM64
@@ -20,6 +22,8 @@ Global
 		{B8D8D91A-5F27-5C80-85A4-6762C88F20CB}.Release|ARM64.Build.0 = Release|ARM64
 		{347A1D17-C22F-527A-A560-4A826C644253}.Release|ARM64.ActiveCfg = Release|ARM64
 		{347A1D17-C22F-527A-A560-4A826C644253}.Release|ARM64.Build.0 = Release|ARM64
+		{4F55C4D7-D114-587F-9873-ED3EBBBF0B0F}.Release|ARM64.ActiveCfg = Release|ARM64
+		{4F55C4D7-D114-587F-9873-ED3EBBBF0B0F}.Release|ARM64.Build.0 = Release|ARM64
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

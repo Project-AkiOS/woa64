@@ -38,6 +38,13 @@ AddReg = Woa64Display_Software
 ; system's software adapter (its D3D9 entry point exists), and a placeholder name would only fail D3D9 apps later.
 [Woa64Display_Software]
 HKR,, UserModeDriverName, %REG_MULTI_SZ%, "d3d10warp.dll", "d3d10warp.dll", "d3d10warp.dll"
+; (full miniport, test) our own user-mode driver for D3D11 (Woa64GpuUmd.dll, shipped by akita.Woa64Display.pkg.xml's
+; UMD switch): it hands every call to the rasterizer and counts them. This line replaces the one above (AddReg runs
+; in order). The rasterizer keeps D3D9 and D3D10: requests up to feature level 10_1 fall back to it if ours fails
+;HKR,, UserModeDriverName, %REG_MULTI_SZ%, "d3d10warp.dll", "d3d10warp.dll", "Woa64GpuUmd.dll"
+; (full miniport, separate experiment) 32-bit processes: no Wow entry, so they get no user-mode driver on this
+; adapter; the ARM32 rasterizer in SysArm32 would be theirs
+;HKR,, UserModeDriverNameWow, %REG_MULTI_SZ%, "d3d10warp.dll", "d3d10warp.dll", "d3d10warp.dll"
 ; (full miniport) the adapter renders with the CPU: the graphics kernel then allows cached primaries
 ;HKR,, SoftGPUAdapter, %REG_DWORD%, 0x00000001
 

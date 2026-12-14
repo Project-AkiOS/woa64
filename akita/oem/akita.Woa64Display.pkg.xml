@@ -14,6 +14,9 @@
          own override: lay out for 1440x3200, the whole panel at Woa64Display's 4:3 reduction. UIXMobile's size table is
          patched by `ak images` (FILE_PATCHES) to take 1440x3200 with the 1440x2560 assets the image carries. -->
     <OSComponent>
+      <!-- (test, full miniport) our D3D11 user-mode driver; Woa64Display.inf's switch names it. Shipped only when the
+           comment markers around the next line's Files element are removed (UMD switch) -->
+      <!--UMD <Files><File Source="Woa64GpuUmd\Woa64GpuUmd.dll" DestinationDir="$(runtime.system32)"/></Files> UMD-->
       <RegKeys>
         <RegKey KeyName="$(hklm.software)\Microsoft\UIX">
           <RegValue Name="ResolutionOverrideWidth" Type="REG_DWORD" Value="000005A0"/>

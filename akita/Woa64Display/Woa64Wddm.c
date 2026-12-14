@@ -116,9 +116,27 @@
  *   WSYS  stale SYNC packet (slot reused or dropped): slot, id
  *   SYFL  sync slot table full: device, 0 (once)
  *   SYDR  slots dropped without execution (device destroyed, reset): count, 0
+ *
+ *   Our own user-mode driver's census (Woa64GpuUmd.dll, ..\Woa64Gpu\umd\w64umd_esc.h): the latest snapshot of each
+ *   process (up to W64_UMD_PROCS) is kept and traced W64_UMD_DUMP1_S after the worker started, dwm.exe first; all of
+ *   these come out of a budget of their own (W64_UMD_TRACES). Slots: 0x000 + device table entry, 0x100 + DXGI table
+ *   entry, 0x180 + adapter function, 0x185 OpenAdapter10_2.
+ *   UMDH  first census of a process: process name, DevInterface<<32 | DevVersion
+ *   UMDV  ... Versions[0] (GetSupportedVersions), NumVersions<<48 | NumCaps<<32 | Flags
+ *   UMDX  census refused: reason, size
+ *   UMP0  process name, TotalCalls
+ *   UMP1  DevInterface<<32 | DevVersion, Devices<<48 | DevicesDestroyed<<32 | NumEntries<<16 | Flags
+ *   UMP2  Sends<<32 | censuses received, DevTableSlots<<48 | NullDevSlots<<32 | DxgiTableSlots<<16 | NullDxgiSlots
+ *   UMSC  four entries (slot<<22 | count): e0<<32 | e1, e2<<32 | e3, until NumEntries
+ *   UMOP  OpenInterface<<32 | OpenVersion, DevFlags<<32 | DevHr
+ *   UMVR  Versions[0], Versions[1] (and [2], [3] when offered)
+ *   UMCP  two GetCaps answers: Type<<56 | Ok<<48 | DataSize<<32 | first ULONG
+ *   UMSQ  first calls of the process, eight slots: s0<<48 | s1<<32 | s2<<16 | s3, s4..s7
+ *   UMT0  W64_UMD_DUMP2_S: process name, TotalCalls       UMT1  Sends<<32 | received, NumEntries<<16 | Flags
  */
 
 #include "Woa64Display.h"
+#include "../Woa64Gpu/umd/w64umd_esc.h"
 
 NTKERNELAPI PCHAR PsGetProcessImageFileName(_In_ PEPROCESS Process);
 NTKERNELAPI NTSTATUS PsGetProcessExitStatus(_In_ PEPROCESS Process);
@@ -647,6 +665,171 @@ static ULONG64 ProcessName8(VOID)
         Value |= (ULONG64)(UCHAR)Name[i] << (8 * i);
     }
     return Value;
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+/* our user-mode driver's census (Woa64GpuUmd.dll): kept per process, traced late (W64Worker)                        */
+
+#define W64_UMD_PROCS           8
+#define W64_UMD_DUMP1_S         150     /* seconds after the worker started: the censuses */
+#define W64_UMD_DUMP2_S         280     /* the totals again, before the monitor's planned reset */
+#define W64_UMD_TRACES          200     /* every UM* trace together */
+#define W64_UMD_NAME_DWM        0x6578652e6d7764ULL     /* "dwm.exe" */
+
+typedef struct W64_UMD_PROC {
+    HANDLE          Pid;
+    ULONG64         Name;
+    ULONG           Received;           /* censuses from this process; 0: free */
+    W64UMD_CENSUS   C;
+} W64_UMD_PROC;
+
+static W64_UMD_PROC     gUmd[W64_UMD_PROCS];
+static KSPIN_LOCK       gUmdLock;       /* all zero: a released spin lock */
+static volatile LONG    gUmdTraces = W64_UMD_TRACES;
+
+static VOID UmdTrace(ULONG Tag, ULONG64 A, ULONG64 B)
+{
+    if (InterlockedDecrement(&gUmdTraces) >= 0) {
+        Woa64Trace(Tag, A, B);
+    }
+}
+#define UMD_TRACE(t, a, b) UmdTrace(TAG4(t[0], t[1], t[2], t[3]), (ULONG64)(a), (ULONG64)(b))
+
+/* escape W64UMD_ESC_CODE (PASSIVE_LEVEL, the sending process): keep the snapshot; nothing is written back */
+static NTSTATUS EscUmdCensus(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User)
+{
+    W64UMD_CENSUS *C;
+    HANDLE Pid = PsGetCurrentProcessId();
+    ULONG64 Name = ProcessName8();
+    ULONG i, Slot = MAXULONG;
+    BOOLEAN First = FALSE;
+    KIRQL Irql;
+
+    if (Size != sizeof(W64UMD_CENSUS)) {
+        UMD_TRACE("UMDX", 1, Size);
+        return STATUS_INVALID_PARAMETER;
+    }
+    C = (W64UMD_CENSUS *)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*C), 'U46W');
+    if (C == NULL) {
+        return STATUS_NO_MEMORY;
+    }
+    __try {
+        if (User) {
+            ProbeForRead(p->pPrivateDriverData, Size, sizeof(UCHAR));
+        }
+        RtlCopyMemory(C, p->pPrivateDriverData, sizeof(*C));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ExFreePoolWithTag(C, 'U46W');
+        UMD_TRACE("UMDX", 2, Size);
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (C->Version != W64UMD_ESC_VERSION || C->Size != Size || C->NumEntries > W64UMD_MAX_ENTRIES ||
+        C->NumSeq > W64UMD_MAX_SEQ || C->NumCaps > W64UMD_MAX_CAPS) {
+        UMD_TRACE("UMDX", 3, ((ULONG64)C->Version << 32) | C->NumEntries);
+        ExFreePoolWithTag(C, 'U46W');
+        return STATUS_INVALID_PARAMETER;
+    }
+    KeAcquireSpinLock(&gUmdLock, &Irql);
+    for (i = 0; i < W64_UMD_PROCS && Slot == MAXULONG; i++) {
+        if (gUmd[i].Received != 0 && gUmd[i].Pid == Pid && gUmd[i].Name == Name) {
+            Slot = i;
+        }
+    }
+    for (i = 0; i < W64_UMD_PROCS && Slot == MAXULONG; i++) {
+        if (gUmd[i].Received == 0) {
+            Slot = i;
+            First = TRUE;
+            gUmd[i].Pid = Pid;
+            gUmd[i].Name = Name;
+        }
+    }
+    if (Slot != MAXULONG) {
+        gUmd[Slot].Received++;
+        RtlCopyMemory(&gUmd[Slot].C, C, sizeof(*C));
+    }
+    KeReleaseSpinLock(&gUmdLock, Irql);
+    if (First) {
+        UMD_TRACE("UMDH", Name, ((ULONG64)C->DevInterface << 32) | C->DevVersion);
+        UMD_TRACE("UMDV", C->Versions[0],
+                  ((ULONG64)C->NumVersions << 48) | ((ULONG64)C->NumCaps << 32) | C->Flags);
+    }
+    ExFreePoolWithTag(C, 'U46W');
+    return STATUS_SUCCESS;
+}
+
+static ULONG64 UmdCap(const W64UMD_CAP *Cap)
+{
+    return ((ULONG64)Cap->Type << 56) | ((ULONG64)Cap->Ok << 48) | ((ULONG64)Cap->DataSize << 32) | Cap->Value;
+}
+
+/* the worker (PASSIVE_LEVEL): Final = FALSE: everything, dwm.exe first; TRUE: the totals */
+static VOID DumpUmdCensus(BOOLEAN Final)
+{
+    W64_UMD_PROC *P;
+    ULONG Pass, i, k;
+    KIRQL Irql;
+
+    P = (W64_UMD_PROC *)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*P), 'U46W');
+    if (P == NULL) {
+        return;
+    }
+    /* passes 0 and 1: counts (or the totals) of dwm.exe, then of the others; 2 and 3: the details, same order */
+    for (Pass = 0; Pass < (Final ? 2u : 4u); Pass++) {
+        for (i = 0; i < W64_UMD_PROCS; i++) {
+            const W64UMD_CENSUS *C = &P->C;
+            BOOLEAN Dwm;
+
+            KeAcquireSpinLock(&gUmdLock, &Irql);
+            RtlCopyMemory(P, &gUmd[i], sizeof(*P));
+            KeReleaseSpinLock(&gUmdLock, Irql);
+            if (P->Received == 0) {
+                continue;
+            }
+            Dwm = P->Name == W64_UMD_NAME_DWM;
+            if ((Pass == 0 || Pass == 2) != Dwm) {
+                continue;
+            }
+            if (Final) {
+                UMD_TRACE("UMT0", P->Name, C->TotalCalls);
+                UMD_TRACE("UMT1", ((ULONG64)C->Sends << 32) | P->Received, ((ULONG64)C->NumEntries << 16) | C->Flags);
+                continue;
+            }
+            if (Pass < 2) {
+                UMD_TRACE("UMP0", P->Name, C->TotalCalls);
+                UMD_TRACE("UMP1", ((ULONG64)C->DevInterface << 32) | C->DevVersion,
+                          ((ULONG64)C->Devices << 48) | ((ULONG64)C->DevicesDestroyed << 32) |
+                          ((ULONG64)C->NumEntries << 16) | (C->Flags & 0xFFFF));
+                UMD_TRACE("UMP2", ((ULONG64)C->Sends << 32) | P->Received,
+                          ((ULONG64)C->DevTableSlots << 48) | ((ULONG64)C->NullDevSlots << 32) |
+                          ((ULONG64)C->DxgiTableSlots << 16) | C->NullDxgiSlots);
+                for (k = 0; k < C->NumEntries; k += 4) {
+                    ULONG E[4] = { 0, 0, 0, 0 }, j;
+                    for (j = 0; j < 4 && k + j < C->NumEntries; j++) {
+                        E[j] = C->Entries[k + j];
+                    }
+                    UMD_TRACE("UMSC", ((ULONG64)E[0] << 32) | E[1], ((ULONG64)E[2] << 32) | E[3]);
+                }
+                continue;
+            }
+            UMD_TRACE("UMOP", ((ULONG64)C->OpenInterface << 32) | C->OpenVersion,
+                      ((ULONG64)C->DevFlags << 32) | (ULONG)C->DevHr);
+            for (k = 0; k < C->NumVersions && k < W64UMD_MAX_VERSIONS; k += 2) {
+                UMD_TRACE("UMVR", C->Versions[k], k + 1 < W64UMD_MAX_VERSIONS ? C->Versions[k + 1] : 0);
+            }
+            for (k = 0; k < C->NumCaps; k += 2) {
+                UMD_TRACE("UMCP", UmdCap(&C->Caps[k]), k + 1 < C->NumCaps ? UmdCap(&C->Caps[k + 1]) : 0);
+            }
+            for (k = 0; k < C->NumSeq; k += 8) {
+                ULONG64 S[2] = { 0, 0 };
+                ULONG j;
+                for (j = 0; j < 8 && k + j < C->NumSeq; j++) {
+                    S[j / 4] |= (ULONG64)C->Seq[k + j] << (48 - 16 * (j % 4));
+                }
+                UMD_TRACE("UMSQ", S[0], S[1]);
+            }
+        }
+    }
+    ExFreePoolWithTag(P, 'U46W');
 }
 
 static ULONG FormatBpp(D3DDDIFORMAT Format)
@@ -1819,6 +2002,8 @@ static VOID W64Worker(PVOID Context)
     W64_FULL *F = (W64_FULL *)Context;
     LARGE_INTEGER Timeout;
     LONGLONG LastDump = (LONGLONG)KeQueryInterruptTime();
+    LONGLONG Began = LastDump;
+    ULONG UmdDumps = 0;
     W64_SUBMISSION S;
 
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
@@ -1851,6 +2036,11 @@ static VOID W64Worker(PVOID Context)
         if ((LONGLONG)KeQueryInterruptTime() - LastDump >= W64_DUMP_PERIOD) {
             LastDump = (LONGLONG)KeQueryInterruptTime();
             DumpCounters(F);
+            /* our user-mode driver's censuses, between packets: once, then the totals once more */
+            if (UmdDumps < 2 && LastDump - Began >= (UmdDumps == 0 ? W64_UMD_DUMP1_S : W64_UMD_DUMP2_S) * 10000000LL) {
+                DumpUmdCensus(UmdDumps == 1);
+                UmdDumps++;
+            }
         }
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
@@ -4235,6 +4425,8 @@ static NTSTATUS APIENTRY W64Escape(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_E
             InterlockedIncrement(&Dev->Full->Cnt.Escape);
         }
         return Status;                  /* it wrote its answer itself */
+    case W64UMD_ESC_CODE:
+        return EscUmdCensus(p, Size, User);     /* our own UMD's census: kept, nothing to answer */
     case W64_ESC_FLIP_EVENTS:
         /* flip events of a kernel shared primary: none to give. The UMD finds its buffer unanswered and goes on */
         Status = gWddmCaps != 1 ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
