@@ -9,6 +9,11 @@
 #                        a missing directory is skipped; W64DXBC_VERBOSE=1 prints the line of every blob)
 #   bash build.sh OUT    aarch64-pc-windows-msvc: OUT/w64gpucc.lib (static) and OUT/w64gpucc_test.exe (static CRT,
 #                        OneCore.lib + ntdll.lib, no kernel32.lib), which runs the same self-test and exits 0/1
+#   bash build.sh lib OUT  OUT/w64gpucc.lib only; with W64GPUCC_CONTAIN=1 the contained build that Woa64GpuUmd.dll
+#                        links (stubs/w64gpucc_contain.h: abort, exit, UNREACHABLE and assume call the embedder's
+#                        w64gpucc_fatal instead of ending the process)
+#   bash build.sh hostlib OUT  OUT/libw64gpucc.a, native release build (as the Windows library: no asserts, no Mesa
+#                        debug checks; W64GPUCC_CONTAIN=1 contained the same way), for Woa64GpuUmd's host tests
 # W64GPUCC_MESA overrides the Mesa tree (default mesa/; maintainers point it at a fresh one to check a re-vendor).
 set -e
 ROOT=$(cd "$(dirname "$0")" && pwd)
@@ -64,6 +69,26 @@ compile_all() { # $1 = object dir, $2 = object suffix, rest = compiler and flags
     for p in $(jobs -p); do wait "$p" || exit 1; done
 }
 
+if [ "$1" = hostlib ]; then
+    OUT=${2:?usage: build.sh hostlib OUT}
+    mkdir -p "$OUT"
+    OUT=$(cd "$OUT" && pwd)
+    T=$(mktemp -d)
+    trap 'rm -rf "$T"' EXIT
+    mapfile -t MESA_SRCS < <(mesa_sources posix)
+    HOST=(-g -DNDEBUG -DMESA_DEBUG=0 -D_GNU_SOURCE -DHAVE_PTHREAD -DHAVE_ENDIAN_H -DHAVE_LINUX_FUTEX_H
+          -DUSE_GCC_ATOMIC_BUILTINS -DHAVE_GNU_QSORT_R -DHAVE_SYSCONF -DHAVE_PROGRAM_INVOCATION_NAME
+          -DHAVE_FUNC_ATTRIBUTE_VISIBILITY -Wno-unused-variable -Wno-unused-but-set-variable)
+    if [ -n "$W64GPUCC_CONTAIN" ]; then
+        HOST+=(-include "$ROOT/stubs/w64gpucc_contain.h")
+    fi
+    compile_all "$T/obj" o ${CC:-clang} "${COMMON[@]}" "${HOST[@]}"
+    rm -f "$OUT/libw64gpucc.a"
+    llvm-ar rcs "$OUT/libw64gpucc.a" "${OBJS[@]}"
+    ls -la "$OUT/libw64gpucc.a"
+    exit 0
+fi
+
 if [ "$1" = test ]; then
     T=$(mktemp -d)
     trap 'rm -rf "$T"' EXIT
@@ -85,7 +110,12 @@ if [ "$1" = test ]; then
     exit 0
 fi
 
-OUT=${1:?usage: build.sh OUT | test}
+LIBONLY=
+if [ "$1" = lib ]; then
+    LIBONLY=1
+    shift
+fi
+OUT=${1:?usage: build.sh OUT | lib OUT | test}
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 B=$(mktemp -d)
@@ -101,10 +131,17 @@ WIN=(--target=aarch64-pc-windows-msvc -fms-compatibility-version=19.16 -DNDEBUG 
      -D_CRT_NONSTDC_NO_DEPRECATE -D_CRT_SECURE_NO_WARNINGS -D_CRT_SECURE_NO_DEPRECATE -DHAVE_QSORT_S
      -Wno-unused-variable -Wno-unused-but-set-variable -include "$ROOT/stubs/w64_msvc_compat.h"
      -Wno-invalid-noreturn) # c11/impl/threads_win32.c: _Noreturn thrd_exit ends in _endthreadex, not marked noreturn
+if [ -n "$W64GPUCC_CONTAIN" ]; then
+    WIN+=(-include "$ROOT/stubs/w64gpucc_contain.h")
+fi
 mapfile -t MESA_SRCS < <(mesa_sources win32)
 compile_all "$B/obj" obj ${CC:-clang} "${COMMON[@]}" "${WIN[@]}"
 rm -f "$OUT/w64gpucc.lib"
 llvm-lib /out:"$OUT/w64gpucc.lib" "${OBJS[@]}"
+if [ -n "$LIBONLY" ]; then
+    ls -la "$OUT/w64gpucc.lib"
+    exit 0
+fi
 ${CC:-clang} -c "$ROOT/w64gpucc_test.c" -o "$B/w64gpucc_test.obj" "${COMMON[@]}" "${WIN[@]}"
 # Static CRT (libcmt, libvcruntime, libucrt: the OneCore flavour of the VC libraries), imports through OneCore.lib's
 # API sets and ntdll.lib only. kernel32.lib and the other desktop umbrella libraries the CRT objects ask for by

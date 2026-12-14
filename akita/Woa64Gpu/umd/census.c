@@ -11,7 +11,9 @@
  *
  * Counting is lock-free (atomic adds); building and sending a census happens under the platform's lock. A census
  * goes out after CreateDevice, from DestroyDevice, and from the first device call (or DXGI present) at least
- * W64U_SEND_MS after the previous one: every 4 s while the process draws, at its next call after it was idle.
+ * W64U_SEND_MS after the previous one: every 4 s while the process draws, at its next call after it was idle (one
+ * second after the last one when a shader compile finished since). Stage 2: with the platform's Observe, each call
+ * is shown to the observers (observe.c) before it goes on, and the report follows each census (SendReport).
  */
 #include "w64umd.h"
 
@@ -39,6 +41,16 @@ static W64UMD_CENSUS    gOut;
 static ULONG            gFirstInterface;
 
 static void Nothing(void) {}
+
+void w64u_lock(void)
+{
+    gP.Lock();
+}
+
+void w64u_unlock(void)
+{
+    gP.Unlock();
+}
 
 void w64u_init(const W64U_PLATFORM *Platform)
 {
@@ -241,6 +253,9 @@ void w64u_send(void *hDrv, ULONG Flags)
         if (gP.Send != NULL) {
             gP.Send(&Copy, &gOut);
         }
+        if (gP.SendReport != NULL) {
+            gP.SendReport(&Copy);
+        }
     }
     gP.Unlock();
 }
@@ -322,13 +337,17 @@ void *w64u_enter(ULONG Index, const ULONG64 *Args)
         Device = (s == 0 || s == 16) ? *(void *const *)(uintptr_t)Args[0] : NULL;
     }
     w64u_count(Slot);
+    if (gP.Observe != NULL) {
+        gP.Observe((Index < W64U_DEV_THUNKS ? W64U_OBS_DEVICE : W64U_OBS_DXGI) + s, Args);
+    }
     if (Index < W64U_DEV_THUNKS && s == V->DestroySlot) {
         w64u_send(Device, W64UMD_F_FINAL);
     } else if (Device != NULL && gP.Ticks != NULL) {
         /* at most one census per period, from whichever thread claims it */
         Now = gP.Ticks();
         Last = __atomic_load_n(&gLastSend, __ATOMIC_RELAXED);
-        if (Now - Last >= W64U_SEND_MS &&
+        if ((Now - Last >= W64U_SEND_MS ||
+             (gP.SendReport != NULL && Now - Last >= W64U_SEND_MS / 4 && w64u_report_dirty())) &&
             __atomic_compare_exchange_n(&gLastSend, &Last, Now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
             w64u_send(Device, 0);
         }

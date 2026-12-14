@@ -25,6 +25,7 @@ static BOOLEAN gTrace;
 static ULONG   gPresents;
 BOOLEAN        gFullWddm;
 ULONG          gWddmCaps;
+ULONG          gUmdConfig;
 
 /*
  * Diagnostics block, always kept (no HVC needed): the bring-up monitor finds it in the loaded image by its magic
@@ -1075,7 +1076,8 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     if (FullWddm != 0) {
         (VOID)ReadParameter(RegistryPath, L"WddmCaps", &WddmCaps);
         gWddmCaps = (WddmCaps == 1) ? 1 : 0;
-        TRACE("FWDM", FullWddm, WddmCaps);
+        (VOID)ReadParameter(RegistryPath, L"UmdConfig", &gUmdConfig);
+        TRACE("FWDM", FullWddm, ((ULONG64)gUmdConfig << 32) | WddmCaps);
         gFullWddm = TRUE;
         Status = InitializeFull(DriverObject, RegistryPath);
         TRACE("FINI", Status, DXGKDDI_INTERFACE_VERSION_WDDM2_2);

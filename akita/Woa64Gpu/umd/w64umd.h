@@ -1,6 +1,8 @@
 /*
- * w64umd.h: Woa64GpuUmd's census core (census.c, thunks.S), kept free of Windows APIs so that the host test runs it
- * as it is (aarch64 Linux under qemu). umd.c is the Windows half: the exports and the rasterizer it forwards to.
+ * w64umd.h: Woa64GpuUmd's portable core: the census (census.c, thunks.S), the stage-2 observers and report
+ * (observe.c) and the in-process shader compile (shader.c), kept free of Windows APIs so that the host tests run them
+ * as they are (aarch64 Linux under qemu; shader.c natively). umd.c is the Windows half: the exports, the rasterizer
+ * it forwards to, the escapes, the compile thread and the containment of anything that fails on our side.
  *
  * SPDX-License-Identifier: BSD-2-Clause-Patent
  */
@@ -20,14 +22,16 @@ typedef uint64_t ULONG64;
 #endif
 
 #include "w64umd_esc.h"
+#include "w64umd_report.h"
 #include "w64umd_thunks.h"
+#include "w64ddi.h"
 
-#define W64UMD_BUILD        1u      /* W64UMD_CENSUS.Build: bump when what the census means changes */
+#define W64UMD_BUILD        2u      /* W64UMD_CENSUS.Build: bump when what the census means changes */
 #define W64U_SEND_MS        4000u   /* the first device call this long after the last census sends one */
 #define W64U_MAX_DEVICES    64u
 #define W64U_DXGI_WRAP      18u     /* DXGI1_3_DDI_BASE_FUNCTIONS: what the rasterizer fills, whatever the version */
 
-/* the platform: time, a lock, and the escape */
+/* the platform: time, a lock, and the escapes */
 typedef struct W64U_DEVREC {
     void   *hDrv;                   /* the driver's device handle (D3D10DDI_HDEVICE.pDrvPrivate), NULL: free */
     void   *Ctx[3];                 /* the platform's: runtime adapter, runtime device, kernel callbacks */
@@ -38,6 +42,9 @@ typedef struct W64U_PLATFORM {
     void    (*Lock)(void);
     void    (*Unlock)(void);
     void    (*Send)(const W64U_DEVREC *Dev, W64UMD_CENSUS *Census);
+    /* stage 2, optional (NULL: counting only, as stage 1) */
+    void    (*Observe)(ULONG Slot, const ULONG64 *Args);   /* runs w64u_observe, containing any fault */
+    void    (*SendReport)(const W64U_DEVREC *Dev);              /* builds the report (w64u_report), sends it */
 } W64U_PLATFORM;
 
 void   w64u_init(const W64U_PLATFORM *Platform);
@@ -65,5 +72,88 @@ void  *w64u_enter(ULONG Index, const ULONG64 *Args);
 /* for the host test */
 ULONG64 w64u_calls(ULONG Slot);
 void   w64u_snapshot(W64UMD_CENSUS *C, ULONG Flags);
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+/* stage 2: observers (observe.c)                                                                                    */
+
+/* Observer slots: device table entry s is W64U_OBS_DEVICE + s, DXGI entry s is W64U_OBS_DXGI + s. Args: the saved
+   x0..x8 of the call; Args[-2] / Args[-1] are the caller's frame pointer and return address (thunks.S frame). */
+#define W64U_OBS_DEVICE     0x000u
+#define W64U_OBS_DXGI       0x100u
+
+#define W64U_SIG_MAX        32      /* signature entries kept per stage */
+
+/* a shader waiting for the compile thread */
+typedef struct W64U_JOB {
+    ULONG   Shader;                 /* index in the report's shader table */
+    ULONG   Stage;                  /* program type */
+    ULONG   Tokens;                 /* dwords of Code */
+    ULONG   Inputs, Outputs;
+    ULONG64 Queued;                 /* Micros() */
+    W64D_SIGENTRY In[W64U_SIG_MAX], Out[W64U_SIG_MAX];
+    struct W64U_JOB *Next;
+    ULONG   Code[1];                /* Tokens dwords */
+} W64U_JOB;
+
+/* what a compile gave */
+typedef struct W64U_CRESULT {
+    ULONG   Status;                 /* W64UMD_C_* */
+    ULONG   Detail;
+    ULONG   OutBytes;
+    ULONG   Instructions;
+    ULONG   DxbcInstructions;
+    ULONG   WorkRegs;
+    ULONG   TlsBytes;
+    ULONG   Us;                     /* set by the caller of Compile */
+    char    Message[60];
+} W64U_CRESULT;
+
+typedef struct W64U_OBS_PLATFORM {
+    ULONG   Config;                 /* W64UMD_CFG_* */
+    ULONG64 (*Micros)(void);
+    void   *(*Alloc)(size_t Size);  /* zeroed */
+    void    (*Free)(void *p);
+    /* the compile thread: StartWorker runs w64u_worker() on a new thread (0: started); Wake/Wait an auto-reset
+       event. Compile runs one job contained: returns 0 to go on, 1 when the thread must end (its stack is spent) */
+    int     (*StartWorker)(void);
+    void    (*Wake)(void);
+    void    (*Wait)(void);
+    int     (*Compile)(const W64U_JOB *Job, W64U_CRESULT *Out);
+    /* call chains: the module holding Address (name, base, size; 0: none), and whether a frame pointer can be read */
+    int     (*ModuleOf)(ULONG64 Address, char Name[32], ULONG64 *Base, ULONG *Size);
+    int     (*FrameOk)(ULONG64 Fp);
+} W64U_OBS_PLATFORM;
+
+void   w64u_observe_init(const W64U_OBS_PLATFORM *Platform);
+/* the observer entry (Platform.Observe calls it); Slot as above */
+void   w64u_observe(ULONG Slot, const ULONG64 *Args);
+/* an exception escaped an observer (Code): no more observing (the report says so); releases the lock if the
+   observer held it */
+void   w64u_observe_fault(ULONG Code);
+/* the census lock (the platform's), which every observer and the report run under */
+void   w64u_lock(void);
+void   w64u_unlock(void);
+/* the compile thread's body: takes jobs until Compile says stop */
+void   w64u_worker(void);
+/* builds the report into Buffer (at most Size bytes); returns its size. Under the platform's lock. */
+ULONG  w64u_report(void *Buffer, ULONG Size);
+/* a compile result came in since the last report (a census goes out at the next call) */
+int    w64u_report_dirty(void);
+
+/* for the host tests */
+typedef struct W64U_STATEVIEW {
+    ULONG Vs, Ps, Layout, Blend, Depth, Raster, Topology, Rtv0, Dsv, Rtvs;
+    ULONG Vb0, Vb0Stride, Vb0Offset, Ib, IbFormat, IbOffset, VsCb0, PsCb0, PsSrv0, PsSmp0;
+    ULONG StencilRef, SampleMask;
+} W64U_STATEVIEW;
+int    w64u_state_of(void *hDevice, W64U_STATEVIEW *Out);   /* the device's current state; 0: unknown device */
+ULONG  w64u_object_id(const void *Handle);                    /* 0: no live object */
+ULONG  w64u_objects_live(void);
+
+/* shader.c: the in-process compile of one job (w64gpucc); the platform wraps it (Compile) */
+int    w64u_compile(const W64U_JOB *Job, W64U_CRESULT *Out);
+/* the DXBC container the compile builds from the runtime's token stream and signatures (also for the tests);
+   returns its size, 0 when Size is too small; Buffer NULL: the size it needs */
+size_t w64u_container(const W64U_JOB *Job, void *Buffer, size_t Size);
 
 #endif

@@ -1,13 +1,15 @@
 /*
- * w64umd_esc.h: what Woa64GpuUmd.dll tells the miniport (Woa64Display, full WDDM mode) through an escape: the census
- * of the Direct3D DDI calls made in one process. Shared by the UMD and the miniport; Windows types only (user or
- * kernel headers come first).
+ * w64umd_esc.h: what Woa64GpuUmd.dll and the miniport (Woa64Display, full WDDM mode) tell each other: the census of
+ * the Direct3D DDI calls made in one process and its stage-2 report (escapes), the configuration the miniport hands
+ * the UMD (UMDRIVERPRIVATE), and the file the miniport writes them to. Shared by the UMD, the miniport and census.py;
+ * Windows types only (user or kernel headers come first).
  *
  * SPDX-License-Identifier: BSD-2-Clause-Patent
  *
  * The UMD sends one W64UMD_CENSUS (pfnEscapeCb, the runtime's device, no context) right after each device is
- * created, when a device is destroyed, and at most every 4 s while DDI calls come in. Each one is a complete
- * snapshot of the process's counters: the miniport keeps the latest per process and traces it late in the boot.
+ * created, when a device is destroyed, and at most every 4 s while DDI calls come in, each followed by the report in
+ * W64UMD_CHUNKs. Each one is a complete snapshot of the process: the miniport keeps the latest per process, traces a
+ * summary late in the boot and writes everything to a file.
  *
  * Slot numbers (W64UMD_ENTRY):
  *   0x000 + i  entry i of the device function table the runtime negotiated (i = byte offset / 8), so the same
@@ -42,6 +44,8 @@
                                            Interface): its calls are not counted */
 #define W64UMD_F_TRUNCATED      0x04u   /* more non-zero slots than W64UMD_MAX_ENTRIES */
 #define W64UMD_F_FINAL          0x08u   /* sent from DestroyDevice */
+#define W64UMD_F_FL10           0x10u   /* cap 0x82 was answered masked to 10_0 and 9_x (W64UMD_CFG_FL10) */
+#define W64UMD_F_OBSERVING      0x20u   /* stage 2 observers on (a report follows each census) */
 
 typedef struct W64UMD_CAP {
     UCHAR   Type;                       /* D3D10_2DDICAPS_TYPE (low 8 bits) */
@@ -79,5 +83,69 @@ typedef struct W64UMD_CENSUS {
     USHORT  Seq[W64UMD_MAX_SEQ];        /* 0x100 slots of the process's first calls, in order */
     ULONG   Entries[W64UMD_MAX_ENTRIES]; /* 0x180 W64UMD_ENTRY, ascending slot */
 } W64UMD_CENSUS;                        /* 0x480 */
+
+/*
+ * Stage 2: the process's report (w64umd_report.h; opaque to the miniport), sent with the census in pieces of at most
+ * W64UMD_CHUNK_DATA bytes, in order, each one escape with Version W64UMD_ESC_CHUNK. A report is complete when the
+ * piece ending at Total arrived; the miniport keeps the latest complete one of each process.
+ */
+#define W64UMD_ESC_CHUNK        2u
+#define W64UMD_CHUNK_DATA       0xFE0u          /* a whole escape is at most 4 KiB */
+#define W64UMD_REPORT_LIMIT     0x10000u        /* the miniport refuses a larger Total */
+
+typedef struct W64UMD_CHUNK {
+    ULONG   Code;                       /* 0x00 W64UMD_ESC_CODE */
+    ULONG   Version;                    /* 0x04 W64UMD_ESC_CHUNK */
+    ULONG   Size;                       /* 0x08 this escape: the header and Length bytes */
+    ULONG   Generation;                 /* 0x0C the report's number in the process (counts up) */
+    ULONG   Total;                      /* 0x10 the report's bytes */
+    ULONG   Offset;                     /* 0x14 of this piece in the report */
+    ULONG   Length;                     /* 0x18 */
+    ULONG   Reserved;                   /* 0x1C */
+    /* Length bytes follow */
+} W64UMD_CHUNK;                         /* 0x20 */
+
+/*
+ * Configuration the miniport gives the UMD: QueryAdapterInfo(UMDRIVERPRIVATE) with an output of at least
+ * W64UMD_CFG_QUERY_SIZE bytes (the rasterizer asks for 12) gets, after the rasterizer's three ULONGs, ULONG [4] =
+ * W64UMD_CFG_MAGIC and ULONG [5] = the service's Parameters\UmdConfig (REG_DWORD, absent: 0).
+ */
+#define W64UMD_CFG_QUERY_SIZE   0x20u
+#define W64UMD_CFG_MAGIC        0x43343657u     /* "W64C" */
+#define W64UMD_CFG_FL10         0x01u   /* announce feature level 10_0 at most (cap 0x82 masked), still the
+                                           rasterizer underneath */
+#define W64UMD_CFG_NO_COMPILE   0x02u   /* no in-process shader compile */
+#define W64UMD_CFG_NO_OBSERVE   0x04u   /* counting only (stage 1): no observers, no report */
+
+/*
+ * What the miniport writes at each census dump (W64_UMD_DUMP1_S, W64_UMD_DUMP2_S): \??\C:\Data\Woa64Umd-<n>.bin
+ * (the Data partition's root; \SystemRoot\Woa64Umd-<n>.bin when that fails). W64UMD_FILE, then Processes times
+ * { W64UMD_FILE_PROC, the census (CensusBytes), the latest complete report (ReportBytes) }. Crc32 (the zlib one) is
+ * over everything after the header.
+ */
+#define W64UMD_FILE_MAGIC       0x46343657u     /* "W64F" */
+#define W64UMD_FILE_VERSION     1u
+
+typedef struct W64UMD_FILE {
+    ULONG   Magic;
+    ULONG   Version;
+    ULONG   Size;                       /* the whole file */
+    ULONG   Crc32;
+    ULONG   Dump;                       /* 1 or 2 */
+    ULONG   Seconds;                    /* since the miniport's worker started */
+    ULONG   Processes;
+    ULONG   Reserved;
+} W64UMD_FILE;                          /* 0x20 */
+
+typedef struct W64UMD_FILE_PROC {
+    ULONG64 Name;                       /* the first 8 characters of the process name */
+    ULONG64 Pid;
+    ULONG   Censuses;                   /* received */
+    ULONG   Reports;                    /* complete reports received */
+    ULONG   ChunkErrors;                /* pieces refused (out of order, too large, ...) */
+    ULONG   CensusBytes;
+    ULONG   ReportBytes;
+    ULONG   Reserved;
+} W64UMD_FILE_PROC;                     /* 0x28 */
 
 #endif

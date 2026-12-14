@@ -66,6 +66,8 @@ typedef struct _WOA64_DISPLAY {
 extern BOOLEAN gFullWddm;
 /* Parameters\WddmCaps: 0 = report DXGKDDI_WDDMv2 (QUERYSEGMENT4), 1 = DXGKDDI_WDDMv1_3 (QUERYSEGMENT3) */
 extern ULONG   gWddmCaps;
+/* Parameters\UmdConfig: W64UMD_CFG_* handed to our user-mode driver (UMDRIVERPRIVATE), 0 when absent */
+extern ULONG   gUmdConfig;
 
 /* framebuffer helpers of Woa64Display.c, for the full mode's scanout copy */
 VOID Woa64FbFill(PWOA64_DISPLAY Dev, ULONG Value);
