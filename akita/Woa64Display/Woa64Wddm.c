@@ -479,6 +479,7 @@ typedef struct _W64_SCANOUT {
     LONGLONG    Report;
     ULONG       Flags;              /* DXGK_SETVIDPNSOURCEADDRESS_FLAGS */
     ULONG       Valid;              /* Surf comes from one of our allocations */
+    ULONG       Reference;          /* step A1: the captured frame's flip, copied once (W64ReplayScanout) */
     W64_SURF    Surf;
 } W64_SCANOUT;
 
@@ -842,6 +843,9 @@ static NTSTATUS EscUmdCensus(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User)
         }
         if (Version == W64UMD_ESC_REPLAY) {
             return W64ReplayEscape(p, Size, User, ProcessName8());     /* stage 3 step A (Woa64Replay.c) */
+        }
+        if (Version == W64UMD_ESC_MARK) {
+            return W64ReplayMark(p, Size, User, ProcessName8());       /* step A1's reference */
         }
     }
     if (Size != sizeof(W64UMD_CENSUS)) {
@@ -1780,12 +1784,17 @@ static VOID ScanoutFull(W64_FULL *F)
 
     W64_MAP M;
     PUCHAR Va;
+    BOOLEAN Reference = F->Cur.Reference != 0;
 
+    F->Cur.Reference = 0;
     /* segment 2 (standard primaries) or the aperture (primaries of the UMD) */
     if (!F->Cur.Valid ||
         (F->Cur.Seg != W64_SEG_MEMORY && F->Cur.Seg != W64_SEG_APERTURE && F->Cur.Seg != W64_SEG_SYSTEM) ||
-        !SurfCoversDesk(F->Dev, &F->Cur.Surf)) {
+        !(Reference ? SurfUsable(&F->Cur.Surf) : SurfCoversDesk(F->Dev, &F->Cur.Surf))) {
         TRACE_FEW("WSKP", F->Cur.Seg, ((ULONG64)F->Cur.Surf.Width << 32) | F->Cur.Surf.Height);
+        if (Reference) {
+            W64ReplayScanout(NULL, 0, 0, 0, 0);
+        }
         return;
     }
     if (F->Cur.Seg == W64_SEG_APERTURE && !F->ApProbed) {
@@ -1794,6 +1803,18 @@ static VOID ScanoutFull(W64_FULL *F)
     T0 = KeQueryPerformanceCounter(&Freq);
     Va = MapSeg(F, F->Cur.Seg, F->Cur.Addr, F->Cur.Surf.Size, &M);
     if (Va == NULL) {
+        if (Reference) {
+            W64ReplayScanout(NULL, 0, 0, 0, 0);
+        }
+        return;
+    }
+    if (Reference) {
+        /* step A1: the captured frame's image, before it goes to the panel */
+        W64ReplayScanout(Va, F->Cur.Surf.Width, F->Cur.Surf.Height, F->Cur.Surf.Pitch, F->Cur.Surf.Bpp);
+    }
+    if (!SurfCoversDesk(F->Dev, &F->Cur.Surf)) {            /* (only with Reference) */
+        UnmapSeg(&M);
+        TRACE_FEW("WSKP", F->Cur.Seg, ((ULONG64)F->Cur.Surf.Width << 32) | F->Cur.Surf.Height);
         return;
     }
     ScanoutBands(F, Va, &F->Cur.Surf);
@@ -3848,6 +3869,16 @@ static NTSTATUS APIENTRY W64Present(IN_CONST_HANDLE hContext, INOUT_PDXGKARG_PRE
 
     if (p->Flags.Flip && !p->Flags.Blt && !p->Flags.ColorFill) {
         /* FlipOnVSyncMmIo: no DMA for a flip, it arrives through SetVidPnSourceAddress; pDmaBuffer is left as it is */
+        const W64_ALLOC *Shown = NULL;
+
+        if (gWddmCaps != 1 && (C->Flags & 4) != 0) {
+            if (p->pAllocationInfo != NULL) {
+                Shown = AllocFromListEntry(p->pAllocationInfo[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation);
+            }
+        } else if (p->pAllocationList != NULL) {
+            Shown = AllocFromListEntry(p->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation);
+        }
+        W64ReplayFlip((PVOID)Shown);     /* step A1: the captured frame's flip, when it was marked */
         InterlockedIncrement(&F->Cnt.Flip);
         TRACE_FEW("PRFL", p->pDmaBuffer, p->DmaSize);
         return STATUS_SUCCESS;
@@ -4932,6 +4963,7 @@ static NTSTATUS APIENTRY W64SetVidPnSourceAddress(IN_CONST_HANDLE hAdapter,
     }
     F->Pending.Flags = p->Flags.Value;
     F->Pending.Valid = (A != NULL);
+    F->Pending.Reference = !p->Flags.ModeChange && W64ReplaySourceAddress((PVOID)A);
     if (A != NULL) {
         F->Pending.Surf = A->Info.Surf;
     } else {

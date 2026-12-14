@@ -122,6 +122,10 @@ SLOT(pfnDsSetShader, W64D_DS_SET_SHADER);                   SLOT(pfnCreateHullSh
 SLOT(pfnCreateDomainShader, W64D_CREATE_DS);                SLOT(pfnCreateComputeShader, W64D_CREATE_CS);
 SLOT(pfnCsSetShader, W64D_CS_SET_SHADER);                   SLOT(pfnCreateUnorderedAccessView, W64D_CREATE_UAV);
 SLOT(pfnDestroyUnorderedAccessView, W64D_DESTROY_UAV);      SLOT(pfnDiscard, W64D_DISCARD);
+SLOT(pfnDynamicIABufferUnmap, W64D_DYN_IA_UNMAP);           SLOT(pfnDynamicConstantBufferUnmap, W64D_DYN_CB_UNMAP);
+SLOT(pfnDynamicResourceUnmap, W64D_DYN_RES_UNMAP);          SLOT(pfnStagingResourceMap, W64D_STAGING_MAP);
+SLOT(pfnStagingResourceUnmap, W64D_STAGING_UNMAP);          SLOT(pfnResourceMap, W64D_RESOURCE_MAP);
+SLOT(pfnResourceUnmap, W64D_RESOURCE_UNMAP);
 _Static_assert(sizeof(D3DWDDM1_3DDI_DEVICEFUNCS) / 8 >= W64D_SLOTS_OBSERVED, "observed slots");
 _Static_assert(offsetof(D3DWDDM2_2DDI_DEVICEFUNCS, pfnDefaultConstantBufferUpdateSubresourceUP) == 0, "slot 0");
 _Static_assert(offsetof(DXGI1_3_DDI_BASE_FUNCTIONS, pfnPresent) / 8 == W64D_DXGI_PRESENT, "Present");
@@ -199,6 +203,10 @@ AT(W64D_SIGNATURES, pOutputSignature, D3D11_1DDIARG_STAGE_IO_SIGNATURES, pOutput
 AT(W64D_SIGNATURES, NumOutputSignatureEntries, D3D11_1DDIARG_STAGE_IO_SIGNATURES, NumOutputSignatureEntries);
 SAME(W64D_VIEWPORT, D3D10_DDI_VIEWPORT);
 SAME(W64D_RECT, D3D10_DDI_RECT);
+SAME(W64D_BOX, D3D10_DDI_BOX);
+SAME(W64D_MAPPED, D3D10DDI_MAPPED_SUBRESOURCE);
+SAME(W64D_SUBRESOURCE_UP, D3D10_DDIARG_SUBRESOURCE_UP);
+_Static_assert(sizeof(W64UMD_MARK) == 0x20, "mark");
 _Static_assert(offsetof(D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT, pShaderCode) == 0, "GS with SO");
 
 /* the report's records (w64umd_report.h) */
@@ -342,8 +350,23 @@ static void Observe(ULONG Slot, const ULONG64 *Args)
     }
 }
 
-static const W64U_PLATFORM gCountOnly = { Ticks, Lock, Unlock, Send, NULL, NULL };
-static const W64U_PLATFORM gObserving = { Ticks, Lock, Unlock, Send, Observe, SendReport };
+/* step A1: the Maps' observer after the call (the mapped pointer), contained as Observe is */
+static int WantsAfter(ULONG Slot)
+{
+    return w64u_wants_after(Slot);
+}
+
+static void After(ULONG Slot, const ULONG64 *Args, ULONG64 Ret)
+{
+    __try {
+        w64u_observe_after(Slot, Args, Ret);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        w64u_observe_fault(GetExceptionCode());
+    }
+}
+
+static const W64U_PLATFORM gCountOnly = { Ticks, Lock, Unlock, Send, NULL, NULL, NULL, NULL };
+static const W64U_PLATFORM gObserving = { Ticks, Lock, Unlock, Send, Observe, SendReport, WantsAfter, After };
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 /* the compile thread and its containment                                                                           */
@@ -473,18 +496,36 @@ static ULONG64 UptimeMs(void)
     return GetTickCount64();
 }
 
-/* the replay job's build (the compile thread), contained as a compile is */
-static ULONG Build(void *Out, ULONG Size, ULONG *Why)
+/* the replay job's build (the compile thread), contained as a compile is: step A1, the captured frame */
+static ULONG Build(const struct W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
 {
     ULONG Bytes = 0;
 
     __try {
-        Bytes = w64u_replay_a0(Out, Size, Why);
+        Bytes = w64u_replay_a1(Cap, Out, Size, Why);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         Bytes = 0;
         *Why = 7;
     }
     return Bytes;
+}
+
+/* the captured frame is complete (under the census lock, from its present): the miniport keeps what it shows */
+static void Mark(void *hDevice, ULONG Frame)
+{
+    W64U_DEVREC Rec;
+    W64UMD_MARK M;
+
+    if (!w64u_device_rec(hDevice, &Rec)) {
+        return;
+    }
+    ZeroMemory(&M, sizeof(M));
+    M.Code = W64UMD_ESC_CODE;
+    M.Version = W64UMD_ESC_MARK;
+    M.Size = sizeof(M);
+    M.Frame = Frame;
+    M.TickMs = GetTickCount64();
+    (void)EscapeCb(&Rec, &M, sizeof(M));
 }
 
 /* this process is dwm.exe (the only one that replays) */
@@ -714,6 +755,7 @@ static void SetUp(const D3D10DDIARG_OPENADAPTER *a)
         if (!(gConfig & W64UMD_CFG_NO_REPLAY) && IsDwm()) {
             O.UptimeMs = UptimeMs;
             O.Build = Build;
+            O.Mark = Mark;
             O.ReplayAfterMs = (gConfig & W64UMD_CFG_REPLAY_SOON) ? 30000 : 120000;
         }
     }

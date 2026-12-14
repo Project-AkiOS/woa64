@@ -85,3 +85,10 @@ VOID     Woa64FullVisibility(PWOA64_DISPLAY Dev, BOOLEAN Visible);
 
 /* the replay of stage 3 step A (Woa64Replay.c): a piece of the UMD's job (escape W64UMD_ESC_REPLAY) */
 NTSTATUS W64ReplayEscape(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULONG64 Name);
+/* step A1's reference, the image the captured frame presented: the UMD's mark (W64UMD_ESC_MARK), the flip that
+   follows it (Present with Flags.Flip: its source allocation, NULL when not known), the SetVidPnSourceAddress that
+   shows it (TRUE: this one; any IRQL), and the scanout worker's copy of it (Va NULL: not readable) */
+NTSTATUS W64ReplayMark(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULONG64 Name);
+VOID     W64ReplayFlip(PVOID Alloc);
+BOOLEAN  W64ReplaySourceAddress(PVOID Alloc);
+VOID     W64ReplayScanout(const UCHAR *Va, ULONG Width, ULONG Height, ULONG Pitch, ULONG Bpp);

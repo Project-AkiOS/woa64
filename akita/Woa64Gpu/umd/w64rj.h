@@ -46,6 +46,9 @@
                                            D = row bytes (32-bit pixels) */
 #define W64RJ_P_WORD            1u      /* every 32-bit word = E */
 #define W64RJ_P_CHECKER         2u      /* w64rj_pattern(x, y, width, height, E) */
+#define W64RJ_R_INFO            3u      /* Bytes of data for the miniport, not for the GPU (A1: W64RJ_A1INFO); at most
+                                           one, Buffer and Offset 0, Bytes at most W64RJ_INFO_MOST */
+#define W64RJ_INFO_MOST         0x4000u
 
 typedef struct W64RJ_HEADER {
     ULONG   Magic;                      /* 0x00 W64RJ_MAGIC */
@@ -143,14 +146,65 @@ typedef struct W64RJ_RESULT {
 #define W64RJ_S_SUBMITTED       6
 #define W64RJ_S_DONE            7
 
+/* A1: the captured frame drawn twice, into TargetBuffer (pass 1: ClearColour, textures of unknown content pattern
+ * seed W64RJ_A1_SEED1) and Target2Buffer (pass 2: Clear2, seed W64RJ_A1_SEED2). A pixel the two passes agree on
+ * depends on nothing the job did not know; the miniport compares those with the image the frame presented. */
+#define W64RJ_A1_MAGIC          0x31413657u     /* "W6A1" */
+#define W64RJ_A1_DRAWS          64u
+#define W64RJ_A1_SEED1          0x05u
+#define W64RJ_A1_SEED2          0x12Au  /* bit 8: the colour inverted, so the two passes' patterns differ in every
+                                           channel of every pixel (no pixel that reads one can agree by chance) */
+
+/* W64RJ_A1DRAW.Flags */
+#define W64RJ_D_DRAWN           0x0001u /* in the stream */
+#define W64RJ_D_PATTERN         0x0002u /* reads a texture of unknown content (a pattern stands in) */
+#define W64RJ_D_MISSING         0x0004u /* reads a buffer of unknown content (zeroes stand in) */
+#define W64RJ_D_ZEROED          0x0008u /* reads a buffer created without data, parts of it never written */
+#define W64RJ_D_APPROX          0x0010u /* a translation that is not exact (anisotropy, mip levels) */
+#define W64RJ_D_CLEAR           0x0020u /* a clear of the target (the passes' clear colour) */
+#define W64RJ_D_WHY(f)          ((f) >> 8)      /* not drawn: W64RJ_W_* */
+#define W64RJ_W_TARGET          1u      /* draws into another target */
+#define W64RJ_W_DEPTH           2u      /* depth or stencil test */
+#define W64RJ_W_BLEND           3u      /* a blend the fixed function does not do (min/max, dual source, ...) */
+#define W64RJ_W_COMPILE         4u      /* a shader did not compile (or has no source) */
+#define W64RJ_W_TOPOLOGY        5u
+#define W64RJ_W_STAGE           6u      /* no vertex or pixel shader, or vertex shader textures */
+#define W64RJ_W_TLS             7u      /* the shaders need local storage */
+#define W64RJ_W_EMPTY           8u      /* nothing of it inside the target */
+#define W64RJ_W_ROOM            9u      /* the job had no room left */
+#define W64RJ_W_LAYOUT          10u     /* an input layout or format not handled */
+#define W64RJ_W_LATE_CLEAR      11u     /* a clear after draws */
+#define W64RJ_W_RASTER          12u     /* wireframe */
+
+typedef struct W64RJ_A1DRAW {
+    USHORT  Index;                      /* in the captured frame (draws and clears, from 0) */
+    USHORT  Flags;
+    USHORT  X0, Y0, X1, Y1;             /* what it may touch: scissor, viewport and target (X1, Y1 exclusive) */
+} W64RJ_A1DRAW;                         /* 0x0C */
+
+typedef struct W64RJ_A1INFO {
+    ULONG   Magic;                      /* W64RJ_A1_MAGIC */
+    ULONG   Size;                       /* bytes, Draw[] included */
+    ULONG   Target2Buffer;              /* pass 2's target (as TargetBuffer: width, height, stride) */
+    ULONG   Clear2;                     /* its empty tiles' pixel */
+    ULONG   Draws;                      /* entries in Draw[] */
+    ULONG   Drawn;                      /* of them in the stream (each pass) */
+    ULONG   FrameDraws;                 /* the captured frame's draws and clears (more than Draws: cut) */
+    ULONG   Format;                     /* the target's DXGI format */
+    ULONG   Snaps, SnapBytes, SnapsUnknown, Shadows;    /* the capture's */
+    ULONG   Reserved[4];
+    W64RJ_A1DRAW Draw[W64RJ_A1_DRAWS];
+} W64RJ_A1INFO;                         /* 0x40 + 0x300 */
+
 /* The texture stand-in (a texture whose content was not read): a checkerboard of 16-pixel squares over a gradient,
- * BGRA8 with alpha 0xFF (Seed varies the dark squares' blue). The host model computes the same. */
+ * BGRA8 with alpha 0xFF (Seed varies the dark squares' blue; Seed bit 8 inverts red, green and blue). The host model
+ * computes the same. */
 static __inline ULONG w64rj_pattern(ULONG X, ULONG Y, ULONG Width, ULONG Height, ULONG Seed)
 {
     ULONG R = Width > 1 ? X * 255u / (Width - 1) : 0, G = Height > 1 ? Y * 255u / (Height - 1) : 0;
     ULONG B = ((X >> 4) ^ (Y >> 4)) & 1 ? 0xC0u : (0x20u + (Seed & 0x3F));
 
-    return 0xFF000000u | R << 16 | G << 8 | B;
+    return (0xFF000000u | R << 16 | G << 8 | B) ^ ((Seed & 0x100u) ? 0x00FFFFFFu : 0u);
 }
 
 #endif

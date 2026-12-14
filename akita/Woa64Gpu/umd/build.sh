@@ -11,7 +11,9 @@
 #                        dwmcore's shaders (tests/shader_test.c, W64UMD_BLOBS, default /mnt/c/AkiWP/re/gpu/dxbc/blobs;
 #                        then W64UMD_EXTRA, report only, default .../blobs-d2d; a missing directory is skipped);
 #                        the replay job natively (tests/replay_test.c: A0 against Woa64GpuTest's proven draw words,
-#                        genxml round trips, the job checker, the picture model);
+#                        genxml round trips, the job checker, the picture model); step A1's job natively
+#                        (tests/replay_a1_test.c: blend/sampler/format translations, a synthetic frame and the
+#                        captured dwm frame W64UMD_FRAME, default /mnt/c/AkiWP/re/r152-umd1.bin, walked draw by draw);
 #                        the SDK header's tables against the sizes the DLL assumes (census.py --check), then the
 #                        DLL built and its exports and imports checked
 # `ak --target woa64 drivers Woa64GpuUmd` calls `build.sh OUT` and kit-signs the result.
@@ -76,7 +78,7 @@ if [ "$OUT" = test ]; then
     qemu-aarch64 "$B/observe_test" "$B/report.bin"
     python3 "$ROOT/census.py" --report "$B/report.bin" > "$B/report.txt" || { cat "$B/report.txt"; exit 1; }
     grep -E "^(draws|shaders:|captured)|shader 1 |pipeline 1:" "$B/report.txt"
-    grep -q "^captured frame after 4 presents: 1 events, 1 draws" "$B/report.txt" || { echo "FAIL report decode"; exit 1; }
+    grep -q "^captured frame after 5 presents: 1 events, 1 draws" "$B/report.txt" || { echo "FAIL report decode"; exit 1; }
     # the miniport's file around it (W64UMD_FILE: header, one process, an empty census, the report), decoded
     python3 - "$B/report.bin" "$B/file.bin" <<'PY'
 import struct, sys, zlib
@@ -97,6 +99,13 @@ PY
         "${GENXML[@]}" -o "$B/replay_test" "$ROOT/tests/replay_test.c" "$ROOT/replay.c" "$ROOT/shader.c" \
         -fuse-ld=lld "$B/cchost/libw64gpucc.a" -lm -lpthread
     ASAN_OPTIONS=detect_leaks=0 "$B/replay_test"
+    # step A1: the translations against D3D's rules, a synthetic frame and a captured dwm frame (W64UMD_FRAME, default
+    # the r152 census file; its state only) built into jobs and walked draw by draw against what they were given
+    clang -std=gnu11 -O1 -g -Wall -Werror -DHAVE_ENDIAN_H -fsanitize=address,undefined -I"$ROOT" -I"$CC_ROOT" \
+        "${GENXML[@]}" -o "$B/replay_a1_test" "$ROOT/tests/replay_a1_test.c" "$ROOT/replay.c" "$ROOT/shader.c" \
+        -fuse-ld=lld "$B/cchost/libw64gpucc.a" -lm -lpthread
+    ASAN_OPTIONS=detect_leaks=0 "$B/replay_a1_test" "${W64UMD_FRAME:-/mnt/c/AkiWP/re/r152-umd1.bin}" \
+        "${W64UMD_BLOBS:-/mnt/c/AkiWP/re/gpu/dxbc/blobs}"
     "$B/shader_test" "${W64UMD_EXTRA:-/mnt/c/AkiWP/re/gpu/dxbc/blobs-d2d}" --report-only
     python3 "$ROOT/census.py" --check
     dll "$B"

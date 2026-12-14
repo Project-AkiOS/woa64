@@ -50,6 +50,19 @@ static void Lock(void) { pthread_mutex_lock(&gMutex); }
 static void Unlock(void) { pthread_mutex_unlock(&gMutex); }
 static void Send(const W64U_DEVREC *Dev, W64UMD_CENSUS *C) { gSends++; gSentDev = *Dev; gSent = *C; }
 
+/* the after-call observer (stage 3): asked for every device slot while gAfterOn */
+static int gAfterOn, gAfters;
+static ULONG gAfterSlot;
+static ULONG64 gAfterArgs[8], gAfterRet;
+static int WantsAfter(ULONG Slot) { return gAfterOn && Slot < W64U_OBS_DXGI; }
+static void After(ULONG Slot, const ULONG64 *Args, ULONG64 Ret)
+{
+    gAfters++;
+    gAfterSlot = Slot;
+    memcpy(gAfterArgs, Args, sizeof(gAfterArgs));
+    gAfterRet = Ret;
+}
+
 static int InThunks(void *p) { return (char *)p >= w64u_thunks && (char *)p < w64u_thunks_end; }
 
 /* call Table[s] with recognisable arguments; check they all arrived at Expect and the result came back */
@@ -108,7 +121,7 @@ static void *Hammer(void *Arg)
 
 int main(void)
 {
-    static const W64U_PLATFORM P = { Ticks, Lock, Unlock, Send };
+    static const W64U_PLATFORM P = { Ticks, Lock, Unlock, Send, NULL, NULL, WantsAfter, After };
     void *A[DEV_SLOTS], *Orig[DEV_SLOTS], *B[DEV_SLOTS], *C[DEV_SLOTS], *D[DEV_SLOTS];
     void *X[W64U_DXGI_WRAP], *XOrig[W64U_DXGI_WRAP];
     struct { void *hDevice; ULONG64 Rest[4]; } PresentArg = { NULL, { 0 } };
@@ -233,7 +246,40 @@ int main(void)
     CallOne(A, 20, 20, (ULONG64)(uintptr_t)gDevB);
     CHECK(gSends == (int)i, "census for a destroyed device");
 
-    /* 8. adapter notes */
+    /* 8. a call observed after it too (the Maps): register arguments and the result pass both ways, the observer
+       sees the arguments and the result; the thunk frame stays (stack arguments are not passed: such slots have
+       none) */
+    gAfterOn = 1;
+    for (s = 8; s < 12; s++) {
+        ULONG64 a[8], r;
+        double d[8];
+        int k;
+        if (A[s] == NULL) {
+            continue;
+        }
+        for (k = 0; k < 8; k++) {
+            a[k] = 0x2222222200000000ULL * (ULONG64)(k + 1) + s;
+            d[k] = 2.5 * (k + 1) + s;
+        }
+        a[0] = (ULONG64)(uintptr_t)gDevA;
+        memset(&gRec, 0, sizeof(gRec));
+        i = gAfters;
+        r = ((FN)A[s])(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
+                       0, 0);
+        CHECK(gRec.Id == (int)s && memcmp(gRec.A, a, sizeof(a)) == 0 && memcmp(gRec.D, d, sizeof(d)) == 0,
+              "after-slot %u: arguments", s);
+        CHECK(r == 0xF00D000000000000ULL + ((ULONG64)s << 32) + (a[1] ^ gRec.A[9]), "after-slot %u: result %llx", s,
+              (unsigned long long)r);
+        CHECK(gAfters == (int)i + 1 && gAfterSlot == W64U_OBS_DEVICE + s && memcmp(gAfterArgs, a, sizeof(a)) == 0 &&
+              gAfterRet == r, "after-slot %u: observer %d slot %u ret %llx", s, gAfters - (int)i, gAfterSlot,
+              (unsigned long long)gAfterRet);
+    }
+    gAfterOn = 0;
+    i = gAfters;
+    CallOne(A, 8, 8, (ULONG64)(uintptr_t)gDevA);
+    CHECK(gAfters == (int)i, "after-observer called when not asked for");
+
+    /* 9. adapter notes */
     {
         ULONG64 V[3] = { 0x000B002300050000ULL, 0x000B002200020000ULL, 0x000B002000090000ULL };
         w64u_note_versions(V, 3);

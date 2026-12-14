@@ -10,7 +10,11 @@
  *  2. replay state: a scripted sequence of state setters and draws, the state checked at each draw against what
  *     the script set, the captured frame checked event by event, the report written for census.py;
  *  3. the compile thread: queued, compiled, a thread that ends (its stack spent) replaced, the budget kept;
- *  4. a report cut to a small buffer stays well-formed.
+ *  4. a report cut to a small buffer stays well-formed;
+ *  5. the replay's capture (step A1): shadows of what the process gives the rasterizer (initial data, a Map seen
+ *     after it returns and copied at its Unmap, UpdateSubresourceUP whole and in a box, CopyRegion with its box on
+ *     the stack, Copy), the frame after the arming one captured draw by draw with a snapshot per resource version,
+ *     the compiled shaders' sources kept for the build, the miniport told which frame it was.
  */
 #define _GNU_SOURCE
 #include <pthread.h>
@@ -22,6 +26,7 @@
 #include <unistd.h>
 
 #include "w64umd.h"
+#include "w64cap.h"
 
 #define IFACE       0x000B0023u
 #define DEV_SLOTS   174u
@@ -39,6 +44,25 @@ static ULONG64 Fake(ULONG64 a0, ULONG64 a1, ULONG64 a2, ULONG64 a3, ULONG64 a4, 
 }
 
 static void *gTable[DEV_SLOTS], *gDxgi[W64U_DXGI_WRAP];
+
+/* the rasterizer's Map: hands out gMapMem (rows of 1024 bytes) */
+static UCHAR gMapMem[4096 * 4];
+static int gMaps;
+static UCHAR Pix[32 * 16 * 4];          /* the texture box UpdateSubresourceUP writes */
+
+static ULONG64 FakeMap(ULONG64 a0, ULONG64 a1, ULONG64 a2, ULONG64 a3, ULONG64 a4, ULONG64 a5, ULONG64 a6, ULONG64 a7)
+{
+    W64D_MAPPED *m = (W64D_MAPPED *)(uintptr_t)a5;
+
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a6; (void)a7;
+    m->pData = gMapMem;
+    m->RowPitch = 1024;
+    m->DepthPitch = 0;
+    gMaps++;
+    return 0;
+}
+
+typedef ULONG64 (*FN9)(ULONG64, ULONG64, ULONG64, ULONG64, ULONG64, ULONG64, ULONG64, ULONG64, ULONG64);
 
 #define CALL(slot, ...) ((FN)gTable[slot])(__VA_ARGS__)
 #define CALL8(slot, a0, a1, a2, a3, a4, a5, a6, a7) ((FN)gTable[slot])((ULONG64)(uintptr_t)(a0), (ULONG64)(uintptr_t)(a1), \
@@ -66,7 +90,8 @@ static void SendReport(const W64U_DEVREC *Dev)
     gReports++;
 }
 
-static const W64U_PLATFORM gPlatform = { Ticks, Lock, Unlock, Send, w64u_observe, SendReport };
+static const W64U_PLATFORM gPlatform = { Ticks, Lock, Unlock, Send, w64u_observe, SendReport, w64u_wants_after,
+                                         w64u_observe_after };
 
 static sem_t gWake;
 static int gCompiles, gStops, gThreads;
@@ -251,12 +276,61 @@ static ULONG64 UptimeMs(void)
     return gUptime;
 }
 
-static ULONG Build(void *Out, ULONG Size, ULONG *Why)
+/* what the build saw of the capture (it is freed after the build) */
+static struct {
+    ULONG Draws, Snaps, Frame, NShader, Shaders, NBlend, NLayout, Kind[4], Vb[4], Cb[4], Srv[4], Ib[4];
+    W64C_SNAP Snap[16];
+    UCHAR Data[16][64];
+    UCHAR Row[16][16];
+    W64C_DRAW D1;
+} gSeen;
+static ULONG gMarkFrame = 0xFFFFFFFF;
+static int gMarks;
+
+static ULONG Build(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
 {
+    ULONG i;
+
     __atomic_add_fetch(&gBuilds, 1, __ATOMIC_RELAXED);
+    gSeen.Draws = Cap->Draws;
+    gSeen.Snaps = Cap->Snaps;
+    gSeen.Frame = Cap->Frame;
+    gSeen.NShader = Cap->NShader;
+    gSeen.NBlend = Cap->NBlend;
+    gSeen.NLayout = Cap->NLayout;
+    for (i = 0; i < Cap->NShader; i++) {
+        gSeen.Shaders += Cap->Shader[i] != NULL;
+    }
+    for (i = 0; i < Cap->Draws && i < 4; i++) {
+        gSeen.Kind[i] = Cap->Draw[i].Kind;
+        gSeen.Vb[i] = Cap->Draw[i].Vb[0].Snap;
+        gSeen.Ib[i] = Cap->Draw[i].Ib;
+        gSeen.Cb[i] = Cap->Draw[i].Cb[0][0].Snap;
+        gSeen.Srv[i] = Cap->Draw[i].Srv[1][0].Snap;
+    }
+    if (Cap->Draws > 1) {
+        gSeen.D1 = Cap->Draw[1];
+    }
+    for (i = 0; i < Cap->Snaps && i < 16; i++) {
+        gSeen.Snap[i] = Cap->Snap[i];
+        gSeen.Snap[i].Data = NULL;
+        if (Cap->Snap[i].Data != NULL) {
+            memcpy(gSeen.Data[i], Cap->Snap[i].Data, Cap->Snap[i].Bytes < 64 ? Cap->Snap[i].Bytes : 64);
+            if (Cap->Snap[i].Dim == 3 && Cap->Snap[i].H > 10) {
+                memcpy(gSeen.Row[i], Cap->Snap[i].Data + 10 * Cap->Snap[i].Pitch + 16 * 4, 16);
+            }
+        }
+    }
     *Why = 0;
     memset(Out, 0xA5, 5000);
     return Size >= 5000 ? 5000 : 0;
+}
+
+static void Mark(void *hDevice, ULONG Frame)
+{
+    (void)hDevice;
+    gMarkFrame = Frame;
+    gMarks++;
 }
 
 int main(int argc, char **argv)
@@ -282,10 +356,13 @@ int main(int argc, char **argv)
     O.UptimeMs = UptimeMs;
     O.Build = Build;
     O.ReplayAfterMs = 1000;
+    O.Mark = Mark;
     w64u_observe_init(&O);
     for (i = 0; i < DEV_SLOTS; i++) {
         gTable[i] = (void *)Fake;
     }
+    gTable[W64D_DYN_IA_MAP_DISCARD] = (void *)FakeMap;
+    gTable[W64D_DYN_CB_MAP_DISCARD] = (void *)FakeMap;
     for (i = 0; i < W64U_DXGI_WRAP; i++) {
         gDxgi[i] = (void *)Fake;
     }
@@ -325,7 +402,7 @@ int main(int argc, char **argv)
         ULONG PsCode2[6] = { 0x00000040, 6, 7, 8, 9, 11 }, BadCode[0x99] = { 0x00000040, 0x99 };
         ULONG CsCode[4] = { 0x00050050, 4, 0, 0 };
         char hRt[8], hVb[8], hIb[8], hCb[8], hTex[8], hRtv[8], hSrv[8], hLay[8], hBlend[8], hDepth[8], hRaster[8];
-        char hSmp[8], hVs[8], hPs[8], hPs2[8], hPsDup[8], hBad[8], hCs[8];
+        char hSmp[8], hVs[8], hPs[8], hPs2[8], hPsDup[8], hBad[8], hCs[8], hTex2[8], hTex3[8], hSrv2[8], hSrv3[8];
         void *Rtvs[1] = { hRtv }, *Vbs[1] = { hVb }, *Cbs[1] = { hCb }, *Srvs[1] = { hSrv }, *Smps[1] = { hSmp };
         ULONG Stride = 20, Offset = 0, First = 0, Num = 16;
         float Factor[4] = { 0, 0, 0, 0 }, Color[4] = { 0, 0, 0, 1 };
@@ -365,6 +442,13 @@ int main(int argc, char **argv)
         C(W64D_CREATE_RESOURCE, gDevA, &Tex, hTex, 0);
         C(W64D_CREATE_RTV, gDevA, &RtvA, hRtv, 0);
         C(W64D_CREATE_SRV, gDevA, &SrvA, hSrv, 0);
+        C(W64D_CREATE_RESOURCE, gDevA, &Tex, hTex2, 0);
+        C(W64D_CREATE_RESOURCE, gDevA, &Tex, hTex3, 0);
+        SrvA.hDrvResource = hTex2;
+        C(W64D_CREATE_SRV, gDevA, &SrvA, hSrv2, 0);
+        SrvA.hDrvResource = hTex3;
+        C(W64D_CREATE_SRV, gDevA, &SrvA, hSrv3, 0);
+        SrvA.hDrvResource = hTex;
         C(W64D_CREATE_LAYOUT, gDevA, &Lay, hLay, 0);
         C(W64D_CREATE_BLEND, gDevA, &Bd, hBlend, 0);
         C(W64D_CREATE_DEPTH, gDevA, &Dd, hDepth, 0);
@@ -471,8 +555,93 @@ int main(int argc, char **argv)
         CHECK(w64u_replay_state() == W64U_RP_OFF, "replay armed by another device");
         C(W64D_DRAW, gDevA, 3, 0, 0);
         ((FN)gDxgi[W64D_DXGI_PRESENT])((ULONG64)(uintptr_t)&Present, 0, 0, 0, 0, 0, 0, 0);
+        CHECK(w64u_replay_state() == W64U_RP_CAPTURING && gBuilds == 0 && gMarks == 0, "capturing: state %u",
+              w64u_replay_state());
+
+        /* 5: the captured frame. The vertex buffer written through a Map (seen after it returns, copied at the
+           Unmap), the constant buffer by UpdateSubresourceUP, the texture in a box, a second texture by CopyRegion
+           from it (the box on the stack) and by Copy; two draws, the vertex buffer rewritten between them */
+        {
+            W64D_MAPPED Mp;
+            W64D_BOX Box = { 16, 8, 0, 48, 24, 1 }, Src = { 16, 8, 0, 32, 16, 1 };
+            UCHAR Upd[4096];
+            CHECK(w64u_wants_after(W64D_DYN_IA_MAP_DISCARD) && !w64u_wants_after(W64D_DRAW), "maps observed after");
+            for (i = 0; i < sizeof(gMapMem); i++) {
+                gMapMem[i] = (UCHAR)(i * 3 + 1);
+            }
+            memset(&Mp, 0, sizeof(Mp));
+            CALL8(W64D_DYN_IA_MAP_DISCARD, gDevA, hVb, 0, 4, 0, &Mp, 0, 0);
+            CHECK(Mp.pData == gMapMem && gMaps == 1, "the map's result");
+            gMapMem[0] = 0x77;                              /* written by the process after the Map */
+            C(W64D_DYN_IA_UNMAP, gDevA, hVb, 0, 0);
+            for (i = 0; i < sizeof(Upd); i++) {
+                Upd[i] = (UCHAR)(255 - i);
+            }
+            CALL8(W64D_UPDATE_UP, gDevA, hCb, 0, NULL, Upd, 0, 0, 0);
+            for (i = 0; i < sizeof(Pix); i++) {
+                Pix[i] = (UCHAR)(i + 9);
+            }
+            CALL8(W64D_UPDATE_UP, gDevA, hTex, 0, &Box, Pix, 32 * 4, 0, 0);
+            /* CopyRegion (hDevice, hDst, DstSub, DstX, DstY, DstZ, hSrc, SrcSub, pSrcBox): Tex (16..32, 8..16) to
+               Tex2 at (0, 2) */
+            ((FN9)gTable[W64D_COPY_REGION])((ULONG64)(uintptr_t)gDevA, (ULONG64)(uintptr_t)hTex2, 0, 0, 2, 0,
+                                            (ULONG64)(uintptr_t)hTex, 0, (ULONG64)(uintptr_t)&Src);
+            C(W64D_PS_SET_SRV, gDevA, 0, 1, (void *[]){ hSrv2 });
+            C(W64D_DRAW_INDEXED, gDevA, 6, 0, 0);
+            /* the vertex buffer again (new content), a whole copy into the third texture, the second draw */
+            gMapMem[1] = 0x88;
+            CALL8(W64D_DYN_IA_MAP_DISCARD, gDevA, hVb, 0, 4, 0, &Mp, 0, 0);
+            C(W64D_DYN_IA_UNMAP, gDevA, hVb, 0, 0);
+            C(W64D_COPY, gDevA, hTex3, hTex, 0);
+            C(W64D_PS_SET_SRV, gDevA, 0, 1, (void *[]){ hSrv3 });
+            C(W64D_DRAW_INDEXED, gDevA, 3, 3, 0);
+            CHECK(w64u_replay_state() == W64U_RP_CAPTURING, "still capturing before the present");
+            ((FN)gDxgi[W64D_DXGI_PRESENT])((ULONG64)(uintptr_t)&Present, 0, 0, 0, 0, 0, 0, 0);
+            CHECK(gMarks == 1 && gMarkFrame == 4, "mark: %d, frame %u", gMarks, gMarkFrame);
+            CHECK(!w64u_wants_after(W64D_DYN_IA_MAP_DISCARD), "shadows off after the capture");
+        }
         for (i = 0; i < 2000 && w64u_replay_state() != W64U_RP_READY; i++) {
             usleep(1000);
+        }
+        {
+            /* snapshots in the order the draws took them: draw 0: vb, ib, cb, (vs) tex2; draw 1: vb (new), tex3 */
+            ULONG v0 = gSeen.Vb[0], v1 = gSeen.Vb[1], ib = gSeen.Ib[0], cb = gSeen.Cb[0], t2 = gSeen.Srv[0],
+                  t3 = gSeen.Srv[1];
+            CHECK(gSeen.Draws == 2 && gSeen.Frame == 4 && gSeen.Kind[0] == W64UMD_E_DRAW_INDEXED &&
+                  gSeen.Kind[1] == W64UMD_E_DRAW_INDEXED, "capture: %u draws, frame %u", gSeen.Draws, gSeen.Frame);
+            CHECK(v0 < 16 && v1 < 16 && ib < 16 && cb < 16 && t2 < 16 && t3 < 16 && v0 != v1 && gSeen.Ib[1] == ib &&
+                  gSeen.Cb[1] == cb, "capture: snapshots %u %u %u %u %u %u", v0, v1, ib, cb, t2, t3);
+            if (v0 < 16 && v1 < 16 && ib < 16 && cb < 16 && t2 < 16 && t3 < 16) {
+                const W64C_SNAP *s;
+                s = &gSeen.Snap[v0];
+                CHECK(s->Status == W64C_S_EXACT && s->Bytes == 4096 && s->Dim == 1 && gSeen.Data[v0][0] == 0x77 &&
+                      gSeen.Data[v0][1] == 4 && gSeen.Data[v0][2] == 7, "vb snapshot 1: status %u bytes %u %02x %02x",
+                      s->Status, s->Bytes, gSeen.Data[v0][0], gSeen.Data[v0][1]);
+                CHECK(gSeen.Snap[v1].Id == s->Id && gSeen.Snap[v1].Version > s->Version && gSeen.Data[v1][1] == 0x88,
+                      "vb snapshot 2");
+                CHECK(gSeen.Snap[ib].Status == W64C_S_ZEROED && gSeen.Data[ib][5] == 0, "ib: never written: zeroes");
+                CHECK(gSeen.Snap[cb].Status == W64C_S_EXACT && gSeen.Data[cb][0] == 255 && gSeen.Data[cb][63] == 192,
+                      "cb snapshot: UpdateSubresourceUP");
+                /* tex2: zeroes but rows 2..10, bytes 0..64 of each: texels (16..32, 8..16) of the box written into
+                   tex at (16, 8): Pix rows 0..8, bytes 0..64 */
+                s = &gSeen.Snap[t2];
+                CHECK(s->Status == W64C_S_ZEROED && s->Dim == 3 && s->W == 256 && s->Pitch == 1024 &&
+                      gSeen.Row[t2][0] == 0, "tex2: %u %u %u %u", s->Status, s->Dim, s->W, s->Pitch);
+                s = &gSeen.Snap[t3];
+                /* tex3 = tex: row 10, texels 16..20 = the box's row 2, texels 0..4 */
+                CHECK(s->Status == W64C_S_ZEROED && memcmp(gSeen.Row[t3], Pix + 2 * 32 * 4, 16) == 0,
+                      "tex3: Copy of tex (row 10: %02x, want %02x)", gSeen.Row[t3][0], Pix[2 * 32 * 4]);
+                /* the target: the GPU writes it, no shadow */
+                CHECK(gSeen.D1.RtId == Id[0] && gSeen.D1.RtFormat == 87 && gSeen.D1.RtW == 1280 &&
+                      gSeen.D1.Vb[0].A == 20 && gSeen.D1.IbFormat == 57 && gSeen.D1.IbOffset == 64 &&
+                      gSeen.D1.B == 3 && gSeen.D1.Vs != 0 && gSeen.D1.Ps != 0 && gSeen.D1.Layout != 0 &&
+                      gSeen.D1.Blend != 0 && gSeen.D1.Smp[1][0] != 0 && gSeen.D1.Vp[0].Width == 1280 &&
+                      gSeen.D1.Sc[0].bottom == 720 && gSeen.D1.Srv[1][0].Format == 28, "draw 2 state");
+            }
+            CHECK(gSeen.NShader >= 3 && gSeen.Shaders >= 3 && gSeen.NBlend >= 1 && gSeen.NLayout >= 1,
+                  "capture: %u shaders, %u sources kept", gSeen.NShader, gSeen.Shaders);
+            printf("capture: %u draws, %u snapshots, %u shader sources, frame %u marked\n", gSeen.Draws, gSeen.Snaps,
+                   gSeen.Shaders, gMarkFrame);
         }
         {
             ULONG Bytes = 0, Why = 1;
@@ -488,17 +657,18 @@ int main(int argc, char **argv)
         C(W64D_DRAW, gDevA, 3, 0, 0);
         ((FN)gDxgi[W64D_DXGI_PRESENT])((ULONG64)(uintptr_t)&Present, 0, 0, 0, 0, 0, 0, 0);
         usleep(20000);
-        CHECK(gBuilds == 1 && w64u_replay_state() == W64U_RP_SENT, "replay built %d times", gBuilds);
-        printf("replay: armed by the first captured frame after the time, built once, sent once\n");
+        CHECK(gBuilds == 1 && gMarks == 1 && w64u_replay_state() == W64U_RP_SENT, "replay built %d times", gBuilds);
+        printf("replay: armed by the first captured frame after the time, the next frame captured, built once, sent "
+               "once\n");
         n = w64u_report(Report, sizeof(Report));
         Fr = FindSection(Report, W64UMD_S_FRAME, &i);
-        CHECK(Fr != NULL && Fr->Events == 1 && Fr->Draws == 1 && Fr->Number == 4, "frame 4: %u",
+        CHECK(Fr != NULL && Fr->Events == 1 && Fr->Draws == 1 && Fr->Number == 5, "frame 5: %u",
               Fr != NULL ? Fr->Number : 0);
         /* a present without draws keeps it */
         ((FN)gDxgi[W64D_DXGI_PRESENT])((ULONG64)(uintptr_t)&Present, 0, 0, 0, 0, 0, 0, 0);
         n = w64u_report(Report, sizeof(Report));
         Fr = FindSection(Report, W64UMD_S_FRAME, &i);
-        CHECK(Fr != NULL && Fr->Number == 4, "empty frame kept the capture");
+        CHECK(Fr != NULL && Fr->Number == 5, "empty frame kept the capture");
 
         /* 3: the compile thread (4 shaders queued: vs, ps, ps2, the bad one; the duplicate and cs not) */
         for (i = 0; i < 2000 && __atomic_load_n(&gCompiles, __ATOMIC_RELAXED) < 4; i++) {
@@ -515,13 +685,14 @@ int main(int argc, char **argv)
                   "compile summary %u %u %u %u %u %u", Sum->ShadersCreated, Sum->ShadersDistinct, Sum->CompiledOk,
                   Sum->CompileFailed, Sum->CompileSkipped, Sum->CompilePending);
             CHECK(Sh[0].Stage == 1 && Sh[0].Status == 0 && Sh[0].Tokens == 8 && Sh[0].OutBytes == 32 &&
-                  Sh[0].DxbcInstructions == 2 * 16 + 2 && Sh[0].Draws == 5 && Sh[0].Binds == 1, "vs record");
+                  Sh[0].DxbcInstructions == 2 * 16 + 2 && Sh[0].Draws == 7 && Sh[0].Binds == 1, "vs record");
             CHECK(Sh[1].Stage == 0 && Sh[1].Created == 2 && Sh[1].Draws == 1 && Sh[1].DxbcInstructions == 2 * 16 + 1,
                   "ps record");
             CHECK(Sh[3].Status == W64UMD_C_EXCEPTION && Sh[3].Detail == 0xC00000FD, "bad shader record");
             CHECK(Sh[4].Stage == 5 && Sh[4].Status == W64UMD_C_STAGE, "cs record");
-            CHECK(Sum->Draws == 7 && Sum->DrawsIndexed == 2 && Sum->Devices == 2 && Sum->Frames == 6 &&
-                  Sum->FramesWithDraws == 4 && Sum->UnknownHandles == 0, "draw summary");
+            CHECK(Sum->Draws == 9 && Sum->DrawsIndexed == 4 && Sum->Devices == 2 && Sum->Frames == 7 &&
+                  Sum->FramesWithDraws == 5 && Sum->UnknownHandles == 0, "draw summary %u %u %u %u %u", Sum->Draws,
+                  Sum->DrawsIndexed, Sum->Frames, Sum->FramesWithDraws, Sum->UnknownHandles);
             CHECK(Sum->MaxBound[W64UMD_B_VB] == 1 && Sum->MaxBound[W64UMD_B_PS_SRV] == 1 &&
                   Sum->MaxBound[W64UMD_B_RTV] == 1 && Sum->MaxBound[W64UMD_B_VIEWPORTS] == 1, "bound maxima");
         }

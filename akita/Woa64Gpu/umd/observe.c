@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include "w64umd.h"
+#include "w64cap.h"
 
 void w64u_lock(void);
 void w64u_unlock(void);
@@ -63,8 +64,8 @@ typedef struct OBJ {
 typedef struct VBS { ULONG Id, Stride, Offset; } VBS;
 typedef struct CBS { ULONG Id, First, Num; } CBS;
 
-/* a bound object with what draws need of it */
-typedef struct BOUND { ULONG Id; USHORT Cls, Format; USHORT W, Hgt; UCHAR Samples, Pad[3]; } BOUND;
+/* a bound object with what draws need of it (Res: a view's resource) */
+typedef struct BOUND { ULONG Id; USHORT Cls, Format; USHORT W, Hgt; UCHAR Samples, Pad[3]; ULONG Res; } BOUND;
 
 typedef struct STATE {
     BOUND   Vs, Ps, Gs, Hs, Ds, Cs, Layout, Blend, Depth, Raster;
@@ -151,6 +152,39 @@ static ULONG            gCompileUsTotal, gCompileUsMax;
 static ULONG            gRp, gRpWhy, gRpBytes, gRpTold;
 static void            *gRpJob;
 
+/* stage 3 step A1: shadows of what the process gives the rasterizer (resource content), kept while a replay may still
+   be captured, and the captured frame (w64cap.h) */
+typedef struct SHADOW {
+    UCHAR  *Data;
+    ULONG   Bytes, Pitch, W, H, Version;
+    UCHAR   Status, Dim;
+    USHORT  Format;
+    ULONG   Bind;
+} SHADOW;
+
+typedef struct PENDING_MAP {
+    const void *H;                      /* the resource (NULL: free) */
+    ULONG   Sub;
+    UCHAR  *Data;
+    ULONG   RowPitch;
+} PENDING_MAP;
+
+#define SHADOW_BUFFER_MOST  0x400000u
+#define SHADOW_TEXTURE_MOST 0x800000u
+#define SHADOW_ALL_MOST     0x3000000u  /* 48 MiB */
+#define SNAP_ALL_MOST       0x1800000u  /* 24 MiB */
+#define MAX_PENDING_MAPS    16u
+
+static SHADOW          *gShadow[MAX_OBJ];       /* by object index */
+static int              gShadowOn, gRetain;
+static ULONG            gShadowBytes, gShadowCount, gShadowRefused, gShadowLost;
+static PENDING_MAP      gMapped[MAX_PENDING_MAPS];
+static W64U_JOB        *gShSrc[MAX_SHADERS];    /* each compiled shader's source, kept for the replay's pair compile */
+static W64U_CAPTURE    *gCapt;                  /* the frame being captured / built from */
+static void            *gCaptDev;
+
+static void CaptureFree(void);
+
 /* -------------------------------------------------------------------------------------------------------------- */
 
 void w64u_observe_init(const W64U_OBS_PLATFORM *Platform)
@@ -164,6 +198,8 @@ void w64u_observe_init(const W64U_OBS_PLATFORM *Platform)
     }
     gFreeHead = 0;
     gOn = 1;
+    gShadowOn = gO.Build != NULL && gO.Alloc != NULL && gO.Free != NULL;
+    gRetain = gShadowOn;
     w64u_unlock();
 }
 
@@ -247,6 +283,19 @@ static void Rebuild(void)
 
 static void Release(OBJ *o);
 
+static void ShadowFree(ULONG i)
+{
+    SHADOW *s = gShadow[i];
+
+    if (s != NULL) {
+        gShadowBytes -= s->Bytes;
+        gShadowCount--;
+        gO.Free(s->Data);
+        gO.Free(s);
+        gShadow[i] = NULL;
+    }
+}
+
 /* a new object for handle h (an object the handle still had is released first: its destroy went unseen) */
 static OBJ *Insert(const void *h, UCHAR Kind)
 {
@@ -294,6 +343,7 @@ static void Release(OBJ *o)
         if (o->Cls != NO_CLASS && gRes[o->Cls].Live > 0) {
             gRes[o->Cls].Live--;
         }
+        ShadowFree(i);
         break;
     case K_SRV: case K_RTV: case K_DSV: case K_UAV:
         if (o->Cls != NO_CLASS && gView[o->Cls].Live > 0) {
@@ -374,8 +424,21 @@ static BOUND Bind(const void *h)
         b.W = o->W;
         b.Hgt = o->Hgt;
         b.Samples = o->Samples;
+        b.Res = o->Kind >= K_SRV && o->Kind <= K_UAV ? o->Info : 0;
     }
     return b;
+}
+
+static OBJ *ObjById(ULONG Id)
+{
+    ULONG i;
+
+    for (i = 0; Id != 0 && i < MAX_OBJ; i++) {
+        if (gObj[i].H != NULL && gObj[i].Id == Id) {
+            return &gObj[i];
+        }
+    }
+    return NULL;
 }
 
 /* -------------------------------------------------------------------------------------------------------------- */
@@ -407,6 +470,275 @@ static USHORT Clamp16(ULONG v)
 static UCHAR Clamp8(ULONG v)
 {
     return v > 0xFF ? 0xFF : (UCHAR)v;
+}
+
+/* -------------------------------------------------------------------------------------------------------------- */
+/* shadows (stage 3 step A1): resource content as the process handed it to the rasterizer                          */
+
+/* bind flags of resources the GPU writes (stream output, render target, depth stencil, unordered access) */
+#define BIND_GPU_WRITES 0xF0u
+
+static void ShadowCreate(ULONG i, const W64D_CREATERESOURCE *a, ULONG W, ULONG H)
+{
+    const W64D_SUBRESOURCE_UP *Init = (const W64D_SUBRESOURCE_UP *)a->pInitialDataUP;
+    SHADOW *s;
+    ULONG Bpp, Pitch, Bytes, y;
+
+    if (!gShadowOn || (a->BindFlags & BIND_GPU_WRITES) || a->SampleCount > 1 ||
+        a->ArraySize > 1 || W == 0) {
+        return;
+    }
+    if (a->ResourceDimension == 1) {
+        Bpp = 1;
+        H = 1;
+        Pitch = W;
+        if (W > SHADOW_BUFFER_MOST) {
+            gShadowRefused++;
+            return;
+        }
+    } else if (a->ResourceDimension == 3 && a->MipLevels <= 1) {
+        Bpp = w64c_format_bytes(a->Format);
+        if (Bpp == 0 || H == 0 || (ULONG64)W * H * Bpp > SHADOW_TEXTURE_MOST) {
+            gShadowRefused++;
+            return;
+        }
+        Pitch = W * Bpp;
+    } else {
+        return;
+    }
+    Bytes = Pitch * H;
+    if (gShadowBytes + Bytes > SHADOW_ALL_MOST) {
+        gShadowRefused++;
+        return;
+    }
+    s = (SHADOW *)gO.Alloc(sizeof(*s));
+    if (s == NULL) {
+        return;
+    }
+    s->Data = (UCHAR *)gO.Alloc(Bytes);
+    if (s->Data == NULL) {
+        gO.Free(s);
+        gShadowRefused++;
+        return;
+    }
+    s->Bytes = Bytes;
+    s->Pitch = Pitch;
+    s->W = W;
+    s->H = H;
+    s->Dim = (UCHAR)a->ResourceDimension;
+    s->Format = Clamp16(a->Format);
+    s->Bind = a->BindFlags;
+    s->Status = W64C_S_ZEROED;
+    if (Init != NULL && Init[0].pSysMem != NULL) {
+        for (y = 0; y < H; y++) {
+            memcpy(s->Data + (size_t)y * Pitch, (const UCHAR *)Init[0].pSysMem + (size_t)y * Init[0].SysMemPitch, Pitch);
+        }
+        s->Status = W64C_S_EXACT;
+    }
+    gShadow[i] = s;
+    gShadowBytes += Bytes;
+    gShadowCount++;
+}
+
+static SHADOW *ShadowOf(const void *h)
+{
+    OBJ *o = Find(h);
+
+    return o != NULL && o->Kind == K_RES ? gShadow[o - gObj] : NULL;
+}
+
+/* rows [Y0, Y1) and bytes [X0, X1) of each (bytes of the shadow's rows) := Src, rows SrcPitch apart */
+static void ShadowWrite(SHADOW *s, ULONG X0, ULONG X1, ULONG Y0, ULONG Y1, const UCHAR *Src, ULONG SrcPitch)
+{
+    ULONG y;
+
+    if (X1 > s->Pitch) {
+        X1 = s->Pitch;
+    }
+    if (Y1 > s->H) {
+        Y1 = s->H;
+    }
+    for (y = Y0; y < Y1 && X0 < X1; y++) {
+        memcpy(s->Data + (size_t)y * s->Pitch + X0, Src + (size_t)(y - Y0) * SrcPitch, X1 - X0);
+    }
+    if (X0 == 0 && X1 == s->Pitch && Y0 == 0 && Y1 == s->H) {
+        s->Status = W64C_S_EXACT;
+    }
+    s->Version++;
+}
+
+/* the box of a write, in shadow bytes and rows; 0: nothing to write */
+static int ShadowBox(const SHADOW *s, const W64D_BOX *b, ULONG *X0, ULONG *X1, ULONG *Y0, ULONG *Y1)
+{
+    ULONG Bpp = s->Dim == 1 ? 1 : s->Pitch / s->W;
+
+    if (b == NULL) {
+        *X0 = 0;
+        *X1 = s->Pitch;
+        *Y0 = 0;
+        *Y1 = s->H;
+    } else {
+        if (b->right <= b->left || (s->Dim != 1 && b->bottom <= b->top)) {
+            return 0;
+        }
+        *X0 = b->left * Bpp;
+        *X1 = b->right * Bpp;
+        *Y0 = s->Dim == 1 ? 0 : b->top;
+        *Y1 = s->Dim == 1 ? 1 : b->bottom;
+    }
+    return *X0 < s->Pitch && *Y0 < s->H;
+}
+
+/* UpdateSubresourceUP (hDevice, hDst, DstSub, pDstBox, pSysMem, RowPitch, DepthPitch) */
+static void ShadowUpdate(const ULONG64 *Args)
+{
+    SHADOW *s = ShadowOf((const void *)(uintptr_t)Args[1]);
+    const UCHAR *Src = (const UCHAR *)(uintptr_t)Args[4];
+    ULONG X0, X1, Y0, Y1;
+
+    if (s == NULL || (ULONG)Args[2] != 0 || Src == NULL) {
+        return;
+    }
+    if (ShadowBox(s, (const W64D_BOX *)(uintptr_t)Args[3], &X0, &X1, &Y0, &Y1)) {
+        ShadowWrite(s, X0, X1, Y0, Y1, Src, s->Dim == 1 ? 0 : (ULONG)Args[5]);
+    }
+}
+
+/* CopyRegion (hDevice, hDst, DstSub, DstX, DstY, DstZ, hSrc, SrcSub, pSrcBox): the source box is the ninth argument,
+   on the caller's stack. Copy (hDevice, hDst, hSrc): everything */
+static void ShadowCopy(const ULONG64 *Args, int Region)
+{
+    SHADOW *d = ShadowOf((const void *)(uintptr_t)Args[1]);
+    SHADOW *s = ShadowOf((const void *)(uintptr_t)Args[Region ? 6 : 2]);
+    const W64D_BOX *Box = Region ? (const W64D_BOX *)(uintptr_t)Args[W64U_STACK_ARGS] : NULL;
+    ULONG X0, X1, Y0, Y1, Bpp, Dx, Dy, y, Status;
+
+    if (d == NULL) {
+        return;
+    }
+    if (s == NULL || (Region && ((ULONG)Args[2] != 0 || (ULONG)Args[7] != 0)) || s->Dim != d->Dim ||
+        (s->Dim != 1 && s->Pitch / s->W != d->Pitch / d->W)) {
+        if (!Region || (ULONG)Args[2] == 0) {
+            d->Status = W64C_S_UNKNOWN;     /* written from something without a shadow */
+            d->Version++;
+        }
+        return;
+    }
+    if (!ShadowBox(s, Box, &X0, &X1, &Y0, &Y1)) {
+        return;
+    }
+    if (X1 > s->Pitch) {
+        X1 = s->Pitch;
+    }
+    if (Y1 > s->H) {
+        Y1 = s->H;
+    }
+    Bpp = d->Dim == 1 ? 1 : d->Pitch / d->W;
+    Dx = Region ? (ULONG)Args[3] * Bpp : 0;
+    Dy = Region && d->Dim != 1 ? (ULONG)Args[4] : 0;
+    if (Dx >= d->Pitch || Dy >= d->H) {
+        return;
+    }
+    if (X1 - X0 > d->Pitch - Dx) {
+        X1 = X0 + d->Pitch - Dx;
+    }
+    if (Y1 - Y0 > d->H - Dy) {
+        Y1 = Y0 + d->H - Dy;
+    }
+    for (y = Y0; y < Y1; y++) {
+        memmove(d->Data + (size_t)(Dy + y - Y0) * d->Pitch + Dx, s->Data + (size_t)y * s->Pitch + X0, X1 - X0);
+    }
+    Status = d->Status;
+    if (Dx == 0 && Dy == 0 && X1 - X0 == d->Pitch && Y1 - Y0 == d->H) {
+        Status = s->Status;                 /* the whole of it: as good as the source */
+    } else if (s->Status == W64C_S_UNKNOWN || (s->Status == W64C_S_ZEROED && Status == W64C_S_EXACT)) {
+        Status = s->Status;
+    }
+    d->Status = (UCHAR)Status;
+    d->Version++;
+}
+
+/* the Map slots whose result (the mapping) the shadows need */
+static int IsMap(ULONG Slot)
+{
+    return Slot == W64D_DYN_IA_MAP_NOOVERWRITE || Slot == W64D_DYN_CB_MAP_DISCARD || Slot == W64D_DYN_IA_MAP_DISCARD ||
+           Slot == W64D_DYN_RES_MAP_DISCARD || Slot == W64D_STAGING_MAP || Slot == W64D_RESOURCE_MAP;
+}
+
+int w64u_wants_after(ULONG Slot)
+{
+    return gOn && __atomic_load_n(&gShadowOn, __ATOMIC_RELAXED) && Slot < W64U_OBS_DXGI && IsMap(Slot);
+}
+
+/* after a Map (hDevice, hResource, Subresource, MapType, MapFlags, pMapped): where the process writes */
+void w64u_observe_after(ULONG Slot, const ULONG64 *Args, ULONG64 Ret)
+{
+    const W64D_MAPPED *m = (const W64D_MAPPED *)(uintptr_t)Args[5];
+    const void *h = (const void *)(uintptr_t)Args[1];
+    ULONG i, Free = MAX_PENDING_MAPS;
+
+    (void)Ret;
+    if (!gOn || !IsMap(Slot)) {
+        return;
+    }
+    w64u_lock();
+    gObsHeld = 1;
+    if (gShadowOn && m != NULL && m->pData != NULL && (ULONG)Args[3] != 1 /* READ */ && (ULONG)Args[2] == 0 &&
+        ShadowOf(h) != NULL) {
+        for (i = 0; i < MAX_PENDING_MAPS; i++) {
+            if (gMapped[i].H == h && gMapped[i].Sub == 0) {
+                Free = i;                   /* mapped again without an unmap seen: the newer mapping */
+                break;
+            }
+            if (gMapped[i].H == NULL && Free == MAX_PENDING_MAPS) {
+                Free = i;
+            }
+        }
+        if (Free < MAX_PENDING_MAPS) {
+            gMapped[Free].H = h;
+            gMapped[Free].Sub = 0;
+            gMapped[Free].Data = (UCHAR *)m->pData;
+            gMapped[Free].RowPitch = m->RowPitch;
+        } else {
+            SHADOW *s = ShadowOf(h);
+            s->Status = W64C_S_UNKNOWN;     /* written where we do not look */
+            s->Version++;
+            gShadowLost++;
+        }
+    }
+    gObsHeld = 0;
+    w64u_unlock();
+}
+
+/* an Unmap (hDevice, hResource, Subresource), before it: what was written goes into the shadow */
+static void ShadowUnmap(const ULONG64 *Args)
+{
+    const void *h = (const void *)(uintptr_t)Args[1];
+    SHADOW *s;
+    ULONG i;
+
+    for (i = 0; i < MAX_PENDING_MAPS; i++) {
+        if (gMapped[i].H == h && gMapped[i].Sub == (ULONG)Args[2]) {
+            s = ShadowOf(h);
+            if (s != NULL) {
+                ShadowWrite(s, 0, s->Pitch, 0, s->H, gMapped[i].Data, s->Dim == 1 ? 0 : gMapped[i].RowPitch);
+            }
+            gMapped[i].H = NULL;
+            return;
+        }
+    }
+}
+
+/* the shadows are done with (the replay was built, or will not be): no more copies */
+static void ShadowsOff(void)
+{
+    ULONG i;
+
+    __atomic_store_n(&gShadowOn, 0, __ATOMIC_RELAXED);
+    for (i = 0; i < MAX_OBJ; i++) {
+        ShadowFree(i);
+    }
+    memset(gMapped, 0, sizeof(gMapped));
 }
 
 /* -------------------------------------------------------------------------------------------------------------- */
@@ -461,6 +793,7 @@ static void CreateResource(const W64D_CREATERESOURCE *a, const void *h)
         o->Info = a->BindFlags;
         o->Extra = ((ULONG)r.Usage << 24) | ((ULONG)r.Samples << 16) | ((ULONG)Clamp8(a->MipLevels) << 8) |
                    Clamp8(a->ArraySize);
+        ShadowCreate((ULONG)(o - gObj), a, W, H);
     }
 }
 
@@ -835,12 +1168,31 @@ static void CreateShader(const ULONG *Code, const W64D_SIGNATURES *Sigs, const v
 static void BuildReplay(void)
 {
     void *Buf = gO.Alloc(W64U_REPLAY_BUF);
-    ULONG Bytes = 0, Why = 4;
+    ULONG Bytes = 0, Why = 4, i;
+    W64U_CAPTURE *Cap;
 
-    if (Buf != NULL) {
-        Bytes = gO.Build(Buf, W64U_REPLAY_BUF, &Why);
+    /* the sources of every shader compiled so far (the queue is empty: all of the frame's) */
+    w64u_lock();
+    Cap = gCapt;
+    if (Cap != NULL) {
+        for (i = 0; i < gNSh && i < W64C_SHADERS; i++) {
+            Cap->Shader[i] = gShSrc[i];
+        }
+        Cap->NShader = i;
+    }
+    w64u_unlock();
+    if (Buf != NULL && Cap != NULL) {
+        Bytes = gO.Build(Cap, Buf, W64U_REPLAY_BUF, &Why);
     }
     w64u_lock();
+    CaptureFree();
+    gRetain = 0;
+    for (i = 0; i < MAX_SHADERS; i++) {
+        if (gShSrc[i] != NULL) {
+            gO.Free(gShSrc[i]);
+            gShSrc[i] = NULL;
+        }
+    }
     if (Bytes != 0) {
         gRpJob = Buf;
         gRpBytes = Bytes;
@@ -896,12 +1248,14 @@ void w64u_worker(void)
     int Stop;
 
     for (;;) {
-        if (__atomic_load_n(&gRp, __ATOMIC_RELAXED) == W64U_RP_ARMED) {
-            BuildReplay();
-        }
         w64u_lock();
-        j = Dequeue();
+        j = gRp == W64U_RP_ARMED && gQHead == NULL ? NULL : Dequeue();
+        Stop = gRp == W64U_RP_ARMED && j == NULL;
         w64u_unlock();
+        if (Stop) {
+            BuildReplay();                  /* once the frame's shaders are all compiled */
+            continue;
+        }
         if (j == NULL) {
             gO.Wait();
             continue;
@@ -935,8 +1289,13 @@ void w64u_worker(void)
                 (void)Worker();
             }
         }
+        /* a replay may still be captured: its pair compiles need the source */
+        if (gRetain && j->Stage <= 1 && j->Shader < MAX_SHADERS && gShSrc[j->Shader] == NULL) {
+            gShSrc[j->Shader] = j;
+            j = NULL;
+        }
         w64u_unlock();
-        if (gO.Free != NULL) {
+        if (gO.Free != NULL && j != NULL) {
             gO.Free(j);
         }
         if (Stop) {
@@ -1007,6 +1366,8 @@ static UCHAR Cls1(const BOUND *b)
 {
     return b->Id == 0 || b->Cls == NO_CLASS ? 0 : Clamp8((ULONG)b->Cls + 1);
 }
+
+static void CaptureDraw(const STATE *s, UCHAR Kind, ULONG A, ULONG B, ULONG C, ULONG D);
 
 static void CountDraw(DEV *d, UCHAR Kind, ULONG A, ULONG B, ULONG C, ULONG D)
 {
@@ -1102,6 +1463,9 @@ static void CountDraw(DEV *d, UCHAR Kind, ULONG A, ULONG B, ULONG C, ULONG D)
         return;
     }
     gEvDraws[gCur]++;
+    if (gRp == W64U_RP_CAPTURING && gCaptDev == d->H) {
+        CaptureDraw(s, Kind, A, B, C, D);
+    }
     if (gEvN[gCur] == MAX_EVENTS) {
         gEvCut[gCur] = 1;
         return;
@@ -1184,26 +1548,231 @@ static void Event(void *hDev, UCHAR Kind, ULONG A, ULONG B, ULONG C, ULONG D)
     e->D = D;
 }
 
+/* -------------------------------------------------------------------------------------------------------------- */
+/* the replay's capture (stage 3 step A1): the frame after the one that armed it, every draw with its whole state and
+   the content of what it reads at the version it reads                                                            */
+
+/* the snapshot of resource Id as it is now (W64C_NONE: no room) */
+static ULONG Snap(ULONG Id)
+{
+    W64U_CAPTURE *c = gCapt;
+    OBJ *o = ObjById(Id);
+    SHADOW *s;
+    W64C_SNAP *p;
+    ULONG i, Version;
+
+    if (o == NULL || o->Kind != K_RES) {
+        return W64C_NONE;
+    }
+    s = gShadow[o - gObj];
+    Version = s != NULL ? s->Version : 0;
+    for (i = 0; i < c->Snaps; i++) {
+        if (c->Snap[i].Id == Id && c->Snap[i].Version == Version) {
+            return i;
+        }
+    }
+    if (c->Snaps == W64C_SNAPS) {
+        c->SnapsDropped++;
+        return W64C_NONE;
+    }
+    p = &c->Snap[c->Snaps];
+    memset(p, 0, sizeof(*p));
+    p->Id = Id;
+    p->Version = Version;
+    p->Dim = o->Dim;
+    p->Format = o->Format;
+    p->W = s != NULL ? s->W : o->W;
+    p->H = s != NULL ? s->H : o->Hgt;
+    p->Bind = o->Info;
+    p->Status = W64C_S_UNKNOWN;
+    if (s != NULL && s->Status != W64C_S_UNKNOWN) {
+        if (c->SnapBytes + s->Bytes <= SNAP_ALL_MOST && (p->Data = (UCHAR *)gO.Alloc(s->Bytes)) != NULL) {
+            memcpy(p->Data, s->Data, s->Bytes);
+            p->Bytes = s->Bytes;
+            p->Pitch = s->Pitch;
+            p->Status = s->Status;
+            c->SnapBytes += s->Bytes;
+        } else {
+            c->SnapsDropped++;
+        }
+    }
+    return c->Snaps++;
+}
+
+static USHORT Cls16(const BOUND *b)
+{
+    return b->Id == 0 || b->Cls == NO_CLASS ? 0 : (USHORT)(b->Cls + 1);
+}
+
+static W64C_DRAW *CaptureNext(void)
+{
+    W64U_CAPTURE *c = gCapt;
+    W64C_DRAW *w;
+
+    if (c->Draws == W64C_DRAWS) {
+        c->Cut++;
+        return NULL;
+    }
+    w = &c->Draw[c->Draws++];
+    memset(w, 0, sizeof(*w));
+    return w;
+}
+
+static void CaptureDraw(const STATE *s, UCHAR Kind, ULONG A, ULONG B, ULONG C, ULONG D)
+{
+    W64C_DRAW *w = CaptureNext();
+    ULONG i, k;
+
+    if (w == NULL) {
+        return;
+    }
+    w->Kind = Kind;
+    w->Topology = Clamp8(s->Topology);
+    w->A = A;
+    w->B = B;
+    w->C = C;
+    w->D = D;
+    w->Vs = Cls16(&s->Vs);
+    w->Ps = Cls16(&s->Ps);
+    w->Layout = Cls16(&s->Layout);
+    w->Blend = Cls16(&s->Blend);
+    w->Depth = Cls16(&s->Depth);
+    w->Raster = Cls16(&s->Raster);
+    memcpy(w->BlendFactor, s->BlendFactor, sizeof(w->BlendFactor));
+    w->SampleMask = s->SampleMask;
+    w->StencilRef = s->StencilRef;
+    for (i = 0; i < 16; i++) {
+        w->Vb[i].Snap = s->Vb[i].Id != 0 ? Snap(s->Vb[i].Id) : W64C_NONE;
+        w->Vb[i].A = s->Vb[i].Stride;
+        w->Vb[i].B = s->Vb[i].Offset;
+    }
+    w->Ib = s->Ib != 0 ? Snap(s->Ib) : W64C_NONE;
+    w->IbFormat = s->IbFormat;
+    w->IbOffset = s->IbOffset;
+    for (k = 0; k < 2; k++) {
+        for (i = 0; i < 14; i++) {
+            w->Cb[k][i].Snap = s->Cb[k][i].Id != 0 ? Snap(s->Cb[k][i].Id) : W64C_NONE;
+            w->Cb[k][i].A = s->Cb[k][i].First;
+            w->Cb[k][i].B = s->Cb[k][i].Num;
+        }
+        for (i = 0; i < 16; i++) {
+            OBJ *v = s->Srv[k][i] != 0 ? ObjById(s->Srv[k][i]) : NULL;
+            w->Srv[k][i].Snap = v != NULL ? Snap(v->Info) : W64C_NONE;
+            w->Srv[k][i].Format = v != NULL ? v->Format : 0;
+            w->Srv[k][i].Dim = v != NULL ? v->Dim : 0;
+            w->Smp[k][i] = s->Smp[k][i] != 0 && s->SmpCls[k][i] != NO_CLASS ? (USHORT)(s->SmpCls[k][i] + 1) : 0;
+        }
+    }
+    w->Rtvs = s->Rtvs;
+    if (s->Rtvs > 0) {
+        w->RtId = s->Rtv[0].Res;
+        w->RtFormat = s->Rtv[0].Format;
+        w->RtW = s->Rtv[0].W;
+        w->RtH = s->Rtv[0].Hgt;
+    }
+    w->DsvFormat = s->Dsv.Id != 0 ? s->Dsv.Format : 0;
+    w->Vps = s->Vps;
+    w->Scs = s->Scs;
+    memcpy(w->Vp, s->Vp, sizeof(w->Vp));
+    memcpy(w->Sc, s->Sc, sizeof(w->Sc));
+}
+
+/* ClearRenderTargetView (hDevice, hRtv, Colour[4]) */
+static void CaptureClear(const void *hRtv, const float *Colour)
+{
+    OBJ *v = Find(hRtv);
+    W64C_DRAW *w = CaptureNext();
+
+    if (w == NULL) {
+        return;
+    }
+    w->Kind = W64UMD_E_CLEAR_RTV;
+    w->RtId = v != NULL ? v->Info : 0;
+    w->RtFormat = v != NULL ? v->Format : 0;
+    w->RtW = v != NULL ? v->W : 0;
+    w->RtH = v != NULL ? v->Hgt : 0;
+    if (Colour != NULL) {
+        memcpy(w->BlendFactor, Colour, sizeof(w->BlendFactor));
+    }
+    w->Vb[0].Snap = w->Ib = W64C_NONE;
+}
+
+static void CaptureFree(void)
+{
+    ULONG i;
+
+    if (gCapt == NULL) {
+        return;
+    }
+    for (i = 0; i < gCapt->Snaps; i++) {
+        gO.Free(gCapt->Snap[i].Data);
+    }
+    gO.Free(gCapt);
+    gCapt = NULL;
+}
+
+/* a present of the captured device while capturing: the frame is complete (or empty: the next one, then) */
+static void CaptureEnd(void *hDev)
+{
+    W64U_CAPTURE *c = gCapt;
+    ULONG i;
+
+    if (c->Draws == 0) {
+        for (i = 0; i < c->Snaps; i++) {
+            gO.Free(c->Snap[i].Data);
+        }
+        c->Snaps = c->SnapBytes = c->SnapsDropped = c->Cut = 0;
+        return;
+    }
+    c->Frame = gFrames - 1;
+    c->Shadows = gShadowCount;
+    c->ShadowBytes = gShadowBytes;
+    c->ShadowsRefused = gShadowRefused + gShadowLost;
+    memcpy(c->Blend, gBlend, sizeof(c->Blend));
+    memcpy(c->Depth, gDepth, sizeof(c->Depth));
+    memcpy(c->Raster, gRaster, sizeof(c->Raster));
+    memcpy(c->Sampler, gSampler, sizeof(c->Sampler));
+    memcpy(c->Layout, gLayout, sizeof(c->Layout));
+    c->NBlend = gNBlend;
+    c->NDepth = gNDepth;
+    c->NRaster = gNRaster;
+    c->NSampler = gNSampler;
+    c->NLayout = gNLayout;
+    ShadowsOff();                       /* the snapshots hold what the job needs */
+    gRp = W64U_RP_ARMED;
+    if (gO.Mark != NULL) {
+        gO.Mark(hDev, c->Frame);        /* the miniport keeps the presented image of this frame */
+    }
+    gO.Wake();
+}
+
 static void Present(void *hDev)
 {
     gFrames++;
     if (gCapDev == NULL || gCapDev != hDev) {
         return;
     }
+    if (gRp == W64U_RP_CAPTURING && gCaptDev == hDev) {
+        CaptureEnd(hDev);
+    }
     if (gEvDraws[gCur] > 0) {
         gFramesWithDraws++;
         gCapValid = 1;
         gCapNumber = gFrames - 1;
         gCur ^= 1;
-        /* the replay: armed once, by the first captured frame late enough (its job is built on the compile thread) */
+        /* the replay: armed once, by the first captured frame late enough; the frame after it is captured whole,
+           and its job built on the compile thread */
         if (gRp == W64U_RP_OFF && gO.Build != NULL && gO.UptimeMs != NULL && gO.Alloc != NULL &&
             gO.UptimeMs() >= gO.ReplayAfterMs) {
-            if (Worker() == 0) {
-                gRp = W64U_RP_ARMED;
-                gO.Wake();
+            gCapt = Worker() == 0 ? (W64U_CAPTURE *)gO.Alloc(sizeof(W64U_CAPTURE)) : NULL;
+            if (gCapt != NULL) {
+                gCaptDev = hDev;
+                gRp = W64U_RP_CAPTURING;
             } else {
                 gRpWhy = 9;
                 gRp = W64U_RP_FAILED;
+                gRetain = 0;
+                ShadowsOff();
             }
         }
     }
@@ -1432,6 +2001,13 @@ static void ObserveDevice(ULONG s, const ULONG64 *Args)
         if (gCapDev == hDev) {
             gCapDev = NULL;
         }
+        if (gRp == W64U_RP_CAPTURING && gCaptDev == hDev) {
+            CaptureFree();                  /* the captured device went away: no replay */
+            gRpWhy = 10;
+            gRp = W64U_RP_FAILED;
+            gRetain = 0;
+            ShadowsOff();
+        }
         return;
     default:
         break;
@@ -1535,19 +2111,40 @@ static void ObserveDevice(ULONG s, const ULONG64 *Args)
         break;
     case W64D_CLEAR_RTV:
         Event(hDev, W64UMD_E_CLEAR_RTV, IdOf(A(1), NULL), 0, 0, 0);
+        if (gRp == W64U_RP_CAPTURING && gCaptDev == hDev) {
+            CaptureClear(A(1), (const float *)A(2));
+        }
         break;
     case W64D_CLEAR_DSV:
         Event(hDev, W64UMD_E_CLEAR_DSV, IdOf(A(1), NULL), U(2), 0, 0);
         break;
     case W64D_COPY:
         Event(hDev, W64UMD_E_COPY, IdOf(A(1), NULL), IdOf(A(2), NULL), 0, 0);
+        if (gShadowOn) {
+            ShadowCopy(Args, 0);
+        }
         break;
     case W64D_COPY_REGION:
         Event(hDev, W64UMD_E_COPY_REGION, IdOf(A(1), NULL), IdOf(A(6), NULL), U(2), U(7));
+        if (gShadowOn) {
+            ShadowCopy(Args, 1);
+        }
         break;
     case 0:                                         /* DefaultConstantBufferUpdateSubresourceUP */
     case W64D_UPDATE_UP:
         Event(hDev, W64UMD_E_UPDATE, IdOf(A(1), NULL), U(2), s, 0);
+        if (gShadowOn) {
+            ShadowUpdate(Args);
+        }
+        break;
+    case W64D_DYN_IA_UNMAP:
+    case W64D_DYN_CB_UNMAP:
+    case W64D_DYN_RES_UNMAP:
+    case W64D_STAGING_UNMAP:
+    case W64D_RESOURCE_UNMAP:
+        if (gShadowOn) {
+            ShadowUnmap(Args);
+        }
         break;
     case W64D_DYN_IA_MAP_DISCARD:
     case W64D_DYN_CB_MAP_DISCARD:

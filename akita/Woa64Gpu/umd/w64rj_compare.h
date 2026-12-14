@@ -1,0 +1,281 @@
+/*
+ * w64rj_compare.h: step A1's verdict, one copy of the code for the miniport (kernel mode) and the host tests. The job
+ * drew the captured frame twice (w64rj.h: pass 1 into TargetBuffer, pass 2 into the INFO record's Target2Buffer, with
+ * other clear colours and inverted texture stand-ins); a pixel the passes agree on depends only on what the job knew,
+ * and is compared with the image the frame presented (the reference). Plain C: no allocation, no CRT.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause-Patent
+ *
+ * A pixel is
+ *   unwritten   either pass left the sentinel there
+ *   tainted     the passes differ in blue, green or red (it depends on a stand-in or on the clear colour)
+ *   compared    otherwise, with the reference: exact (every colour channel equal), near (at most 1 apart) or
+ *               different; its alpha is counted apart (AlphaDiff: untainted alpha not the reference's)
+ * Counted for the whole picture, each drawn draw's rectangle and each 64x64 tile (W64RJ_TILE, with the CRC of the
+ * tile's rows in pass 1 and in the reference). The 4x reduction: each 4x4 block's mean, and the number of compared
+ * pixels in it times 16 (255 for all 16).
+ */
+#ifndef W64RJ_COMPARE_H
+#define W64RJ_COMPARE_H
+
+#include "w64rj_apply.h"
+
+#define W64RJ_TILE_SIZE         64u
+#define W64RJ_REDUCE            4u
+
+typedef struct W64RJ_COUNTS {
+    ULONG   Compared;
+    ULONG   Exact;
+    ULONG   Near;
+    ULONG   Different;
+    ULONG   Tainted;
+    ULONG   Unwritten;
+    ULONG   AlphaDiff;
+    ULONG   MaxDiff;                    /* the largest channel difference among the compared */
+} W64RJ_COUNTS;                         /* 0x20 */
+
+typedef struct W64RJ_TILE {
+    ULONG   Crc1;                       /* zlib CRC-32 of the tile's rows (width * 4 bytes each), pass 1 */
+    ULONG   CrcRef;                     /* ... of the reference (0 without one) */
+    W64RJ_COUNTS N;
+} W64RJ_TILE;                           /* 0x28 */
+
+/* The tile file (C:\Data\Woa64Replay-A1.tiles): this header, then TilesX * TilesY W64RJ_TILEs, row by row */
+#define W64RJ_TILES_MAGIC       0x54413657u     /* "W6AT" */
+typedef struct W64RJ_TILES_HEADER {
+    ULONG   Magic;
+    ULONG   Width, Height;              /* the compared area */
+    ULONG   TilesX, TilesY;
+    ULONG   Frame;
+    ULONG   HaveReference;
+    ULONG   Reserved;
+    W64RJ_COUNTS All;
+} W64RJ_TILES_HEADER;                   /* 0x40 */
+
+typedef struct W64RJ_COMPARE {
+    ULONG   Width, Height;              /* the compared area: the target, cut to the reference */
+    ULONG   TilesX, TilesY;
+    W64RJ_COUNTS All;
+    W64RJ_COUNTS Draw[W64RJ_A1_DRAWS];  /* Info->Draw[i]'s rectangle (drawn draws only) */
+} W64RJ_COMPARE;
+
+/* The INFO record of an A1 job, checked against the job (V from w64rj_check); NULL if it is missing or malformed */
+static __inline const W64RJ_A1INFO *w64rj_a1info(const W64RJ_VIEW *V)
+{
+    const W64RJ_HEADER *H = V->H;
+    const W64RJ_A1INFO *I = (const W64RJ_A1INFO *)V->Info;
+    ULONG64 Need = (ULONG64)H->TargetStride * H->TargetHeight;
+
+    if (H->Kind != W64RJ_KIND_A1 || I == NULL || V->InfoBytes < sizeof(W64RJ_A1INFO) - sizeof(I->Draw) ||
+        ((size_t)I & 3) != 0 || I->Magic != W64RJ_A1_MAGIC || I->Draws > W64RJ_A1_DRAWS ||
+        I->Size < sizeof(W64RJ_A1INFO) - sizeof(I->Draw) + (ULONG64)I->Draws * sizeof(W64RJ_A1DRAW) ||
+        I->Size > V->InfoBytes || I->Drawn > I->Draws || I->Target2Buffer >= H->Buffers ||
+        I->Target2Buffer == H->TargetBuffer || H->TargetBuffer >= H->Buffers || H->TargetWidth == 0 ||
+        H->TargetHeight == 0 || H->TargetStride < (ULONG64)H->TargetWidth * 4 || (H->TargetStride & 3) != 0 ||
+        V->Buf[H->TargetBuffer].Bytes < Need || V->Buf[I->Target2Buffer].Bytes < Need) {
+        return 0;
+    }
+    return I;
+}
+
+static __inline void w64rj_count(W64RJ_COUNTS *C, ULONG Kind, ULONG Diff, ULONG Alpha)
+{
+    /* Kind: 0 unwritten, 1 tainted, 2 compared (Diff, Alpha: the alpha differs), 3 untainted without a reference */
+    if (Kind == 0) {
+        C->Unwritten++;
+    } else if (Kind == 1) {
+        C->Tainted++;
+    } else if (Kind == 2) {
+        C->Compared++;
+        if (Diff == 0) {
+            C->Exact++;
+        } else if (Diff == 1) {
+            C->Near++;
+        } else {
+            C->Different++;
+        }
+        if (Diff > C->MaxDiff) {
+            C->MaxDiff = Diff;
+        }
+        C->AlphaDiff += Alpha;
+    }
+}
+
+/* one pixel: Kind as w64rj_count's; *Diff the largest colour channel difference, *Alpha 1 when alpha differs */
+static __inline ULONG w64rj_classify(ULONG P1, ULONG P2, const ULONG *Ref, ULONG Sentinel, ULONG *Diff, ULONG *Alpha)
+{
+    ULONG c, d, m = 0, R;
+
+    *Diff = 0;
+    *Alpha = 0;
+    if (P1 == Sentinel || P2 == Sentinel) {
+        return 0;
+    }
+    if (((P1 ^ P2) & 0x00FFFFFFu) != 0) {
+        return 1;
+    }
+    if (Ref == 0) {
+        return 3;
+    }
+    R = *Ref;
+    for (c = 0; c < 24; c += 8) {
+        ULONG a = (P1 >> c) & 0xFF, b = (R >> c) & 0xFF;
+
+        d = a > b ? a - b : b - a;
+        if (d > m) {
+            m = d;
+        }
+    }
+    *Diff = m;
+    *Alpha = ((P1 ^ P2) >> 24) == 0 && (P1 >> 24) != (R >> 24);
+    return 2;
+}
+
+/*
+ * The comparison. T1, T2: the passes' targets (H's width, height and stride); Ref: the reference (RefWidth x
+ * RefHeight, RefPitch bytes a row; NULL: none, only the passes are told apart). Tiles: TilesX * TilesY entries
+ * (w64rj_tiles_of); Gpu4, Ref4: (Width / 4) * (Height / 4) words, Mask4 as many bytes (each may be NULL).
+ */
+static __inline void w64rj_tiles_of(ULONG Width, ULONG Height, ULONG *TilesX, ULONG *TilesY)
+{
+    *TilesX = (Width + W64RJ_TILE_SIZE - 1) / W64RJ_TILE_SIZE;
+    *TilesY = (Height + W64RJ_TILE_SIZE - 1) / W64RJ_TILE_SIZE;
+}
+
+static __inline void w64rj_compare(const W64RJ_HEADER *H, const W64RJ_A1INFO *I, const UCHAR *T1, const UCHAR *T2,
+                                   const UCHAR *Ref, ULONG RefWidth, ULONG RefHeight, ULONG RefPitch,
+                                   W64RJ_COMPARE *C, W64RJ_TILE *Tiles, ULONG *Gpu4, ULONG *Ref4, UCHAR *Mask4)
+{
+    ULONG W = H->TargetWidth, Ht = H->TargetHeight, x, y, i, k, Diff, Alpha, Kind;
+    ULONG W4, H4;
+    UCHAR *Z = (UCHAR *)C;
+
+    for (i = 0; i < sizeof(*C); i++) {
+        Z[i] = 0;
+    }
+    if (Ref != 0) {
+        W = RefWidth < W ? RefWidth : W;
+        Ht = RefHeight < Ht ? RefHeight : Ht;
+    }
+    C->Width = W;
+    C->Height = Ht;
+    w64rj_tiles_of(W, Ht, &C->TilesX, &C->TilesY);
+    for (i = 0; i < C->TilesX * C->TilesY; i++) {
+        Z = (UCHAR *)&Tiles[i];
+        for (k = 0; k < sizeof(Tiles[i]); k++) {
+            Z[k] = 0;
+        }
+    }
+
+    /* every pixel: the whole picture and its tile */
+    for (y = 0; y < Ht; y++) {
+        const ULONG *R1 = (const ULONG *)(T1 + (ULONG64)y * H->TargetStride);
+        const ULONG *R2 = (const ULONG *)(T2 + (ULONG64)y * H->TargetStride);
+        const ULONG *RR = Ref != 0 ? (const ULONG *)(Ref + (ULONG64)y * RefPitch) : 0;
+        W64RJ_TILE *Row = &Tiles[(y / W64RJ_TILE_SIZE) * C->TilesX];
+
+        for (x = 0; x < W; x++) {
+            Kind = w64rj_classify(R1[x], R2[x], RR != 0 ? &RR[x] : 0, H->Sentinel, &Diff, &Alpha);
+            w64rj_count(&C->All, Kind, Diff, Alpha);
+            w64rj_count(&Row[x / W64RJ_TILE_SIZE].N, Kind, Diff, Alpha);
+        }
+    }
+    /* the drawn draws' rectangles */
+    for (i = 0; I != 0 && i < I->Draws && i < W64RJ_A1_DRAWS; i++) {
+        const W64RJ_A1DRAW *D = &I->Draw[i];
+        ULONG X1 = D->X1 < W ? D->X1 : W, Y1 = D->Y1 < Ht ? D->Y1 : Ht;
+
+        if (!(D->Flags & W64RJ_D_DRAWN)) {
+            continue;
+        }
+        for (y = D->Y0; y < Y1; y++) {
+            const ULONG *R1 = (const ULONG *)(T1 + (ULONG64)y * H->TargetStride);
+            const ULONG *R2 = (const ULONG *)(T2 + (ULONG64)y * H->TargetStride);
+            const ULONG *RR = Ref != 0 ? (const ULONG *)(Ref + (ULONG64)y * RefPitch) : 0;
+
+            for (x = D->X0; x < X1; x++) {
+                Kind = w64rj_classify(R1[x], R2[x], RR != 0 ? &RR[x] : 0, H->Sentinel, &Diff, &Alpha);
+                w64rj_count(&C->Draw[i], Kind, Diff, Alpha);
+            }
+        }
+    }
+    /* the tiles' CRCs */
+    for (k = 0; k < C->TilesX * C->TilesY; k++) {
+        ULONG X0 = (k % C->TilesX) * W64RJ_TILE_SIZE, Y0 = (k / C->TilesX) * W64RJ_TILE_SIZE;
+        ULONG Tw = W - X0 < W64RJ_TILE_SIZE ? W - X0 : W64RJ_TILE_SIZE;
+        ULONG Th = Ht - Y0 < W64RJ_TILE_SIZE ? Ht - Y0 : W64RJ_TILE_SIZE;
+
+        for (y = Y0; y < Y0 + Th; y++) {
+            Tiles[k].Crc1 = w64rj_crc32(Tiles[k].Crc1, T1 + (ULONG64)y * H->TargetStride + X0 * 4, (ULONG64)Tw * 4);
+            if (Ref != 0) {
+                Tiles[k].CrcRef = w64rj_crc32(Tiles[k].CrcRef, Ref + (ULONG64)y * RefPitch + X0 * 4, (ULONG64)Tw * 4);
+            }
+        }
+    }
+    /* the 4x reduction */
+    W4 = W / W64RJ_REDUCE;
+    H4 = Ht / W64RJ_REDUCE;
+    for (y = 0; y < H4; y++) {
+        for (x = 0; x < W4; x++) {
+            ULONG S1[4] = { 0, 0, 0, 0 }, SR[4] = { 0, 0, 0, 0 }, n = 0, a, b, c;
+
+            for (b = 0; b < W64RJ_REDUCE; b++) {
+                ULONG Yy = y * W64RJ_REDUCE + b;
+                const ULONG *R1 = (const ULONG *)(T1 + (ULONG64)Yy * H->TargetStride) + x * W64RJ_REDUCE;
+                const ULONG *R2 = (const ULONG *)(T2 + (ULONG64)Yy * H->TargetStride) + x * W64RJ_REDUCE;
+                const ULONG *RR = Ref != 0 ? (const ULONG *)(Ref + (ULONG64)Yy * RefPitch) + x * W64RJ_REDUCE : 0;
+
+                for (a = 0; a < W64RJ_REDUCE; a++) {
+                    for (c = 0; c < 4; c++) {
+                        S1[c] += (R1[a] >> (8 * c)) & 0xFF;
+                        if (RR != 0) {
+                            SR[c] += (RR[a] >> (8 * c)) & 0xFF;
+                        }
+                    }
+                    n += w64rj_classify(R1[a], R2[a], RR != 0 ? &RR[a] : 0, H->Sentinel, &Diff, &Alpha) == 2;
+                }
+            }
+            if (Gpu4 != 0) {
+                Gpu4[y * W4 + x] = (S1[0] + 8) / 16 | (S1[1] + 8) / 16 << 8 | (S1[2] + 8) / 16 << 16 |
+                                   (S1[3] + 8) / 16 << 24;
+            }
+            if (Ref4 != 0) {
+                Ref4[y * W4 + x] = (SR[0] + 8) / 16 | (SR[1] + 8) / 16 << 8 | (SR[2] + 8) / 16 << 16 |
+                                   (SR[3] + 8) / 16 << 24;
+            }
+            if (Mask4 != 0) {
+                Mask4[y * W4 + x] = (UCHAR)(n >= 16 ? 255 : n * 16);
+            }
+        }
+    }
+}
+
+/* a tile's letter in the summary's map */
+static __inline char w64rj_tile_letter(const W64RJ_COUNTS *N)
+{
+    if (N->Unwritten != 0) {
+        return '!';                     /* a pass left pixels unwritten */
+    }
+    if (N->Compared == 0) {
+        return N->Tainted != 0 ? ':' : ' ';     /* nothing comparable (tainted), or no reference */
+    }
+    if (N->Different != 0) {
+        return 'x';
+    }
+    return N->Near != 0 ? '-' : '.';
+}
+
+/* the verdict: 1 when something was compared (at least 4096 pixels) and at most 1 in 1000 of it differs by more
+   than 1; 2 when, more strictly, nothing does */
+static __inline ULONG w64rj_a1_verdict(const W64RJ_COUNTS *All)
+{
+    if (All->Compared < 4096 || All->Unwritten != 0) {
+        return 0;
+    }
+    if (All->Different == 0) {
+        return 2;
+    }
+    return (ULONG64)All->Different * 1000 <= All->Compared ? 1 : 0;
+}
+
+#endif

@@ -108,11 +108,28 @@ typedef struct W64UMD_CHUNK {
 /*
  * Stage 3 step A: a replay job (..\umd\w64rj.h) for the miniport to run on the Mali, sent once by dwm.exe's UMD with
  * the census that follows its build, in W64UMD_CHUNKs of Version W64UMD_ESC_REPLAY (Generation 1, Total = the job's
- * bytes). Total 0: the UMD could not build one, Reserved says why (w64u_replay_a0's reasons; 7 an exception, 8
- * unknown, 9 no compile thread). The miniport runs the first complete job of the boot only.
+ * bytes). Total 0: the UMD could not build one, Reserved says why (w64u_replay_a1's reasons: 1 the compiler was not
+ * ready, 4 memory, 5 no room or a bad capture, 6 the job's finish, 10 nothing drawable or no capture; 7 an exception,
+ * 8 unknown, 9 no compile thread). The miniport runs the first complete job of the boot only.
  */
 #define W64UMD_ESC_REPLAY       3u
 #define W64UMD_REPLAY_LIMIT     0x400000u       /* W64RJ_MOST */
+
+/*
+ * Step A1: the frame the replay job draws was captured; sent by dwm.exe's UMD from that frame's present, before the
+ * present goes on (so before its flip). The miniport keeps the image that flip shows, the reference the job's
+ * result is compared with. Once per boot.
+ */
+#define W64UMD_ESC_MARK         4u
+
+typedef struct W64UMD_MARK {
+    ULONG   Code;                       /* 0x00 W64UMD_ESC_CODE */
+    ULONG   Version;                    /* 0x04 W64UMD_ESC_MARK */
+    ULONG   Size;                       /* 0x08 sizeof(W64UMD_MARK) */
+    ULONG   Frame;                      /* 0x0C the captured frame's number (W64RJ_HEADER.Frame) */
+    ULONG64 TickMs;                     /* 0x10 */
+    ULONG64 Reserved;                   /* 0x18 */
+} W64UMD_MARK;                          /* 0x20 */
 
 /*
  * Configuration the miniport gives the UMD: QueryAdapterInfo(UMDRIVERPRIVATE) with an output of at least
@@ -127,6 +144,7 @@ typedef struct W64UMD_CHUNK {
 #define W64UMD_CFG_NO_OBSERVE   0x04u   /* counting only (stage 1): no observers, no report */
 #define W64UMD_CFG_NO_REPLAY    0x08u   /* no replay job (stage 3): neither built by the UMD nor run by the miniport */
 #define W64UMD_CFG_REPLAY_SOON  0x10u   /* the replay armed 30 s after boot instead of 120 s (tests) */
+#define W64UMD_CFG_REPLAY_FILES 0x20u   /* the miniport writes the full-size images of A1 too (2 x 18 MB) */
 
 /*
  * What the miniport writes at each census dump (W64_UMD_DUMP1_S, W64_UMD_DUMP2_S): \??\C:\Data\Woa64Umd-<n>.bin

@@ -6,6 +6,7 @@
  *
  *   A0  a clear and one triangle of the compiler's test shaders, compiled in this process: the draw Woa64GpuTest
  *       proved (r146: 8192 pixels), but into a BGRA8 target as dwm's swap chain is, and run from the kernel
+ *   A1  a frame dwm drew (observe.c's capture), every draw into the target it presents, twice (below)
  *
  * SPDX-License-Identifier: BSD-2-Clause-Patent
  *
@@ -15,6 +16,7 @@
 #include <string.h>
 
 #include "w64umd.h"
+#include "w64cap.h"
 #include "w64rj.h"
 #include "w64rj_apply.h"
 #include "w64gpucc.h"
@@ -490,5 +492,1447 @@ Done:
     free(X);
     w64gpucc_free(&Vs);
     w64gpucc_free(&Fs);
+    return Bytes;
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+/* A1: a captured dwm frame (w64cap.h)                                                                               */
+/*                                                                                                                   */
+/* Every draw of the frame into the target the frame presents, as it was drawn: its shaders compiled as a pair (the  */
+/* pixel shader's varyings laid out by the vertex shader's), its state translated into Mali descriptors, the content */
+/* of its buffers and textures from the capture's snapshots. Twice: pass 1 into T1 over clear colour 1, textures of  */
+/* unknown content given pattern 1, pass 2 into T2 over clear colour 2 with pattern 2. Where the two agree, the      */
+/* pixel depends only on what the job knew (the frame's earlier content and textures of other processes do not      */
+/* reach it), and the miniport compares it with the image the frame presented.                                       */
+
+#define A1_D_BYTES      0x200000u       /* D: descriptors and stream (the data record), then the geometry buffers */
+#define A1_D_IMAGE_MOST 0x60000u
+#define A1_D_GEOM1      0x80000u
+#define A1_D_GEOM2      0x90000u
+#define A1_X_BYTES      0x20000u        /* X: the shaders' code */
+#define A1_S_BYTES      0x400000u       /* S: patterns, a zeroed area, the snapshots' content (the data record) */
+#define A1_S_PAT1       0x00000u
+#define A1_S_PAT2       0x40000u
+#define A1_S_ZEROES     0x80000u
+#define A1_S_ZEROES_BYTES 0x10000u
+#define A1_S_DATA       0x90000u
+#define A1_S_DATA_MOST  0x340000u
+#define A1_PAT          256u            /* the patterns: 256 x 256 BGRA8 */
+#define A1_CHUNK_BYTES  0x200000u
+#define A1_CHUNKS       4u
+#define A1_TABLES       8u              /* resource tables (Mesa's 7, rounded up to 4) */
+#define A1_CLEAR1       0xff402010u     /* the tile buffer's layout: R in the low byte */
+#define A1_CLEAR2       0x00bfdfefu     /* every channel of it different, alpha too */
+#define A1_SENTINEL     0x55555555u
+#define A1_DRAW_ROOM    0x3000u         /* D bytes a draw may need at most */
+#define A1_RELOC_ROOM   160u
+
+/* D3D10_DDI_BLEND / D3D10_DDI_BLEND_OP numbering */
+enum { BL_ZERO = 1, BL_ONE, BL_SRC_COLOR, BL_INV_SRC_COLOR, BL_SRC_ALPHA, BL_INV_SRC_ALPHA, BL_DEST_ALPHA,
+       BL_INV_DEST_ALPHA, BL_DEST_COLOR, BL_INV_DEST_COLOR, BL_SRC_ALPHA_SAT, BL_FACTOR = 14, BL_INV_FACTOR };
+enum { OP_ADD = 1, OP_SUB, OP_REVSUB, OP_MIN, OP_MAX };
+
+static ULONG Fui(float f)
+{
+    ULONG u;
+
+    memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
+/* a factor as the C operand (and whether inverted); -1: not one the fixed function has */
+static int FactorC(ULONG F, int *Invert)
+{
+    *Invert = 0;
+    switch (F) {
+    case BL_ZERO: return MALI_BLEND_OPERAND_C_ZERO;
+    case BL_ONE: *Invert = 1; return MALI_BLEND_OPERAND_C_ZERO;
+    case BL_SRC_COLOR: return MALI_BLEND_OPERAND_C_SRC;
+    case BL_INV_SRC_COLOR: *Invert = 1; return MALI_BLEND_OPERAND_C_SRC;
+    case BL_SRC_ALPHA: return MALI_BLEND_OPERAND_C_SRC_ALPHA;
+    case BL_INV_SRC_ALPHA: *Invert = 1; return MALI_BLEND_OPERAND_C_SRC_ALPHA;
+    case BL_DEST_ALPHA: return MALI_BLEND_OPERAND_C_DEST_ALPHA;
+    case BL_INV_DEST_ALPHA: *Invert = 1; return MALI_BLEND_OPERAND_C_DEST_ALPHA;
+    case BL_DEST_COLOR: return MALI_BLEND_OPERAND_C_DEST;
+    case BL_INV_DEST_COLOR: *Invert = 1; return MALI_BLEND_OPERAND_C_DEST;
+    case BL_FACTOR: return MALI_BLEND_OPERAND_C_CONSTANT;
+    case BL_INV_FACTOR: *Invert = 1; return MALI_BLEND_OPERAND_C_CONSTANT;
+    default: return -1;
+    }
+}
+
+/* result = A + B * C (each of A and B negated or not, C inverted or not): S * Fs (op) D * Fd as one of those */
+static int BlendFunction(ULONG S, ULONG Dst, ULONG Op, struct MALI_BLEND_FUNCTION *f)
+{
+    int Cs, Cd, Is, Id;
+
+    memset(f, 0, sizeof(*f));
+    if (Op < OP_ADD || Op > OP_REVSUB) {
+        return -1;
+    }
+    Cs = FactorC(S, &Is);
+    Cd = FactorC(Dst, &Id);
+    if (Cs < 0 || Cd < 0) {
+        return -1;
+    }
+    if (S == BL_ZERO) {                                     /* (op) D * Fd */
+        f->a = MALI_BLEND_OPERAND_A_ZERO;
+        f->b = MALI_BLEND_OPERAND_B_DEST;
+        f->c = Cd;
+        f->invert_c = Id;
+        f->negate_b = Op == OP_SUB;
+    } else if (S == BL_ONE) {                               /* S (op) D * Fd */
+        f->a = MALI_BLEND_OPERAND_A_SRC;
+        f->b = MALI_BLEND_OPERAND_B_DEST;
+        f->c = Cd;
+        f->invert_c = Id;
+        f->negate_b = Op == OP_SUB;
+        f->negate_a = Op == OP_REVSUB;
+    } else if (Dst == BL_ZERO) {                            /* S * Fs (op) 0 */
+        f->a = MALI_BLEND_OPERAND_A_ZERO;
+        f->b = MALI_BLEND_OPERAND_B_SRC;
+        f->c = Cs;
+        f->invert_c = Is;
+        f->negate_b = Op == OP_REVSUB;
+    } else if (Dst == BL_ONE) {                             /* S * Fs (op) D */
+        f->a = MALI_BLEND_OPERAND_A_DEST;
+        f->b = MALI_BLEND_OPERAND_B_SRC;
+        f->c = Cs;
+        f->invert_c = Is;
+        f->negate_a = Op == OP_SUB;
+        f->negate_b = Op == OP_REVSUB;
+    } else if (S == Dst) {                                  /* (S (op) D) * F */
+        f->a = MALI_BLEND_OPERAND_A_ZERO;
+        f->b = Op == OP_ADD ? MALI_BLEND_OPERAND_B_SRC_PLUS_DEST : MALI_BLEND_OPERAND_B_SRC_MINUS_DEST;
+        f->c = Cs;
+        f->invert_c = Is;
+        f->negate_b = Op == OP_REVSUB;
+    } else if (Cs == Cd && Is != Id) {                      /* S * F (op) D * (1 - F) = D + (S -/+ D) * F */
+        f->a = MALI_BLEND_OPERAND_A_DEST;
+        f->b = Op == OP_ADD ? MALI_BLEND_OPERAND_B_SRC_MINUS_DEST : MALI_BLEND_OPERAND_B_SRC_PLUS_DEST;
+        f->c = Cs;
+        f->invert_c = Is;
+        f->negate_a = Op == OP_SUB;
+        f->negate_b = Op == OP_REVSUB;
+    } else {
+        return -1;
+    }
+    return 0;
+}
+
+static int UsesConstant(ULONG F)
+{
+    return F == BL_FACTOR || F == BL_INV_FACTOR;
+}
+
+static int ReadsDest(ULONG S, ULONG D)
+{
+    return D != BL_ZERO || S == BL_DEST_ALPHA || S == BL_INV_DEST_ALPHA || S == BL_DEST_COLOR ||
+           S == BL_INV_DEST_COLOR;
+}
+
+int w64u_a1_blend(const W64UMD_BLEND *Blend, const float Factor[4], void *Out)
+{
+    static const W64UMD_BLEND Default = { 0, 0, 0, 0, { 0, 0, BL_ONE, BL_ZERO, OP_ADD, BL_ONE, BL_ZERO, OP_ADD, 0,
+                                                       0xF, { 0, 0 } }, 0, 0 };
+    const W64UMD_RTBLEND *r;
+    struct MALI_BLEND_FUNCTION Rgb, Alpha;
+    int Constant;
+    float k = 0;
+
+    if (Blend == NULL) {
+        Blend = &Default;
+    }
+    r = &Blend->Rt0;
+    if (Blend->AlphaToCoverage || r->LogicEnable) {
+        return W64RJ_W_BLEND;
+    }
+    memset(Out, 0, 16);
+    if ((r->Mask & 0xF) == 0) {
+        pan_cast_and_pack(Out, BLEND, cfg) {
+            cfg.enable = false;
+            cfg.internal.mode = MALI_BLEND_MODE_OFF;
+        }
+        return 0;
+    }
+    if (!r->Enable) {
+        /* a replace: opaque when every channel is written, else the fixed function keeps the others */
+        pan_cast_and_pack(Out, BLEND, cfg) {
+            cfg.round_to_fb_precision = true;
+            cfg.load_destination = (r->Mask & 0xF) != 0xF;
+            cfg.equation.rgb.a = cfg.equation.alpha.a = MALI_BLEND_OPERAND_A_SRC;
+            cfg.equation.rgb.b = cfg.equation.alpha.b = MALI_BLEND_OPERAND_B_SRC;
+            cfg.equation.rgb.c = cfg.equation.alpha.c = MALI_BLEND_OPERAND_C_ZERO;
+            cfg.equation.color_mask = r->Mask & 0xF;
+            cfg.internal.mode = (r->Mask & 0xF) == 0xF ? MALI_BLEND_MODE_OPAQUE : MALI_BLEND_MODE_FIXED_FUNCTION;
+            cfg.internal.fixed_function.num_comps = 4;
+            cfg.internal.fixed_function.conversion.memory_format = MALI_RGBA8_TB << 12;
+        }
+        return 0;
+    }
+    if (BlendFunction(r->Src, r->Dst, r->Op, &Rgb) != 0 || BlendFunction(r->SrcA, r->DstA, r->OpA, &Alpha) != 0) {
+        return W64RJ_W_BLEND;
+    }
+    Constant = UsesConstant(r->Src) || UsesConstant(r->Dst) || UsesConstant(r->SrcA) || UsesConstant(r->DstA);
+    if (Constant) {
+        /* one constant for all four channels (the fixed function's) */
+        k = Factor != NULL ? Factor[0] : 0;
+        if (Factor == NULL || Factor[1] != k || Factor[2] != k || Factor[3] != k) {
+            return W64RJ_W_BLEND;
+        }
+        k = k < 0 ? 0 : k > 1 ? 1 : k;
+    }
+    pan_cast_and_pack(Out, BLEND, cfg) {
+        cfg.round_to_fb_precision = true;
+        cfg.load_destination = ReadsDest(r->Src, r->Dst) || ReadsDest(r->SrcA, r->DstA) || (r->Mask & 0xF) != 0xF;
+        if (Constant) {
+            cfg.blend_constant = (uint32_t)(k * 255.0f + 0.5f) << 8;
+        }
+        cfg.equation.rgb = Rgb;
+        cfg.equation.alpha = Alpha;
+        cfg.equation.color_mask = r->Mask & 0xF;
+        cfg.internal.mode = MALI_BLEND_MODE_FIXED_FUNCTION;
+        cfg.internal.fixed_function.num_comps = 4;
+        cfg.internal.fixed_function.conversion.memory_format = MALI_RGBA8_TB << 12;
+    }
+    return 0;
+}
+
+static enum mali_wrap_mode Wrap(ULONG a)
+{
+    switch (a) {
+    case 1: return MALI_WRAP_MODE_REPEAT;
+    case 2: return MALI_WRAP_MODE_MIRRORED_REPEAT;
+    case 4: return MALI_WRAP_MODE_CLAMP_TO_BORDER;
+    case 5: return MALI_WRAP_MODE_MIRRORED_CLAMP_TO_EDGE;
+    default: return MALI_WRAP_MODE_CLAMP_TO_EDGE;     /* 3 CLAMP */
+    }
+}
+
+void w64u_a1_sampler(const W64UMD_SAMPLER *s, void *Out, int *Approx)
+{
+    /* D3D's default sampler: linear filtering, clamped, no comparison */
+    static const W64UMD_SAMPLER Default = { 0x15, 3, 3, 3, 8, 1, 0.0f, -3.402823466e+38f, 3.402823466e+38f,
+                                            { 1, 1, 1, 1 }, 0, 0 };
+
+    if (s == NULL) {
+        s = &Default;
+    }
+    *Approx = (s->Filter & 0x40) != 0;                  /* anisotropic: filtered as linear */
+    pan_cast_and_pack(Out, SAMPLER, cfg) {
+        cfg.wrap_mode_s = Wrap(s->U);
+        cfg.wrap_mode_t = Wrap(s->V);
+        cfg.wrap_mode_r = Wrap(s->W);
+        cfg.minify_nearest = !(s->Filter & 0x40) && !(s->Filter & 0x10);
+        cfg.magnify_nearest = !(s->Filter & 0x40) && !(s->Filter & 0x04);
+        cfg.mipmap_mode = (s->Filter & 0x41) ? MALI_MIPMAP_MODE_TRILINEAR : MALI_MIPMAP_MODE_NEAREST;
+        cfg.normalized_coordinates = true;
+        cfg.minimum_lod = s->MinLod < 0 ? 0 : s->MinLod > 15.99f ? 15.99f : s->MinLod;
+        cfg.maximum_lod = s->MaxLod < 0 ? 0 : s->MaxLod > 15.99f ? 15.99f : s->MaxLod;
+        cfg.lod_bias = s->MipBias < -15.99f ? -15.99f : s->MipBias > 15.99f ? 15.99f : s->MipBias;
+        cfg.compare_function = (s->Filter & 0x80) && s->Compare >= 1 && s->Compare <= 8 ?
+                               (enum mali_func)(s->Compare - 1) : MALI_FUNC_NEVER;
+        cfg.border_color_r = Fui(s->Border[0]);
+        cfg.border_color_g = Fui(s->Border[1]);
+        cfg.border_color_b = Fui(s->Border[2]);
+        cfg.border_color_a = Fui(s->Border[3]);
+    }
+}
+
+#define FMT(m, o, srgb) ((ULONG)(m) << 12 | (ULONG)(o) | (ULONG)(srgb) << 20)
+
+ULONG w64u_a1_texture_format(ULONG Dxgi, ULONG *Bytes)
+{
+    *Bytes = 4;
+    switch (Dxgi) {
+    case 87: return FMT(MALI_RGBA8_UNORM, MALI_RGB_COMPONENT_ORDER_BGRA, 0);      /* B8G8R8A8_UNORM */
+    case 91: return FMT(MALI_RGBA8_UNORM, MALI_RGB_COMPONENT_ORDER_BGRA, 1);      /* ..._SRGB */
+    case 88: return FMT(MALI_RGBA8_UNORM, MALI_RGB_COMPONENT_ORDER_BGR1, 0);      /* B8G8R8X8_UNORM */
+    case 93: return FMT(MALI_RGBA8_UNORM, MALI_RGB_COMPONENT_ORDER_BGR1, 1);
+    case 28: return FMT(MALI_RGBA8_UNORM, MALI_RGB_COMPONENT_ORDER_RGBA, 0);      /* R8G8B8A8_UNORM */
+    case 29: return FMT(MALI_RGBA8_UNORM, MALI_RGB_COMPONENT_ORDER_RGBA, 1);
+    case 61: *Bytes = 1; return FMT(MALI_R8_UNORM, MALI_RGB_COMPONENT_ORDER_RGB1, 0);     /* R8_UNORM */
+    case 49: *Bytes = 2; return FMT(MALI_RG8_UNORM, MALI_RGB_COMPONENT_ORDER_RGB1, 0);    /* R8G8_UNORM */
+    case 41: return FMT(MALI_R32F, MALI_RGB_COMPONENT_ORDER_RGB1, 0);                     /* R32_FLOAT */
+    case 54: *Bytes = 2; return FMT(MALI_R16F, MALI_RGB_COMPONENT_ORDER_RGB1, 0);         /* R16_FLOAT */
+    case 10: *Bytes = 8; return FMT(MALI_RGBA16F, MALI_RGB_COMPONENT_ORDER_RGBA, 0);      /* R16G16B16A16_FLOAT */
+    case 2: *Bytes = 16; return FMT(MALI_RGBA32F, MALI_RGB_COMPONENT_ORDER_RGBA, 0);      /* R32G32B32A32_FLOAT */
+    default: *Bytes = 0; return 0;
+    }
+}
+
+ULONG w64u_a1_attribute_format(ULONG Dxgi, ULONG *Bytes)
+{
+    switch (Dxgi) {
+    case 2:  *Bytes = 16; return FMT(MALI_RGBA32F, MALI_RGB_COMPONENT_ORDER_RGBA, 0);
+    case 6:  *Bytes = 12; return FMT(MALI_RGB32F, MALI_RGB_COMPONENT_ORDER_RGB1, 0);
+    case 16: *Bytes = 8; return FMT(MALI_RG32F, MALI_RGB_COMPONENT_ORDER_RGB1, 0);
+    case 41: *Bytes = 4; return FMT(MALI_R32F, MALI_RGB_COMPONENT_ORDER_RGB1, 0);
+    case 28: *Bytes = 4; return FMT(MALI_RGBA8_UNORM, MALI_RGB_COMPONENT_ORDER_RGBA, 0);
+    case 87: *Bytes = 4; return FMT(MALI_RGBA8_UNORM, MALI_RGB_COMPONENT_ORDER_BGRA, 0);
+    case 31: *Bytes = 4; return FMT(MALI_RGBA8_SNORM, MALI_RGB_COMPONENT_ORDER_RGBA, 0);
+    case 30: *Bytes = 4; return FMT(MALI_RGBA8UI, MALI_RGB_COMPONENT_ORDER_RGBA, 0);
+    case 10: *Bytes = 8; return FMT(MALI_RGBA16F, MALI_RGB_COMPONENT_ORDER_RGBA, 0);
+    case 11: *Bytes = 8; return FMT(MALI_RGBA16_UNORM, MALI_RGB_COMPONENT_ORDER_RGBA, 0);
+    case 34: *Bytes = 4; return FMT(MALI_RG16F, MALI_RGB_COMPONENT_ORDER_RGB1, 0);
+    case 35: *Bytes = 4; return FMT(MALI_RG16_UNORM, MALI_RGB_COMPONENT_ORDER_RGB1, 0);
+    case 42: *Bytes = 4; return FMT(MALI_R32UI, MALI_RGB_COMPONENT_ORDER_RGB1, 0);
+    case 49: *Bytes = 2; return FMT(MALI_RG8_UNORM, MALI_RGB_COMPONENT_ORDER_RGB1, 0);
+    default: *Bytes = 0; return 0;
+    }
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+
+typedef struct ARENA {
+    UCHAR  *P;
+    ULONG   At, Max;
+    int     Bad;
+} ARENA;
+
+static ULONG Take(ARENA *a, ULONG Bytes, ULONG Align)
+{
+    ULONG o = (a->At + Align - 1) & ~(Align - 1);
+
+    if (o > a->Max || Bytes > a->Max - o) {
+        a->Bad = 1;
+        return 0;
+    }
+    a->At = o + Bytes;
+    return o;
+}
+
+/* a shader pair, compiled once for every draw that uses it */
+typedef struct PAIR {
+    USHORT  Vs, Ps;
+    int     Status;                     /* 0 ok, else W64RJ_W_* */
+    struct w64gpucc_result V, F;
+    ULONG   XV, XF;                     /* their code in X */
+} PAIR;
+
+/* what a snapshot's content needs in S: [Lo, Hi) of its bytes (buffers), all of it (textures) */
+typedef struct NEED {
+    ULONG   Lo, Hi;
+    ULONG   At;                         /* where byte Lo is in S (0: not placed) */
+    ULONG   Pitch;                      /* textures: the rows' pitch in S */
+} NEED;
+
+typedef struct A1 {
+    const W64U_CAPTURE *Cap;
+    RJB     B;
+    ARENA   D, X, S;
+    ULONG   Db, Xb, Sb, T1, T2;
+    PAIR    Pair[W64RJ_A1_DRAWS];
+    ULONG   NPair;
+    NEED    Need[W64C_SNAPS];
+    ULONG   DPair[W64RJ_A1_DRAWS];      /* each draw's pair, or W64C_NONE */
+    W64RJ_A1INFO Info;
+    ULONG   W, H, Rt;
+    ULONG   Missing, Patterns;
+} A1;
+
+static int CompileDxbc(const W64U_JOB *J, const struct w64gpucc_dxbc_options *O, struct w64gpucc_result *R)
+{
+    char Err[96];
+    size_t n = w64u_container(J, NULL, 0);
+    void *Blob = n != 0 ? malloc(n) : NULL;
+    int rc = -1;
+
+    memset(R, 0, sizeof(*R));
+    if (Blob != NULL && w64u_container(J, Blob, n) == n) {
+        rc = w64gpucc_compile_dxbc(Blob, n, O, R, Err, sizeof(Err));
+    }
+    free(Blob);
+    return rc;
+}
+
+/* the pair (vertex shader Vs, pixel shader Ps: shader index + 1) compiled as a pair: the pixel shader alone first for
+   its noperspective varyings, the vertex shader with them, the pixel shader against the vertex shader's layout */
+static ULONG PairOf(A1 *a, USHORT Vs, USHORT Ps)
+{
+    const W64U_CAPTURE *c = a->Cap;
+    struct w64gpucc_dxbc_options O;
+    struct w64gpucc_result Alone;
+    PAIR *p;
+    ULONG i;
+
+    for (i = 0; i < a->NPair; i++) {
+        if (a->Pair[i].Vs == Vs && a->Pair[i].Ps == Ps) {
+            return i;
+        }
+    }
+    if (a->NPair == W64RJ_A1_DRAWS) {
+        return W64C_NONE;
+    }
+    p = &a->Pair[a->NPair++];
+    memset(p, 0, sizeof(*p));
+    p->Vs = Vs;
+    p->Ps = Ps;
+    if (Vs == 0 || Ps == 0 || Vs > c->NShader || Ps > c->NShader || c->Shader[Vs - 1] == NULL ||
+        c->Shader[Ps - 1] == NULL || c->Shader[Vs - 1]->Stage != 1 || c->Shader[Ps - 1]->Stage != 0) {
+        p->Status = Vs == 0 || Ps == 0 ? W64RJ_W_STAGE : W64RJ_W_COMPILE;
+        return i;
+    }
+    memset(&O, 0, sizeof(O));
+    O.gpu_id = W64GPUCC_GPU_ID_G715;
+    if (CompileDxbc(c->Shader[Ps - 1], &O, &Alone) == 0) {
+        O.noperspective_varyings = Alone.info.noperspective_varyings;
+        w64gpucc_free(&Alone);
+    }
+    if (CompileDxbc(c->Shader[Vs - 1], &O, &p->V) != 0) {
+        p->Status = W64RJ_W_COMPILE;
+        return i;
+    }
+    memset(&O, 0, sizeof(O));
+    O.gpu_id = W64GPUCC_GPU_ID_G715;
+    O.vs_varyings = &p->V.varyings;
+    if (CompileDxbc(c->Shader[Ps - 1], &O, &p->F) != 0) {
+        p->Status = W64RJ_W_COMPILE;
+        return i;
+    }
+    if (p->V.info.tls_size != 0 || p->F.info.tls_size != 0 || p->V.info.wls_size != 0) {
+        p->Status = W64RJ_W_TLS;
+    } else if (p->V.info.textures_used[0] != 0 || p->V.info.textures_used[1] != 0 || p->V.info.samplers_used != 0 ||
+               p->V.info.fau_count > 128 || p->F.info.fau_count > 128 || p->F.info.fs_writes_depth ||
+               p->F.info.fs_writes_stencil) {
+        p->Status = W64RJ_W_STAGE;
+    } else {
+        p->XV = Take(&a->X, (ULONG)p->V.size, 256);
+        p->XF = Take(&a->X, (ULONG)p->F.size, 256);
+        if (a->X.Bad) {
+            p->Status = W64RJ_W_ROOM;
+        } else {
+            memcpy(a->X.P + p->XV, p->V.code, p->V.size);
+            memcpy(a->X.P + p->XF, p->F.code, p->F.size);
+        }
+    }
+    return i;
+}
+
+static const W64C_SNAP *SnapOf(const A1 *a, ULONG s)
+{
+    return s < a->Cap->Snaps ? &a->Cap->Snap[s] : NULL;
+}
+
+static int Known(const W64C_SNAP *s)
+{
+    return s != NULL && s->Status != W64C_S_UNKNOWN && s->Data != NULL && s->Bytes != 0;
+}
+
+static void Want(A1 *a, ULONG s, ULONG Lo, ULONG Hi)
+{
+    const W64C_SNAP *p = SnapOf(a, s);
+    NEED *n;
+
+    if (!Known(p)) {
+        return;
+    }
+    if (Hi > p->Bytes) {
+        Hi = p->Bytes;
+    }
+    if (Lo >= Hi) {
+        return;
+    }
+    n = &a->Need[s];
+    if (n->Hi == 0) {
+        n->Lo = Lo;
+        n->Hi = Hi;
+    } else {
+        n->Lo = Lo < n->Lo ? Lo : n->Lo;
+        n->Hi = Hi > n->Hi ? Hi : n->Hi;
+    }
+}
+
+static ULONG IndexBytes(ULONG Format)
+{
+    return Format == 42 ? 4 : 2;                        /* DXGI_FORMAT_R32_UINT, else R16_UINT */
+}
+
+static int Indexed(const W64C_DRAW *d)
+{
+    return d->Kind == W64UMD_E_DRAW_INDEXED || d->Kind == W64UMD_E_DRAW_INDEXED_INSTANCED;
+}
+
+/* the vertices a draw reads: [*First, *Last]; 0: unknown (its index buffer is) */
+static int VertexRange(const A1 *a, const W64C_DRAW *d, ULONG *First, ULONG *Last)
+{
+    const W64C_SNAP *ib;
+    ULONG i, isz, lo = 0xFFFFFFFFu, hi = 0, v, At;
+
+    if (d->A == 0) {
+        return 0;
+    }
+    if (!Indexed(d)) {
+        *First = d->B;
+        *Last = d->B + d->A - 1;
+        return 1;
+    }
+    ib = SnapOf(a, d->Ib);
+    isz = IndexBytes(d->IbFormat);
+    if (!Known(ib)) {
+        return 0;
+    }
+    for (i = 0; i < d->A; i++) {
+        At = d->IbOffset + (d->B + i) * isz;
+        if (At + isz > ib->Bytes) {
+            return 0;
+        }
+        v = isz == 4 ? *(const ULONG *)(ib->Data + At) : *(const USHORT *)(ib->Data + At);
+        if ((isz == 2 && v == 0xFFFF) || (isz == 4 && v == 0xFFFFFFFFu)) {
+            continue;                                   /* a strip's cut */
+        }
+        lo = v < lo ? v : lo;
+        hi = v > hi ? v : hi;
+    }
+    if (lo > hi) {
+        return 0;
+    }
+    *First = lo + d->C;
+    *Last = hi + d->C;
+    return 1;
+}
+
+/* the layout's elements with their offsets resolved (D3D11_APPEND_ALIGNED_ELEMENT: after the previous one of the slot) */
+static ULONG Elements(const W64UMD_LAYOUT *L, ULONG Offset[W64UMD_MAX_ELEMENTS], ULONG Size[W64UMD_MAX_ELEMENTS])
+{
+    ULONG Next[16], i, n = L->Elements < W64UMD_MAX_ELEMENTS ? L->Elements : W64UMD_MAX_ELEMENTS;
+
+    memset(Next, 0, sizeof(Next));
+    for (i = 0; i < n; i++) {
+        const W64UMD_ELEMENT *e = &L->E[i];
+        ULONG Bytes = 0;
+        (void)w64u_a1_attribute_format(e->Format, &Bytes);
+        Offset[i] = e->Offset == 0xFFFF ? Next[e->Slot & 15] : e->Offset;
+        Size[i] = Bytes;
+        Next[e->Slot & 15] = Offset[i] + Bytes;
+    }
+    return n;
+}
+
+static int Intersect(LONG *x0, LONG *y0, LONG *x1, LONG *y1, LONG a0, LONG b0, LONG a1, LONG b1)
+{
+    *x0 = *x0 > a0 ? *x0 : a0;
+    *y0 = *y0 > b0 ? *y0 : b0;
+    *x1 = *x1 < a1 ? *x1 : a1;
+    *y1 = *y1 < b1 ? *y1 : b1;
+    return *x0 < *x1 && *y0 < *y1;
+}
+
+/* phase 1: whether a draw can be replayed, its rectangle, and what content it needs. Returns 0 or W64RJ_W_* */
+static ULONG Plan(A1 *a, ULONG i, ULONG *Flags)
+{
+    const W64U_CAPTURE *c = a->Cap;
+    const W64C_DRAW *d = &c->Draw[i];
+    W64RJ_A1DRAW *e = &a->Info.Draw[i];
+    const W64UMD_LAYOUT *L;
+    const PAIR *p;
+    ULONG Off[W64UMD_MAX_ELEMENTS], Sz[W64UMD_MAX_ELEMENTS], n, k, First, Last, Read;
+    LONG x0 = 0, y0 = 0, x1 = (LONG)a->W, y1 = (LONG)a->H;
+    int HaveRange;
+
+    if (d->RtId != a->Rt || d->Rtvs == 0) {
+        return W64RJ_W_TARGET;
+    }
+    if (d->Depth != 0 && d->Depth <= c->NDepth &&
+        (c->Depth[d->Depth - 1].DepthEnable || c->Depth[d->Depth - 1].StencilEnable)) {
+        return W64RJ_W_DEPTH;
+    }
+    if (d->Raster != 0 && d->Raster <= c->NRaster && c->Raster[d->Raster - 1].Fill != 3) {
+        return W64RJ_W_RASTER;
+    }
+    if (d->Topology != 4 && d->Topology != 5) {
+        return W64RJ_W_TOPOLOGY;
+    }
+    if (d->Blend != 0 && d->Blend > c->NBlend) {
+        return W64RJ_W_BLEND;
+    }
+    {
+        UCHAR Tmp[16];
+        if (w64u_a1_blend(d->Blend != 0 ? &c->Blend[d->Blend - 1] : NULL, d->BlendFactor, Tmp) != 0) {
+            return W64RJ_W_BLEND;
+        }
+    }
+    /* the rectangle: viewport, scissor (when on), target */
+    if (d->Vps == 0) {
+        return W64RJ_W_EMPTY;
+    }
+    if (!Intersect(&x0, &y0, &x1, &y1, (LONG)d->Vp[0].TopLeftX, (LONG)d->Vp[0].TopLeftY,
+                   (LONG)(d->Vp[0].TopLeftX + d->Vp[0].Width + 0.999f),
+                   (LONG)(d->Vp[0].TopLeftY + d->Vp[0].Height + 0.999f))) {
+        return W64RJ_W_EMPTY;
+    }
+    if (d->Raster != 0 && d->Raster <= c->NRaster && c->Raster[d->Raster - 1].Scissor &&
+        (d->Scs == 0 || !Intersect(&x0, &y0, &x1, &y1, d->Sc[0].left, d->Sc[0].top, d->Sc[0].right,
+                                   d->Sc[0].bottom))) {
+        return W64RJ_W_EMPTY;
+    }
+    e->X0 = (USHORT)x0;
+    e->Y0 = (USHORT)y0;
+    e->X1 = (USHORT)x1;
+    e->Y1 = (USHORT)y1;
+    a->DPair[i] = PairOf(a, d->Vs, d->Ps);
+    if (a->DPair[i] == W64C_NONE) {
+        return W64RJ_W_ROOM;
+    }
+    p = &a->Pair[a->DPair[i]];
+    if (p->Status != 0) {
+        return p->Status;
+    }
+    /* the vertices: the elements the shader reads, from the buffers they name */
+    Read = p->V.info.attributes_read;
+    L = d->Layout != 0 && d->Layout <= c->NLayout ? &c->Layout[d->Layout - 1] : NULL;
+    if (Read != 0 && L == NULL) {
+        return W64RJ_W_LAYOUT;
+    }
+    n = L != NULL ? Elements(L, Off, Sz) : 0;
+    for (k = 0; k < 32; k++) {
+        ULONG m, Found = 0;
+        if (!(Read & (1u << k))) {
+            continue;
+        }
+        for (m = 0; m < n; m++) {
+            if (L->E[m].Register == k) {
+                Found = 1;
+                if (Sz[m] == 0 || (L->E[m].Class != 0 && L->E[m].StepRate != 1) || L->E[m].Slot >= 16) {
+                    return W64RJ_W_LAYOUT;
+                }
+            }
+        }
+        if (!Found) {
+            return W64RJ_W_LAYOUT;
+        }
+    }
+    if (Indexed(d)) {
+        const W64C_SNAP *ib = SnapOf(a, d->Ib);
+        if (!Known(ib)) {
+            *Flags |= W64RJ_D_MISSING;
+        } else {
+            Want(a, d->Ib, d->IbOffset + d->B * IndexBytes(d->IbFormat),
+                 d->IbOffset + (d->B + d->A) * IndexBytes(d->IbFormat));
+            if (ib->Status == W64C_S_ZEROED) {
+                *Flags |= W64RJ_D_ZEROED;
+            }
+        }
+    }
+    HaveRange = VertexRange(a, d, &First, &Last);
+    for (k = 0; k < n; k++) {
+        const W64C_BUF *vb;
+        const W64C_SNAP *s;
+        if (!(Read & (1u << L->E[k].Register))) {
+            continue;
+        }
+        vb = &d->Vb[L->E[k].Slot];
+        s = SnapOf(a, vb->Snap);
+        if (!Known(s)) {
+            *Flags |= W64RJ_D_MISSING;
+            continue;
+        }
+        if (s->Status == W64C_S_ZEROED) {
+            *Flags |= W64RJ_D_ZEROED;
+        }
+        if (L->E[k].Class != 0) {
+            Want(a, vb->Snap, vb->B, vb->B + (d->D != 0 ? d->D : 1) * vb->A + Off[k] + Sz[k]);
+        } else if (HaveRange) {
+            Want(a, vb->Snap, vb->B + First * vb->A + Off[k], vb->B + Last * vb->A + Off[k] + Sz[k]);
+        } else {
+            Want(a, vb->Snap, vb->B, s->Bytes);
+        }
+    }
+    /* constant buffers (the bound range) */
+    for (k = 0; k < 2; k++) {
+        ULONG Used = k == 0 ? p->V.info.ubos_used : p->F.info.ubos_used, b;
+        for (b = 0; b < 14; b++) {
+            const W64C_BUF *cb = &d->Cb[k][b];
+            const W64C_SNAP *s;
+            if (!(Used & (1u << b))) {
+                continue;
+            }
+            s = SnapOf(a, cb->Snap);
+            if (!Known(s)) {
+                *Flags |= W64RJ_D_MISSING;
+                continue;
+            }
+            if (s->Status == W64C_S_ZEROED) {
+                *Flags |= W64RJ_D_ZEROED;
+            }
+            Want(a, cb->Snap, cb->A * 16, cb->A * 16 + (cb->B != 0 ? cb->B : 4096) * 16);
+        }
+    }
+    /* textures (whole: they are drawn from anywhere) */
+    for (k = 0; k < 64; k++) {
+        const W64C_VIEW *v;
+        const W64C_SNAP *s;
+        ULONG Bytes;
+        if (!(p->F.info.textures_used[k / 64] & (1ull << (k % 64)))) {
+            continue;
+        }
+        if (k >= 16) {
+            return W64RJ_W_STAGE;
+        }
+        v = &d->Srv[1][k];
+        s = SnapOf(a, v->Snap);
+        if (!Known(s) || s->Dim != 3 || w64u_a1_texture_format(v->Format, &Bytes) == 0 ||
+            Bytes * s->W != s->Pitch || s->Pitch * s->H != s->Bytes) {
+            *Flags |= W64RJ_D_PATTERN;
+            continue;
+        }
+        Want(a, v->Snap, 0, s->Bytes);
+    }
+    for (k = 0; k < 16; k++) {
+        if ((p->F.info.samplers_used & (1u << k)) && d->Smp[1][k] != 0 && d->Smp[1][k] <= c->NSampler &&
+            (c->Sampler[d->Smp[1][k] - 1].Filter & 0x40)) {
+            *Flags |= W64RJ_D_APPROX;
+        }
+    }
+    return 0;
+}
+
+/* phase 2: the content placed in S, in the order of the snapshots (the first ones the frame read first) */
+static void Place(A1 *a)
+{
+    ULONG s, Bytes, At, y;
+
+    for (s = 0; s < a->Cap->Snaps; s++) {
+        NEED *n = &a->Need[s];
+        const W64C_SNAP *p = SnapOf(a, s);
+        if (n->Hi == 0) {
+            continue;
+        }
+        if (p->Dim == 3) {
+            /* a texture: rows 64-byte aligned, the base 256 */
+            n->Pitch = (p->Pitch + 63) & ~63u;
+            Bytes = n->Pitch * p->H;
+            if (a->S.At + Bytes + 256 > A1_S_DATA + A1_S_DATA_MOST) {
+                continue;                                   /* no room: a pattern stands in */
+            }
+            At = Take(&a->S, Bytes, 256);
+            for (y = 0; y < p->H; y++) {
+                memcpy(a->S.P + At + y * n->Pitch, p->Data + (size_t)y * p->Pitch, p->Pitch);
+            }
+            n->At = At;
+            n->Lo = 0;
+        } else {
+            /* a buffer: [Lo, Hi), placed where its address keeps Lo's alignment (mod 256) */
+            Bytes = n->Hi - n->Lo;
+            if (a->S.At + Bytes + 512 > A1_S_DATA + A1_S_DATA_MOST) {
+                continue;
+            }
+            At = Take(&a->S, Bytes + 256, 256) + (n->Lo & 255);
+            memcpy(a->S.P + At, p->Data + n->Lo, Bytes);
+            n->At = At;
+        }
+    }
+}
+
+/* the S address of byte Off of snapshot s, if placed and covering [Off, Off + Bytes): 1 */
+static int Where(const A1 *a, ULONG s, ULONG Off, ULONG Bytes, ULONG *At)
+{
+    const NEED *n = s < W64C_SNAPS ? &a->Need[s] : NULL;
+
+    if (n == NULL || n->At == 0 || Off < n->Lo || Off + Bytes > n->Hi || Off + Bytes < Off) {
+        return 0;
+    }
+    *At = n->At + (Off - n->Lo);
+    return 1;
+}
+
+/* a BUFFER descriptor at D + Off: S + At (or the zeroed area: Zero), Size bytes */
+static void BufferDesc(A1 *a, ULONG Off, int Known_, ULONG64 At, ULONG Size)
+{
+    pan_cast_and_pack(a->D.P + Off, BUFFER, cfg) {
+        cfg.size = Known_ ? Size : A1_S_ZEROES_BYTES;
+    }
+    RjbAddress(&a->B, a->Db, Off + 8, a->Sb, Known_ ? At : A1_S_ZEROES);
+}
+
+/* a resource table entry: Count descriptors of 32 bytes at D + At */
+static void Table(A1 *a, ULONG Srt, ULONG Index, ULONG At, ULONG Count)
+{
+    if (Count == 0) {
+        return;
+    }
+    pan_cast_and_pack(a->D.P + Srt + 16 * Index, RESOURCE, cfg) {
+        cfg.size = Count * 32;
+    }
+    RjbReloc(&a->B, a->Db, Srt + 16 * Index, a->Db, 0, 56, 0, At);
+}
+
+static ULONG Highest(ULONG64 Mask)
+{
+    ULONG n = 0;
+
+    while (Mask != 0) {
+        n++;
+        Mask >>= 1;
+    }
+    return n;
+}
+
+static enum mali_flush_to_zero_mode Ftz(const struct w64gpucc_info *i)
+{
+    return i->ftz_fp32 ? (i->ftz_fp16 ? MALI_FLUSH_TO_ZERO_MODE_ALWAYS : MALI_FLUSH_TO_ZERO_MODE_DX11)
+                       : MALI_FLUSH_TO_ZERO_MODE_PRESERVE_SUBNORMALS;
+}
+
+/* the FAU words of a stage: the driver's (vertex: viewport, bases), the compiler's constants, constant buffer words */
+static ULONG Fau(A1 *a, const W64C_DRAW *d, ULONG Stage, const struct w64gpucc_info *i, const ULONG *Sys,
+                 ULONG *Flags)
+{
+    ULONG Words = i->fau_count > i->fau_reserved ? i->fau_count : i->fau_reserved, At, w, *W;
+
+    if (Words < 2) {
+        Words = 2;
+    }
+    At = Take(&a->D, Words * 4, 64);
+    W = (ULONG *)(a->D.P + At);
+    for (w = 0; w < i->fau_reserved && w < Words && Sys != NULL; w++) {
+        W[w] = Sys[w];
+    }
+    for (w = i->fau_reserved; w < i->fau_count && w < 128; w++) {
+        if (i->fau[w].is_const) {
+            W[w] = i->fau[w].value;
+        } else {
+            /* a constant buffer word: UBO ubo (cbN), byte offset; a pixel shader's words 0-3 are cb1's first
+               vector whether it reads cb1 or not (the compiler keeps them for blend constants): zeroes then */
+            ULONG Ubo = i->fau[w].ubo;
+            const W64C_BUF *cb = Ubo < 14 ? &d->Cb[Stage][Ubo] : NULL;
+            const W64C_SNAP *s = cb != NULL ? SnapOf(a, cb->Snap) : NULL;
+            ULONG Off = cb != NULL ? cb->A * 16 + i->fau[w].offset : 0;
+            if (Known(s) && Off + 4 <= s->Bytes) {
+                memcpy(&W[w], s->Data + Off, 4);
+            } else {
+                W[w] = 0;
+                if (Ubo >= 14 || (i->ubos_used & (1u << Ubo))) {
+                    *Flags |= W64RJ_D_MISSING;
+                }
+            }
+        }
+    }
+    return At;
+}
+
+/* phase 3: a draw's descriptors (both passes) and its stream words for pass P into c */
+typedef struct DRAWOUT {
+    ULONG   Vsrt, Fsrt[2], VsFau, FsFau, VsWords, FsWords, SpdPos, SpdVar, SpdFrag, Blend;
+    ULONG   IbAt, IbKnown;
+} DRAWOUT;
+
+static void Emit(A1 *a, ULONG i, ULONG *Flags, DRAWOUT *o)
+{
+    const W64U_CAPTURE *c = a->Cap;
+    const W64C_DRAW *d = &c->Draw[i];
+    const PAIR *p = &a->Pair[a->DPair[i]];
+    const W64UMD_LAYOUT *L = d->Layout != 0 && d->Layout <= c->NLayout ? &c->Layout[d->Layout - 1] : NULL;
+    ULONG Off[W64UMD_MAX_ELEMENTS], Sz[W64UMD_MAX_ELEMENTS], n = L != NULL ? Elements(L, Off, Sz) : 0;
+    ULONG Sys[8], k, Na, Nb, Nu, Ns, Nt, Attr, AttrBuf, Ubo, Smp, Tex[2], Plane[2], At, Pass;
+    float Vx = d->Vp[0].TopLeftX, Vy = d->Vp[0].TopLeftY, Vw = d->Vp[0].Width, Vh = d->Vp[0].Height;
+    int Approx;
+
+    memset(o, 0, sizeof(*o));
+    /* the vertex stage */
+    Sys[0] = Fui(Vw / 2);
+    Sys[1] = Fui(-Vh / 2);
+    Sys[2] = Fui(d->Vp[0].MaxDepth - d->Vp[0].MinDepth);
+    Sys[3] = Fui(Vx + Vw / 2);
+    Sys[4] = Fui(Vy + Vh / 2);
+    Sys[5] = Fui(d->Vp[0].MinDepth);
+    Sys[6] = Indexed(d) ? d->C : d->B;
+    Sys[7] = 0;
+    o->VsFau = Fau(a, d, 0, &p->V.info, Sys, Flags);
+    o->VsWords = p->V.info.fau_count > 8 ? p->V.info.fau_count : 8;
+    o->FsFau = Fau(a, d, 1, &p->F.info, NULL, Flags);
+    o->FsWords = p->F.info.fau_count > 2 ? p->F.info.fau_count : 2;
+
+    o->Vsrt = Take(&a->D, A1_TABLES * 16, 64);
+    o->Fsrt[0] = Take(&a->D, A1_TABLES * 16, 64);
+    o->Fsrt[1] = Take(&a->D, A1_TABLES * 16, 64);
+    /* attributes: one per vN the shader reads (index = register), its buffer the element's slot */
+    Na = Highest(p->V.info.attributes_read);
+    Nb = 0;
+    for (k = 0; k < n; k++) {
+        if ((p->V.info.attributes_read >> L->E[k].Register) & 1) {
+            Nb = L->E[k].Slot + 1u > Nb ? L->E[k].Slot + 1u : Nb;
+        }
+    }
+    Attr = Take(&a->D, (Na ? Na : 1) * 32, 64);
+    AttrBuf = Take(&a->D, (Nb ? Nb : 1) * 32, 64);
+    for (k = 0; k < n; k++) {
+        const W64UMD_ELEMENT *e = &L->E[k];
+        ULONG Bytes, Fmt = w64u_a1_attribute_format(e->Format, &Bytes);
+        if (!((p->V.info.attributes_read >> e->Register) & 1)) {
+            continue;
+        }
+        pan_cast_and_pack(a->D.P + Attr + 32 * e->Register, ATTRIBUTE, cfg) {
+            cfg.table = W64GPUCC_TABLE_ATTRIBUTE_BUFFER;
+            cfg.format = Fmt;
+            cfg.offset = Off[k];
+            cfg.buffer_index = e->Slot;
+            cfg.stride = d->Vb[e->Slot].A;
+            if (e->Class == 0) {
+                cfg.attribute_type = MALI_ATTRIBUTE_TYPE_1D;
+                cfg.frequency = MALI_ATTRIBUTE_FREQUENCY_VERTEX;
+                cfg.offset_enable = true;
+            } else {
+                cfg.attribute_type = MALI_ATTRIBUTE_TYPE_1D_POT_DIVISOR;
+                cfg.frequency = MALI_ATTRIBUTE_FREQUENCY_INSTANCE;
+                cfg.divisor_r = 0;
+            }
+        }
+    }
+    for (k = 0; k < Nb; k++) {
+        const W64C_BUF *vb = &d->Vb[k];
+        const W64C_SNAP *s = SnapOf(a, vb->Snap);
+        const NEED *ne = vb->Snap < W64C_SNAPS ? &a->Need[vb->Snap] : NULL;
+        int Ok = Known(s) && ne != NULL && ne->At != 0 && vb->B <= s->Bytes;
+        /* the buffer's address is that of its byte vb->B (the bound offset); only [Lo, Hi) of it is there (the
+           address may lie before S: two's complement) */
+        BufferDesc(a, AttrBuf + 32 * k, Ok, Ok ? (ULONG64)((int64_t)ne->At - (int64_t)ne->Lo + vb->B) : 0,
+                   Ok ? s->Bytes - vb->B : 0);
+    }
+    Table(a, o->Vsrt, W64GPUCC_TABLE_ATTRIBUTE, Attr, Na);
+    Table(a, o->Vsrt, W64GPUCC_TABLE_ATTRIBUTE_BUFFER, AttrBuf, Nb);
+    /* constant buffers of both stages */
+    for (Pass = 0; Pass < 2; Pass++) {
+        ULONG Used = Pass == 0 ? p->V.info.ubos_used : p->F.info.ubos_used;
+        Nu = Highest(Used);
+        if (Nu == 0) {
+            continue;
+        }
+        Ubo = Take(&a->D, Nu * 32, 64);
+        for (k = 0; k < Nu; k++) {
+            const W64C_BUF *cb = &d->Cb[Pass][k];
+            const W64C_SNAP *s = SnapOf(a, cb->Snap);
+            ULONG Lo = cb->A * 16, Size = (cb->B != 0 ? cb->B : 4096) * 16;
+            int Ok = Known(s) && Lo < s->Bytes && Where(a, cb->Snap, Lo, 1, &At);
+            if (Ok && Size > s->Bytes - Lo) {
+                Size = s->Bytes - Lo;
+            }
+            BufferDesc(a, Ubo + 32 * k, Ok, At, Size);
+        }
+        if (Pass == 0) {
+            Table(a, o->Vsrt, W64GPUCC_TABLE_UBO, Ubo, Nu);
+        } else {
+            Table(a, o->Fsrt[0], W64GPUCC_TABLE_UBO, Ubo, Nu);
+            Table(a, o->Fsrt[1], W64GPUCC_TABLE_UBO, Ubo, Nu);
+        }
+    }
+    /* samplers (at least one: a texel fetch needs one at index 0) */
+    Ns = Highest(p->F.info.samplers_used);
+    Ns = Ns ? Ns : 1;
+    Smp = Take(&a->D, Ns * 32, 64);
+    for (k = 0; k < Ns; k++) {
+        USHORT Cls = k < 16 ? d->Smp[1][k] : 0;
+        w64u_a1_sampler(Cls != 0 && Cls <= c->NSampler ? &c->Sampler[Cls - 1] : NULL, a->D.P + Smp + 32 * k,
+                        &Approx);
+    }
+    Table(a, o->Fsrt[0], W64GPUCC_TABLE_SAMPLER, Smp, Ns);
+    Table(a, o->Fsrt[1], W64GPUCC_TABLE_SAMPLER, Smp, Ns);
+    /* textures: the snapshot's content, else the pass's pattern */
+    Nt = Highest(p->F.info.textures_used[0]);
+    if (Nt != 0) {
+        for (Pass = 0; Pass < 2; Pass++) {
+            Tex[Pass] = Take(&a->D, Nt * 32, 64);
+            Plane[Pass] = Take(&a->D, Nt * 32, 64);
+        }
+        for (k = 0; k < Nt; k++) {
+            const W64C_VIEW *v = &d->Srv[1][k];
+            const W64C_SNAP *s = SnapOf(a, v->Snap);
+            ULONG Bytes = 0, Fmt = s != NULL ? w64u_a1_texture_format(v->Format, &Bytes) : 0, Tw, Th, Pitch, Clump;
+            int Real = Known(s) && Fmt != 0 && s->Dim == 3 && Where(a, v->Snap, 0, 1, &At);
+            if (!((p->F.info.textures_used[0] >> k) & 1)) {
+                continue;
+            }
+            for (Pass = 0; Pass < 2; Pass++) {
+                if (Real) {
+                    Tw = s->W;
+                    Th = s->H;
+                    Pitch = a->Need[v->Snap].Pitch;
+                } else {
+                    Tw = Th = A1_PAT;
+                    Pitch = A1_PAT * 4;
+                    Fmt = FMT(MALI_RGBA8_UNORM, MALI_RGB_COMPONENT_ORDER_BGRA, 0);
+                    Bytes = 4;
+                    At = Pass == 0 ? A1_S_PAT1 : A1_S_PAT2;
+                }
+                Clump = Bytes == 1 ? MALI_CLUMP_FORMAT_RAW8 : Bytes == 2 ? MALI_CLUMP_FORMAT_RAW16 :
+                        Bytes == 8 ? MALI_CLUMP_FORMAT_RAW64 : Bytes == 16 ? MALI_CLUMP_FORMAT_RAW128 :
+                        MALI_CLUMP_FORMAT_RAW32;
+                pan_cast_and_pack(a->D.P + Tex[Pass] + 32 * k, TEXTURE, cfg) {
+                    cfg.dimension = MALI_TEXTURE_DIMENSION_2D;
+                    cfg.format = Fmt;
+                    cfg.width = Tw;
+                    cfg.height = Th;
+                    cfg.swizzle = 0 | 1 << 3 | 2 << 6 | 3 << 9;
+                    cfg.levels = 1;
+                }
+                RjbAddress(&a->B, a->Db, Tex[Pass] + 32 * k + 16, a->Db, Plane[Pass] + 32 * k);
+                pan_cast_and_pack(a->D.P + Plane[Pass] + 32 * k, GENERIC_PLANE, cfg) {
+                    cfg.clump_ordering = MALI_CLUMP_ORDERING_LINEAR;
+                    cfg.clump_format = (enum mali_clump_format)Clump;
+                    cfg.size = Pitch * Th;
+                    cfg.row_stride = Pitch;
+                    cfg.slice_stride = Pitch * Th;
+                    cfg.width = Tw;
+                    cfg.height = Th;
+                }
+                RjbAddress(&a->B, a->Db, Plane[Pass] + 32 * k + 8, a->Sb, At);
+            }
+            if (!Real) {
+                a->Patterns++;
+            }
+        }
+        Table(a, o->Fsrt[0], W64GPUCC_TABLE_TEXTURE, Tex[0], Nt);
+        Table(a, o->Fsrt[1], W64GPUCC_TABLE_TEXTURE, Tex[1], Nt);
+    }
+    /* the shader programs */
+    o->SpdPos = Take(&a->D, 32, 64);
+    pan_cast_and_pack(a->D.P + o->SpdPos, SHADER_PROGRAM, cfg) {
+        cfg.stage = MALI_SHADER_STAGE_VERTEX;
+        cfg.vertex_warp_limit = MALI_WARP_LIMIT_HALF;
+        cfg.register_allocation = p->V.info.work_reg_count <= 32 ? MALI_SHADER_REGISTER_ALLOCATION_32_PER_THREAD
+                                                                  : MALI_SHADER_REGISTER_ALLOCATION_64_PER_THREAD;
+        cfg.preload.r48_r63 = (uint32_t)(p->V.info.preload >> 48);
+        cfg.flush_to_zero_mode = Ftz(&p->V.info);
+    }
+    RjbAddress(&a->B, a->Db, o->SpdPos + 8, a->Xb, p->XV);
+    if (p->V.info.vs_secondary_enable) {
+        o->SpdVar = Take(&a->D, 32, 64);
+        pan_cast_and_pack(a->D.P + o->SpdVar, SHADER_PROGRAM, cfg) {
+            cfg.stage = MALI_SHADER_STAGE_VERTEX;
+            cfg.vertex_warp_limit = MALI_WARP_LIMIT_FULL;
+            cfg.register_allocation = p->V.info.vs_secondary_work_reg_count <= 32 ?
+                                      MALI_SHADER_REGISTER_ALLOCATION_32_PER_THREAD :
+                                      MALI_SHADER_REGISTER_ALLOCATION_64_PER_THREAD;
+            cfg.preload.r48_r63 = (uint32_t)(p->V.info.vs_secondary_preload >> 48);
+            cfg.flush_to_zero_mode = Ftz(&p->V.info);
+        }
+        RjbAddress(&a->B, a->Db, o->SpdVar + 8, a->Xb, p->XV + p->V.info.vs_secondary_offset);
+    }
+    o->SpdFrag = Take(&a->D, 32, 64);
+    pan_cast_and_pack(a->D.P + o->SpdFrag, SHADER_PROGRAM, cfg) {
+        cfg.stage = MALI_SHADER_STAGE_FRAGMENT;
+        cfg.register_allocation = p->F.info.work_reg_count <= 32 ? MALI_SHADER_REGISTER_ALLOCATION_32_PER_THREAD
+                                                                  : MALI_SHADER_REGISTER_ALLOCATION_64_PER_THREAD;
+        cfg.preload.r48_r63 = (uint32_t)(p->F.info.preload >> 48);
+        cfg.flush_to_zero_mode = Ftz(&p->F.info);
+    }
+    RjbAddress(&a->B, a->Db, o->SpdFrag + 8, a->Xb, p->XF);
+    /* blend */
+    o->Blend = Take(&a->D, 16, 64);
+    (void)w64u_a1_blend(d->Blend != 0 ? &c->Blend[d->Blend - 1] : NULL, d->BlendFactor, a->D.P + o->Blend);
+    /* the index buffer: the first index drawn */
+    if (Indexed(d)) {
+        ULONG isz = IndexBytes(d->IbFormat);
+        o->IbKnown = Where(a, d->Ib, d->IbOffset + d->B * isz, d->A * isz, &o->IbAt);
+        if (!o->IbKnown) {
+            *Flags |= W64RJ_D_MISSING;
+        }
+    }
+}
+
+/* a draw's stream for pass Pass: the registers RUN_IDVS reads */
+static void Stream(A1 *a, CS *c, ULONG i, ULONG Pass, const DRAWOUT *o, ULONG Tiler, ULONG Zsd, ULONG Tls)
+{
+    const W64U_CAPTURE *cap = a->Cap;
+    const W64C_DRAW *d = &cap->Draw[i];
+    const PAIR *p = &a->Pair[a->DPair[i]];
+    const W64RJ_A1DRAW *e = &a->Info.Draw[i];
+    const W64UMD_RASTER *r = d->Raster != 0 && d->Raster <= cap->NRaster ? &cap->Raster[d->Raster - 1] : NULL;
+    ULONG Flags, Dcd0, isz = IndexBytes(d->IbFormat);
+
+    CsAddr(c, 0, a->Db, o->Vsrt | A1_TABLES);
+    CsAddr(c, 4, a->Db, o->Fsrt[Pass] | A1_TABLES);
+    CsAddr(c, 8, a->Db, o->VsFau);
+    CsAddrHigh(c, 9, a->Db, o->VsFau, ((o->VsWords + 1) / 2) << 24);
+    CsAddr(c, 12, a->Db, o->FsFau);
+    CsAddrHigh(c, 13, a->Db, o->FsFau, ((o->FsWords + 1) / 2) << 24);
+    CsAddr(c, 16, a->Db, o->SpdPos);
+    if (o->SpdVar != 0) {
+        CsAddr(c, 18, a->Db, o->SpdVar);
+    } else {
+        Cs(c, CS_MOVE48(18, 0));
+    }
+    CsAddr(c, 20, a->Db, o->SpdFrag);
+    CsAddr(c, 24, a->Db, Tls);
+    Cs(c, CS_MOVE32(32, 0));
+    Cs(c, CS_MOVE32(33, d->A));
+    Cs(c, CS_MOVE32(34, d->Kind == W64UMD_E_DRAW_INDEXED_INSTANCED || d->Kind == W64UMD_E_DRAW_INSTANCED ?
+                        (d->D != 0 ? d->D : 1) : 1));
+    Cs(c, CS_MOVE32(35, 0));
+    Cs(c, CS_MOVE32(36, Indexed(d) ? d->C : d->B));
+    Cs(c, CS_MOVE32(37, 0));
+    Cs(c, CS_MOVE32(38, 0x03001000));
+    Cs(c, CS_MOVE32(39, Indexed(d) ? d->A * isz : 0));
+    CsAddr(c, 40, a->Db, Tiler);
+    Cs(c, CS_MOVE32(42, (ULONG)e->X0 | (ULONG)e->Y0 << 16));
+    Cs(c, CS_MOVE32(43, (ULONG)(e->X1 - 1) | (ULONG)(e->Y1 - 1) << 16));
+    Cs(c, CS_MOVE32(44, Fui(d->Vp[0].MinDepth)));
+    Cs(c, CS_MOVE32(45, Fui(d->Vp[0].MaxDepth)));
+    Cs(c, CS_MOVE48(46, 0));
+    Cs(c, CS_MOVE32(48, p->V.info.varying_bytes));
+    CsAddr(c, 50, a->Db, o->Blend | 1);
+    CsAddr(c, 52, a->Db, Zsd);
+    if (Indexed(d) && o->IbKnown) {
+        CsAddr(c, 54, a->Sb, o->IbAt);
+    } else if (Indexed(d)) {
+        CsAddr(c, 54, a->Sb, A1_S_ZEROES);
+    } else {
+        Cs(c, CS_MOVE48(54, 0));
+    }
+    Flags = (d->Topology == 5 ? MALI_DRAW_MODE_TRIANGLE_STRIP : MALI_DRAW_MODE_TRIANGLES) |
+            (p->V.info.vs_needs_extended_fifo ? 2u : 1u) << 22 |
+            (Indexed(d) ? (isz == 4 ? MALI_INDEX_TYPE_UINT32 : MALI_INDEX_TYPE_UINT16) << 8 : 0) |
+            (Indexed(d) && d->Topology == 5 ? 1u << 19 : 0) | (o->SpdVar != 0 ? 1u << 18 : 0);
+    Cs(c, CS_MOVE32(56, Flags));
+    Dcd0 = 1u << 23 | 1u << 26;
+    if (r == NULL || !r->FrontCCW) {
+        Dcd0 |= 1u << 16;               /* D3D's clockwise front is anticlockwise in the tiler's y-down space */
+    }
+    if (r == NULL || r->Cull == 3) {
+        Dcd0 |= 1u << 18;               /* the default state culls the back */
+    } else if (r->Cull == 2) {
+        Dcd0 |= 1u << 17;
+    }
+    Cs(c, CS_MOVE32(57, Dcd0));
+    Cs(c, CS_MOVE32(58, 0x0001ffff));
+    Cs(c, CS_MOVE32(60, 0x3f800000));
+    Cs(c, CS_MOVE32(61, 0));
+    Cs(c, CS_MOVE32(62, 0));
+    Cs(c, CS_MOVE32(63, 0));
+    Cs(c, 6ULL << 56 | 1ULL << 33 | 1ULL << 38);            /* RUN_IDVS */
+    Cs(c, CS_WAIT_ALL);
+}
+
+static ULONG Rgba8(const float *f)
+{
+    ULONG v = 0, k;
+
+    for (k = 0; k < 4; k++) {
+        float x = f[k] < 0 ? 0 : f[k] > 1 ? 1 : f[k];
+        v |= (ULONG)(x * 255.0f + 0.5f) << (8 * k);
+    }
+    return v;
+}
+
+/* a pass's framebuffer, render target and tiler context at D + Fbd / + 0x80 / Tiler */
+static void FramePass(A1 *a, ULONG Fbd, ULONG Tiler, ULONG Geometry, ULONG Heap, ULONG Samples, ULONG Target, ULONG Clear,
+                 int Srgb)
+{
+    ULONG W = a->W, H = a->H;
+
+    pan_cast_and_pack(a->D.P + Fbd, FRAMEBUFFER_PARAMETERS, cfg) {
+        cfg.width = W;
+        cfg.height = H;
+        cfg.bound_max_x = W - 1;
+        cfg.bound_max_y = H - 1;
+        cfg.sample_count = 1;
+        cfg.sample_pattern = MALI_SAMPLE_PATTERN_SINGLE_SAMPLED;
+        cfg.tie_break_rule = MALI_TIE_BREAK_RULE_MINUS_180_IN_0_OUT;
+        cfg.effective_tile_size = 16 * 16;
+        cfg.first_provoking_vertex = true;
+        cfg.render_target_count = 1;
+        cfg.color_buffer_allocation = 1024;
+        cfg.empty_tile_write_enable = true;
+    }
+    RjbAddress(&a->B, a->Db, Fbd + 16, a->Db, Samples);
+    RjbAddress(&a->B, a->Db, Fbd + 56, a->Db, Tiler);
+    pan_cast_and_pack(a->D.P + Fbd + 0x80, RGB_RENDER_TARGET, cfg) {
+        cfg.internal_format = MALI_COLOR_BUFFER_INTERNAL_FORMAT_R8G8B8A8;
+        cfg.write_enable = true;
+        cfg.writeback_format = MALI_COLOR_FORMAT_R8G8B8A8;
+        cfg.writeback_block_format = MALI_BLOCK_FORMAT_LINEAR;
+        cfg.swizzle = 2 | 1 << 3 | 0 << 6 | 3 << 9;
+        cfg.srgb = Srgb;
+        cfg.clean_tile_write_enable = true;
+        cfg.writeback_buffer.row_stride = W * 4;
+        cfg.writeback_buffer.surface_stride = W * H * 4;
+        cfg.clear.color_0 = cfg.clear.color_1 = cfg.clear.color_2 = cfg.clear.color_3 = Clear;
+    }
+    RjbAddress(&a->B, a->Db, Fbd + 0x80 + 32, Target, 0);
+    pan_cast_and_pack(a->D.P + Tiler, TILER_CONTEXT, cfg) {
+        cfg.hierarchy_mask = HierarchyMask(W, H, (A0_TILER_FEATURES >> 8) & 0xf);
+        cfg.sample_pattern = MALI_SAMPLE_PATTERN_SINGLE_SAMPLED;
+        cfg.sample_test_disable = true;
+        cfg.first_provoking_vertex = true;
+        cfg.fb_width = W;
+        cfg.fb_height = H;
+        cfg.geometry_buffer_size = 0x10000;
+    }
+    RjbAddress(&a->B, a->Db, Tiler + 24, a->Db, Heap);
+    RjbReloc(&a->B, a->Db, Tiler + 32, a->Db, 12, 52, 12, Geometry);
+}
+
+ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
+{
+    A1 *a = NULL;
+    W64RJ_HEADER H;
+    CS c;
+    DRAWOUT *Do = NULL;
+    ULONG Bytes = 0, i, k, Fbd[2], Tiler[2], Heap, Samples, Zsd, Tls, Stream_, Clear[2], Last = W64C_NONE, Pa;
+    ULONG Fmt = 0, Drawn = 0, Seen = 0, *Wd;
+    int Srgb = 0, Cleared = 0;
+
+    *Why = 0;
+    if (Cap == NULL) {
+        *Why = 10;
+        return 0;
+    }
+    if (w64u_cc_ready() != 0) {
+        *Why = 1;
+        return 0;
+    }
+    a = (A1 *)calloc(1, sizeof(*a));
+    Do = (DRAWOUT *)calloc(W64RJ_A1_DRAWS, sizeof(*Do));
+    if (a == NULL || Do == NULL) {
+        *Why = 4;
+        goto Done;
+    }
+    a->Cap = Cap;
+    a->D.P = (UCHAR *)calloc(1, A1_D_IMAGE_MOST);
+    a->X.P = (UCHAR *)calloc(1, A1_X_BYTES);
+    a->S.P = (UCHAR *)calloc(1, A1_S_DATA + A1_S_DATA_MOST);
+    a->D.Max = A1_D_IMAGE_MOST;
+    a->X.Max = A1_X_BYTES;
+    a->S.Max = A1_S_DATA + A1_S_DATA_MOST;
+    a->S.At = A1_S_DATA;
+    if (a->D.P == NULL || a->X.P == NULL || a->S.P == NULL || RjbInit(&a->B, W64RJ_MOST) != 0) {
+        *Why = 4;
+        goto Done;
+    }
+    /* the target: the last draw's (the frame presents it) */
+    for (i = 0; i < Cap->Draws && i < W64RJ_A1_DRAWS; i++) {
+        if (Cap->Draw[i].Kind <= W64UMD_E_DRAW_INSTANCED && Cap->Draw[i].Rtvs != 0) {
+            Last = i;
+        }
+        a->DPair[i] = W64C_NONE;
+    }
+    if (Last == W64C_NONE) {
+        *Why = 10;
+        goto Done;
+    }
+    a->Rt = Cap->Draw[Last].RtId;
+    a->W = Cap->Draw[Last].RtW;
+    a->H = Cap->Draw[Last].RtH;
+    Fmt = Cap->Draw[Last].RtFormat;
+    Srgb = Fmt == 91 || Fmt == 93 || Fmt == 29;
+    if (a->W == 0 || a->H == 0 || a->W > 4096 || a->H > 4096 || (ULONG64)a->W * a->H * 4 > W64RJ_BUFFER_MOST ||
+        !(Fmt == 87 || Fmt == 88 || Fmt == 28 || Srgb)) {
+        *Why = 10;
+        goto Done;
+    }
+    a->Db = RjbBuffer(&a->B, A1_D_BYTES, 0);
+    a->Xb = RjbBuffer(&a->B, A1_X_BYTES, W64RJ_B_EXECUTE);
+    a->Sb = RjbBuffer(&a->B, A1_S_BYTES, 0);
+    a->T1 = RjbBuffer(&a->B, a->W * a->H * 4, 0);
+    a->T2 = RjbBuffer(&a->B, a->W * a->H * 4, 0);
+
+    /* phase 1: what is drawn, and the clear (a clear of the target before its first draw is the passes' clear) */
+    Clear[0] = A1_CLEAR1;
+    Clear[1] = A1_CLEAR2;
+    a->Info.FrameDraws = Cap->Draws + Cap->Cut;
+    a->Info.Draws = Cap->Draws < W64RJ_A1_DRAWS ? Cap->Draws : W64RJ_A1_DRAWS;
+    for (i = 0; i < a->Info.Draws; i++) {
+        const W64C_DRAW *d = &Cap->Draw[i];
+        W64RJ_A1DRAW *e = &a->Info.Draw[i];
+        ULONG Fl = 0, W_;
+        e->Index = (USHORT)i;
+        if (d->Kind == W64UMD_E_CLEAR_RTV) {
+            if (d->RtId != a->Rt) {
+                W_ = W64RJ_W_TARGET;
+            } else if (Seen == 0) {
+                Clear[0] = Clear[1] = Rgba8(d->BlendFactor);
+                Cleared = 1;
+                Fl = W64RJ_D_CLEAR;
+                W_ = 0;
+                e->X1 = (USHORT)a->W;
+                e->Y1 = (USHORT)a->H;
+            } else {
+                W_ = W64RJ_W_LATE_CLEAR;
+            }
+            e->Flags = (USHORT)(Fl | W_ << 8);
+            continue;
+        }
+        W_ = Plan(a, i, &Fl);
+        if (W_ == 0) {
+            Fl |= W64RJ_D_DRAWN;
+            Seen++;
+        }
+        e->Flags = (USHORT)(Fl | W_ << 8);
+    }
+    /* phase 2: content */
+    Place(a);
+    /* shared descriptors: the heap, the sample positions, depth/stencil (off), local storage (none), the passes */
+    Heap = Take(&a->D, 64, 64);
+    pan_cast_and_pack(a->D.P + Heap, TILER_HEAP, cfg) {
+        cfg.size = A1_CHUNK_BYTES;
+    }
+    RjbAddress(&a->B, a->Db, Heap + 8, W64RJ_TARGET_CHUNK, 0);
+    RjbAddress(&a->B, a->Db, Heap + 16, W64RJ_TARGET_CHUNK, 64);
+    RjbAddress(&a->B, a->Db, Heap + 24, W64RJ_TARGET_CHUNK, A1_CHUNK_BYTES);
+    Samples = Take(&a->D, 0x100, 64);
+    Wd = (ULONG *)(a->D.P + Samples);
+    Wd[0] = 0x00800080;
+    Wd[32] = 0x00800080;
+    Zsd = Take(&a->D, 64, 64);
+    pan_cast_and_pack(a->D.P + Zsd, DEPTH_STENCIL, cfg) {
+        cfg.front_compare_function = MALI_FUNC_ALWAYS;
+        cfg.back_compare_function = MALI_FUNC_ALWAYS;
+        cfg.front_stencil_fail = cfg.front_depth_fail = cfg.front_depth_pass = MALI_STENCIL_OP_KEEP;
+        cfg.back_stencil_fail = cfg.back_depth_fail = cfg.back_depth_pass = MALI_STENCIL_OP_KEEP;
+        cfg.depth_function = MALI_FUNC_ALWAYS;
+        cfg.shader_read_only_z_s = true;
+    }
+    Tls = Take(&a->D, 64, 64);
+    pan_cast_and_pack(a->D.P + Tls, LOCAL_STORAGE, cfg) {
+        cfg.tls_size = 0;
+    }
+    for (k = 0; k < 2; k++) {
+        Tiler[k] = Take(&a->D, 128, 64);
+        Fbd[k] = Take(&a->D, 0x100, 64);
+        FramePass(a, Fbd[k], Tiler[k], k == 0 ? A1_D_GEOM1 : A1_D_GEOM2, Heap, Samples, k == 0 ? a->T1 : a->T2, Clear[k],
+             Srgb);
+    }
+    /* phase 3: each draw's descriptors (while there is room) */
+    for (i = 0; i < a->Info.Draws; i++) {
+        W64RJ_A1DRAW *e = &a->Info.Draw[i];
+        ULONG Fl = e->Flags;
+        if (!(Fl & W64RJ_D_DRAWN)) {
+            continue;
+        }
+        if (a->D.At + A1_DRAW_ROOM > A1_D_IMAGE_MOST || a->B.NRel + A1_RELOC_ROOM > W64RJ_RELOCS_MOST) {
+            e->Flags = (USHORT)((Fl & ~W64RJ_D_DRAWN) | W64RJ_W_ROOM << 8);
+            continue;
+        }
+        Emit(a, i, &Fl, &Do[i]);
+        e->Flags = (USHORT)Fl;
+        a->Missing += (Fl & W64RJ_D_MISSING) != 0;
+        Drawn++;
+    }
+    if (Drawn == 0) {
+        *Why = 10;
+        goto Done;
+    }
+    /* the stream: both passes */
+    Stream_ = Take(&a->D, 0x10000, 64);
+    if (a->D.Bad || a->X.Bad || a->S.Bad) {
+        *Why = 5;
+        goto Done;
+    }
+    c.B = &a->B;
+    c.Buf = a->Db;
+    c.Base = Stream_;
+    c.W = (ULONG64 *)(a->D.P + Stream_);
+    c.N = 0;
+    c.Max = 0x10000 / 8;
+    Cs(&c, 34ULL << 56 | 0xf);                              /* REQ_RESOURCE compute, fragment, tiler, IDVS */
+    Cs(&c, CS_STATE(0, 3));
+    Cs(&c, CS_STATE(9, 0x8));
+    Cs(&c, CS_STATE(1, 0));
+    Cs(&c, CS_STATE(2, 1));
+    Cs(&c, CS_STATE(8, 0xf0));
+    Cs(&c, CS_MOVE32(74, 0));
+    Cs(&c, 36ULL << 56 | 74ULL << 40 | 2ULL << 8 | 1ULL << 4 | 1);
+    Cs(&c, CS_WAIT_ALL);
+    CsAddr(&c, 0, W64RJ_TARGET_HEAP, 0);
+    Cs(&c, 48ULL << 56);                                    /* HEAP_SET */
+    for (Pa = 0; Pa < 2; Pa++) {
+        Cs(&c, 49ULL << 56);                                /* HEAP_OPERATION vertex/tiler started */
+        for (i = 0; i < a->Info.Draws; i++) {
+            if (a->Info.Draw[i].Flags & W64RJ_D_DRAWN) {
+                Stream(a, &c, i, Pa, &Do[i], Tiler[Pa], Zsd, Tls);
+            }
+        }
+        Cs(&c, 9ULL << 56);                                 /* FINISH_TILING */
+        Cs(&c, CS_WAIT_ALL);
+        Cs(&c, 49ULL << 56 | 1ULL << 32);                   /* HEAP_OPERATION vertex/tiler completed */
+        Cs(&c, CS_WAIT_ALL);
+        CsAddr(&c, 40, a->Db, Fbd[Pa] | 1);
+        Cs(&c, CS_MOVE32(42, 0));
+        Cs(&c, CS_MOVE32(43, (a->W - 1) | (a->H - 1) << 16));
+        Cs(&c, CS_MOVE48(44, 0));
+        Cs(&c, CS_MOVE32(46, 0));
+        Cs(&c, 7ULL << 56);                                 /* RUN_FRAGMENT */
+        Cs(&c, CS_WAIT_ALL);
+        CsAddr(&c, 74, a->Db, Tiler[Pa]);                   /* the pass's chunks given back */
+        Cs(&c, 20ULL << 56 | 70ULL << 48 | 74ULL << 40 | 0xfULL << 16 | 40);
+        Cs(&c, CS_WAIT_ALL);
+        Cs(&c, 11ULL << 56 | 70ULL << 40 | 72ULL << 32 | 1);   /* FINISH_FRAGMENT */
+        Cs(&c, CS_WAIT_ALL);
+    }
+    if (a->B.Bad) {
+        *Why = 5;
+        goto Done;
+    }
+    a->D.At = Stream_ + c.N * 8;
+
+    a->Info.Magic = W64RJ_A1_MAGIC;
+    a->Info.Size = sizeof(a->Info);
+    a->Info.Target2Buffer = a->T2;
+    a->Info.Clear2 = BGRA_OF(Clear[1]);
+    a->Info.Drawn = Drawn;
+    a->Info.Format = Fmt;
+    a->Info.Snaps = Cap->Snaps;
+    a->Info.SnapBytes = Cap->SnapBytes;
+    for (i = 0; i < Cap->Snaps; i++) {
+        a->Info.SnapsUnknown += Cap->Snap[i].Status == W64C_S_UNKNOWN;
+    }
+    a->Info.Shadows = Cap->Shadows;
+    {
+        W64RJ_RECORD *R = RjbRecord(&a->B, W64RJ_R_INFO, 0, 0, sizeof(a->Info), sizeof(a->Info));
+        if (R != NULL) {
+            memcpy(R + 1, &a->Info, sizeof(a->Info));
+        }
+    }
+    RjbData(&a->B, a->Db, 0, a->D.P, a->D.At);
+    RjbData(&a->B, a->Xb, 0, a->X.P, a->X.At ? a->X.At : 8);
+    if (a->S.At > A1_S_DATA) {
+        RjbData(&a->B, a->Sb, A1_S_DATA, a->S.P + A1_S_DATA, a->S.At - A1_S_DATA);
+    }
+    RjbFill(&a->B, a->Sb, A1_S_PAT1, A1_PAT * A1_PAT * 4, W64RJ_P_CHECKER, A1_PAT, A1_PAT, A1_PAT * 4,
+            W64RJ_A1_SEED1);
+    RjbFill(&a->B, a->Sb, A1_S_PAT2, A1_PAT * A1_PAT * 4, W64RJ_P_CHECKER, A1_PAT, A1_PAT, A1_PAT * 4,
+            W64RJ_A1_SEED2);
+    RjbFill(&a->B, a->T1, 0, a->W * a->H * 4, W64RJ_P_WORD, 0, 0, 0, A1_SENTINEL);
+    RjbFill(&a->B, a->T2, 0, a->W * a->H * 4, W64RJ_P_WORD, 0, 0, 0, A1_SENTINEL);
+
+    memset(&H, 0, sizeof(H));
+    H.Kind = W64RJ_KIND_A1;
+    H.Flags = (a->Patterns ? W64RJ_F_PATTERN : 0) | (a->Missing ? W64RJ_F_MISSING : 0) |
+              (Drawn < Cap->Draws + Cap->Cut ? W64RJ_F_CUT : 0);
+    H.StreamBuffer = a->Db;
+    H.StreamOffset = Stream_;
+    H.StreamBytes = c.N * 8;
+    H.TargetBuffer = a->T1;
+    H.TargetWidth = a->W;
+    H.TargetHeight = a->H;
+    H.TargetStride = a->W * 4;
+    H.HeapChunkBytes = A1_CHUNK_BYTES;
+    H.HeapChunks = A1_CHUNKS;
+    H.TimeoutMs = 4000;
+    H.Draws = Drawn;
+    H.Skipped = a->Info.FrameDraws - Drawn - (ULONG)Cleared;
+    H.ClearColour = BGRA_OF(Clear[0]);
+    H.Missing = a->Missing;
+    H.Patterns = a->Patterns;
+    H.Frame = Cap->Frame;
+    H.Sentinel = A1_SENTINEL;
+    H.TilerFeatures = A0_TILER_FEATURES;
+    Bytes = RjbFinish(&a->B, &H, Out, Size);
+    if (Bytes == 0) {
+        *Why = a->B.Bad ? 5 : 6;
+    }
+Done:
+    if (a != NULL) {
+        for (i = 0; i < a->NPair; i++) {
+            w64gpucc_free(&a->Pair[i].V);
+            w64gpucc_free(&a->Pair[i].F);
+        }
+        RjbFree(&a->B);
+        free(a->D.P);
+        free(a->X.P);
+        free(a->S.P);
+        free(a);
+    }
+    free(Do);
     return Bytes;
 }

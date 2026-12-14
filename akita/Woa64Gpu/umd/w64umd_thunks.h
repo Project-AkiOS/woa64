@@ -19,4 +19,10 @@
 #define W64U_THUNKS         (W64U_DEV_THUNKS + W64U_DXGI_VARIANTS * W64U_DXGI_SLOTS)
 #define W64U_THUNK_BYTES    8           /* mov w16, #i; b w64u_common */
 
+/* w64u_common's frame: x29/x30, x0-x8 (Args, at +0x10), q0-q7, the thunk's index and the call's result. The
+   caller's stack arguments start at Args[W64U_STACK_ARGS] (the frame's end); w64u_enter returning its function with
+   bit 0 set asks for w64u_after once the function returned (register arguments only: the callee is called) */
+#define W64U_FRAME          0xF0
+#define W64U_STACK_ARGS     ((W64U_FRAME - 0x10) / 8)
+
 #endif

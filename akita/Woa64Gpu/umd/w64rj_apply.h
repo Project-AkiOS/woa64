@@ -20,6 +20,8 @@ typedef struct W64RJ_VIEW {
     const W64RJ_RELOC  *Rel;
     const UCHAR        *Rec;            /* the first record */
     ULONG               RecBytes;       /* to the job's end */
+    const void         *Info;           /* the W64RJ_R_INFO record's data (NULL: none) */
+    ULONG               InfoBytes;
 } W64RJ_VIEW;
 
 /* zlib's CRC-32 (the miniport's file CRC is the same) */
@@ -91,6 +93,8 @@ static __inline int w64rj_check(const void *Job, ULONG Bytes, W64RJ_VIEW *V)
     V->Rel = (const W64RJ_RELOC *)(V->Buf + H->Buffers);
     V->Rec = (const UCHAR *)Job + Fixed;
     V->RecBytes = Bytes - (ULONG)Fixed;
+    V->Info = NULL;
+    V->InfoBytes = 0;
     for (i = 0; i < H->Buffers; i++) {
         if (V->Buf[i].Bytes == 0 || V->Buf[i].Bytes > W64RJ_BUFFER_MOST || (V->Buf[i].Flags & ~W64RJ_B_EXECUTE) != 0) {
             return W64RJ_E_BUFFER;
@@ -138,10 +142,18 @@ static __inline int w64rj_check(const void *Job, ULONG Bytes, W64RJ_VIEW *V)
         ULONG64 Data = 0;
 
         if ((ULONG64)(End - P) < sizeof(*R) || R->Buffer >= H->Buffers ||
-            (ULONG64)R->Offset + R->Bytes > V->Buf[R->Buffer].Bytes) {
+            (R->Type != W64RJ_R_INFO && (ULONG64)R->Offset + R->Bytes > V->Buf[R->Buffer].Bytes)) {
             return W64RJ_E_RECORD;
         }
-        if (R->Type == W64RJ_R_DATA) {
+        if (R->Type == W64RJ_R_INFO) {
+            if (V->Info != NULL || R->Buffer != 0 || R->Offset != 0 || R->Bytes == 0 || R->Bytes > W64RJ_INFO_MOST ||
+                (ULONG64)(End - P) < sizeof(*R) + (((ULONG64)R->Bytes + 7) & ~7ull)) {
+                return W64RJ_E_RECORD;
+            }
+            V->Info = R + 1;
+            V->InfoBytes = R->Bytes;
+            Data = ((ULONG64)R->Bytes + 7) & ~7ull;
+        } else if (R->Type == W64RJ_R_DATA) {
             Data = ((ULONG64)R->Bytes + 7) & ~7ull;
         } else if (R->Type == W64RJ_R_FILL) {
             if ((R->Offset & 3) != 0 || (R->A != W64RJ_P_WORD && R->A != W64RJ_P_CHECKER) ||
@@ -175,6 +187,10 @@ static __inline void w64rj_load(const W64RJ_VIEW *V, UCHAR *const *Cpu, const UL
         const W64RJ_RECORD *R = (const W64RJ_RECORD *)P;
         UCHAR *Dst = Cpu[R->Buffer] + R->Offset;
 
+        if (R->Type == W64RJ_R_INFO) {
+            P += sizeof(*R) + (((ULONG64)R->Bytes + 7) & ~7ull);
+            continue;
+        }
         if (R->Type == W64RJ_R_DATA) {
             W64RJ_COPY(Dst, R + 1, R->Bytes);
             P += sizeof(*R) + (((ULONG64)R->Bytes + 7) & ~7ull);

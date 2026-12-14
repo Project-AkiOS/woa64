@@ -352,5 +352,29 @@ void *w64u_enter(ULONG Index, const ULONG64 *Args)
             w64u_send(Device, 0);
         }
     }
+    /* a device call whose observer wants to see its result too (only slots with register arguments ask) */
+    if (Index < W64U_DEV_THUNKS && gP.After != NULL && gP.WantsAfter != NULL &&
+        gP.WantsAfter(W64U_OBS_DEVICE + s)) {
+        return (void *)((uintptr_t)V->Orig[s] | 1);
+    }
     return V->Orig[s];
+}
+
+/* after a call w64u_enter asked to see the end of (thunks.S) */
+void w64u_after(ULONG Index, const ULONG64 *Args, ULONG64 Ret)
+{
+    if (Index < W64U_DEV_THUNKS && gP.After != NULL) {
+        gP.After(W64U_OBS_DEVICE + Index % W64U_DEV_SLOTS, Args, Ret);
+    }
+}
+
+int w64u_device_rec(void *hDrv, W64U_DEVREC *Out)
+{
+    W64U_DEVREC *D = FindDevice(hDrv);
+
+    if (D == NULL) {
+        return 0;
+    }
+    *Out = *D;
+    return 1;
 }

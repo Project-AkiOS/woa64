@@ -26,6 +26,8 @@ typedef uint64_t ULONG64;
 #include "w64umd_thunks.h"
 #include "w64ddi.h"
 
+struct W64U_CAPTURE;                /* w64cap.h */
+
 #define W64UMD_BUILD        2u      /* W64UMD_CENSUS.Build: bump when what the census means changes */
 #define W64U_SEND_MS        4000u   /* the first device call this long after the last census sends one */
 #define W64U_MAX_DEVICES    64u
@@ -45,6 +47,10 @@ typedef struct W64U_PLATFORM {
     /* stage 2, optional (NULL: counting only, as stage 1) */
     void    (*Observe)(ULONG Slot, const ULONG64 *Args);   /* runs w64u_observe, containing any fault */
     void    (*SendReport)(const W64U_DEVREC *Dev);              /* builds the report (w64u_report), sends it */
+    /* stage 3, optional: whether a call wants its observer after it too (w64u_wants_after), and that observer
+       (w64u_observe_after, contained); Ret: the call's x0 */
+    int     (*WantsAfter)(ULONG Slot);
+    void    (*After)(ULONG Slot, const ULONG64 *Args, ULONG64 Ret);
 } W64U_PLATFORM;
 
 void   w64u_init(const W64U_PLATFORM *Platform);
@@ -68,6 +74,9 @@ void   w64u_send(void *hDrv, ULONG Flags);
 extern char   w64u_thunks[];
 extern char   w64u_thunks_end[];
 void  *w64u_enter(ULONG Index, const ULONG64 *Args);
+void   w64u_after(ULONG Index, const ULONG64 *Args, ULONG64 Ret);
+/* the device's record (under the census lock); 0: unknown device */
+int    w64u_device_rec(void *hDrv, W64U_DEVREC *Out);
 
 /* for the host test */
 ULONG64 w64u_calls(ULONG Slot);
@@ -125,13 +134,20 @@ typedef struct W64U_OBS_PLATFORM {
     /* stage 3 step A, optional (NULL: no replay): the time since boot (ms), and the job's build on the compile
        thread, contained (w64u_replay_a0's contract; *Why 7: it raised an exception) */
     ULONG64 (*UptimeMs)(void);
-    ULONG   (*Build)(void *Out, ULONG Size, ULONG *Why);
+    ULONG   (*Build)(const struct W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why);
     ULONG64 ReplayAfterMs;          /* the first captured frame this long after boot arms the replay */
+    /* step A1, optional: the captured frame is complete; called under the lock from its present, before the present
+       goes on to the rasterizer (the miniport keeps the image the next flip shows) */
+    void    (*Mark)(void *hDevice, ULONG Frame);
 } W64U_OBS_PLATFORM;
 
 void   w64u_observe_init(const W64U_OBS_PLATFORM *Platform);
 /* the observer entry (Platform.Observe calls it); Slot as above */
 void   w64u_observe(ULONG Slot, const ULONG64 *Args);
+/* step A1: whether a device call needs w64u_observe_after too (the Maps, while the shadows are kept), and that
+   observer (Ret: the call's x0) */
+int    w64u_wants_after(ULONG Slot);
+void   w64u_observe_after(ULONG Slot, const ULONG64 *Args, ULONG64 Ret);
 /* an exception escaped an observer (Code): no more observing (the report says so); releases the lock if the
    observer held it */
 void   w64u_observe_fault(ULONG Code);
@@ -171,6 +187,11 @@ int    w64u_cc_ready(void);
    shaders, 3 shaders not as expected, 4 memory, 5 too large, 6 failed its own check) */
 ULONG  w64u_replay_a0(void *Out, ULONG Size, ULONG *Why);
 
+/* A1: the captured frame (w64cap.h) redrawn twice into full-size targets (the miniport compares them with the image
+   the frame presented). *Why as A0's, and 10: no draw of the frame could be replayed */
+struct W64U_CAPTURE;
+ULONG  w64u_replay_a1(const struct W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why);
+
 /* observe.c: the replay's state. The first Present of the captured device at least Platform.ReplayAfterMs after the
    start arms it; the compile thread then builds the job (Platform.Build), and the next census send carries it
    (Platform.SendReplay, once). */
@@ -179,7 +200,8 @@ ULONG  w64u_replay_a0(void *Out, ULONG Size, ULONG *Why);
 #define W64U_RP_READY       2u      /* built: goes out with the next census */
 #define W64U_RP_SENT        3u
 #define W64U_RP_FAILED      4u
-#define W64U_REPLAY_BUF     0x40000u    /* bytes the job may take (A0: a few KiB) */
+#define W64U_RP_CAPTURING   5u      /* A1: the frame after the arming one is being recorded */
+#define W64U_REPLAY_BUF     0x400000u   /* bytes the job may take (W64RJ_MOST) */
 ULONG  w64u_replay_state(void);
 /* under the census lock, at a census send: the job to send (READY: *Bytes of it), or NULL; *Why: the build's failure
    once FAILED (0: nothing to tell). The caller sends what it got and calls w64u_replay_sent */
