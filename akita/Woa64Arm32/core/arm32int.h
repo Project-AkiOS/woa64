@@ -177,5 +177,8 @@ arm32_event arm32_thumb32(arm32_cpu *cpu, exec_state *es, uint32_t insn);
 arm32_event arm32_a32(arm32_cpu *cpu, exec_state *es, uint32_t insn);
 /* coprocessor, VFP and Advanced SIMD space, in the T32 layout (A32 callers convert: a32.c) */
 arm32_event arm32_vfp_neon(arm32_cpu *cpu, exec_state *es, uint32_t insn, int thumb);
+/* VCVT to a 32-bit integer from S/D register r (dbl) and Advanced SIMD data processing on the A32 form (vfp.c) */
+uint32_t arm32_vfp_to_int(arm32_cpu *cpu, unsigned dbl, unsigned r, int is_signed, unsigned rmode);
+arm32_event arm32_neon_dp_a32(arm32_cpu *cpu, uint32_t a32);
 
 #endif

@@ -24,6 +24,7 @@
  * SPDX-License-Identifier: BSD-2-Clause-Patent
  */
 #include "arm32int.h"
+#include "fpenv.h"
 
 void *(*arm32_host_alloc)(size_t size);
 void (*arm32_host_free)(void *p, size_t size);
@@ -68,7 +69,10 @@ struct prec {
     uint8_t len;            /* 2 or 4 */
     uint8_t left;           /* records after it in the block (instruction count on an early exit) */
     uint8_t x;              /* shift type, condition, carry mode, rotation */
-    blk *link;              /* direct-branch / fall-through successor, filled in lazily */
+    union {
+        blk *link;          /* direct-branch / fall-through successor, filled in lazily */
+        uint64_t k64;       /* other records: the instruction word for the decoders, or a constant */
+    };
 };
 
 struct blk {
@@ -424,6 +428,205 @@ H(h_cbnz) { if (RG(r->rn)) { RG(15) = r->imm; GOTO_LINK(); } NEXT(); }
 H(h_bx)  { bxw(c, RG(r->rm)); GOTO_IND(); }
 H(h_blx) { uint32_t t = RG(r->rm); RG(14) = (r->pc + 2) | 1; bxw(c, t); GOTO_IND(); }
 
+/* ---- VFP / Advanced SIMD (outside IT blocks). The expressions are vfp.c's, evaluated the same way with the host FPU
+ * in the guest's mode, so rounding, FZ, DN and the cumulative flags come out identical. Multi-word memory accesses run
+ * the decoders when they cross a page end, so a fault there leaves exactly their partial state; within a page an
+ * access faults on its first word or not at all. ---- */
+#define SW(c) ((uint32_t *)(c)->D)      /* the register file as 32-bit words: S0..S31 = D0..D15 */
+#define CROSS(a, n) (((a) & 0xfffu) + (n) > 0x1000u)
+/* the instruction (k64, r->len) on the decoders: rare cases of a fast record */
+#define GENK() do {                                                                                     \
+        exec_state es_ = { r->pc, r->pc + r->len, 0 };                                              \
+        uint32_t w_ = (uint32_t)r->k64;                                                              \
+        SYNC();                                                                                     \
+        arm32_event ev_ = r->len == 4 ? arm32_thumb32(cpu, &es_, w_) : arm32_thumb16(cpu, &es_, w_, 0); \
+        if (ev_) { if (ev_ == ARM32_EV_UNDEFINED) cpu->event_insn = w_; EV_EXIT(ev_); }             \
+        if (es_.branched) { cpu->insn_count -= r->left; RG(15) = es_.next_pc; GOTO_IND(); }         \
+        NEXT();                                                                                     \
+    } while (0)
+
+static inline float sget(ARM32_CONTEXT *c, unsigned n) { float f; __builtin_memcpy(&f, SW(c) + n, 4); return f; }
+static inline void sput(ARM32_CONTEXT *c, unsigned n, float f) { __builtin_memcpy(SW(c) + n, &f, 4); }
+static inline double dget(ARM32_CONTEXT *c, unsigned n) { double d; __builtin_memcpy(&d, &c->D[n], 8); return d; }
+static inline void dput(ARM32_CONTEXT *c, unsigned n, double d) { __builtin_memcpy(&c->D[n], &d, 8); }
+
+/* three-operand arithmetic: d (rd) op= n (rn), m (rm); a = Sn/Dn, b = Sm/Dm, d = the old Sd/Dd */
+#define VFP3(name, expr)                                                                                    \
+    H(name##_s) { float a = sget(c, r->rn), b = sget(c, r->rm), d = sget(c, r->rd); (void)a; (void)d; sput(c, r->rd, expr); NEXT(); } \
+    H(name##_d) { double a = dget(c, r->rn), b = dget(c, r->rm), d = dget(c, r->rd); (void)a; (void)d; dput(c, r->rd, expr); NEXT(); }
+VFP3(h_vmla, d + a * b)
+VFP3(h_vmls, d - a * b)
+VFP3(h_vnmls, -d + a * b)
+VFP3(h_vnmla, -d - a * b)
+VFP3(h_vmul, a * b)
+VFP3(h_vnmul, -(a * b))
+VFP3(h_vadd, a + b)
+VFP3(h_vsub, a - b)
+VFP3(h_vdiv, a / b)
+/* fused (the type picks __builtin_fma or _fmaf, as vfp.c's fma / fmaf) */
+#define VFPF(name, sa, sd)                                                                                  \
+    H(name##_s) { float a = sget(c, r->rn), b = sget(c, r->rm), d = sget(c, r->rd); sput(c, r->rd, __builtin_fmaf(sa a, b, sd d)); NEXT(); } \
+    H(name##_d) { double a = dget(c, r->rn), b = dget(c, r->rm), d = dget(c, r->rd); dput(c, r->rd, __builtin_fma(sa a, b, sd d)); NEXT(); }
+VFPF(h_vfnms, +, -)
+VFPF(h_vfnma, -, -)
+VFPF(h_vfma, +, +)
+VFPF(h_vfms, -, +)
+H(h_vsqrt_s) { sput(c, r->rd, __builtin_sqrtf(sget(c, r->rm))); NEXT(); }
+H(h_vsqrt_d) { dput(c, r->rd, __builtin_sqrt(dget(c, r->rm))); NEXT(); }
+
+H(h_vmovr_s) { SW(c)[r->rd] = SW(c)[r->rm]; NEXT(); }
+H(h_vmovr_d) { c->D[r->rd] = c->D[r->rm]; NEXT(); }
+H(h_vabs_s)  { SW(c)[r->rd] = SW(c)[r->rm] & 0x7fffffffu; NEXT(); }
+H(h_vabs_d)  { c->D[r->rd] = c->D[r->rm] & ~(1ull << 63); NEXT(); }
+H(h_vneg_s)  { SW(c)[r->rd] = SW(c)[r->rm] ^ 0x80000000u; NEXT(); }
+H(h_vneg_d)  { c->D[r->rd] = c->D[r->rm] ^ (1ull << 63); NEXT(); }
+H(h_vmovi_s) { SW(c)[r->rd] = r->imm; NEXT(); }
+H(h_vmovi_d) { c->D[r->rd] = (uint64_t)r->imm << 32; NEXT(); }
+
+/* VCMP / VCMPE: x bit 0 = E (any NaN is invalid), bit 1 = with zero, bit 2 = double */
+static void vfp_compare(arm32_cpu *cpu, double a, double b)
+{
+    uint32_t f;
+    if (a != a || b != b) f = 0x3;
+    else if (a == b)      f = 0x6;
+    else if (a < b)       f = 0x8;
+    else                  f = 0x2;
+    FPSCR = (FPSCR & 0x0fffffffu) | (f << 28);
+}
+H(h_vcmp)
+{
+    unsigned dbl = r->x & 4;
+    double a = dbl ? dget(c, r->rd) : (double)sget(c, r->rd), b = (r->x & 2) ? 0.0 : dbl ? dget(c, r->rm) : (double)sget(c, r->rm);
+    if ((r->x & 1) && (a != a || b != b)) FPSCR |= 1;
+    vfp_compare(cpu, a, b);
+    NEXT();
+}
+/* VCVT */
+H(h_vcvt_ds) { dput(c, r->rd, (double)sget(c, r->rm)); NEXT(); }
+H(h_vcvt_sd) { sput(c, r->rd, (float)dget(c, r->rm)); NEXT(); }
+H(h_vcvt_if)                                    /* x bit 0 = signed source, bit 1 = double result */
+{
+    uint32_t v32 = SW(c)[r->rm];
+    double v = (r->x & 1) ? (double)(int32_t)v32 : (double)v32;
+    if (r->x & 2) dput(c, r->rd, v); else sput(c, r->rd, (float)v);
+    NEXT();
+}
+H(h_vcvt_fi)                                    /* x bit 0 = signed result, bit 1 = double source, bit 2 = towards zero */
+{
+    unsigned rmode = (r->x & 4) ? 3 : BITS(FPSCR, 23, 22);
+    SW(c)[r->rd] = arm32_vfp_to_int(cpu, (r->x >> 1) & 1, r->rm, r->x & 1, rmode);
+    NEXT();
+}
+/* VMRS Rt, FPSCR / APSR_nzcv: the host holds the cumulative flags */
+H(h_vmrs)      { FPSCR |= host_fp_flags(); RG(r->rd) = FPSCR; NEXT(); }
+H(h_vmrs_apsr) { FPSCR |= host_fp_flags(); c->Cpsr = (c->Cpsr & 0x0fffffffu) | (FPSCR & 0xf0000000u); NEXT(); }
+/* core <-> extension register moves (rd / ra = core registers, rm = word or D index) */
+H(h_vmov_rs)  { RG(r->rd) = SW(c)[r->rm]; NEXT(); }
+H(h_vmov_sr)  { SW(c)[r->rm] = RG(r->rd); NEXT(); }
+H(h_vmov_rrd) { uint64_t v = c->D[r->rm]; RG(r->rd) = (uint32_t)v; RG(r->ra) = (uint32_t)(v >> 32); NEXT(); }
+H(h_vmov_drr) { c->D[r->rm] = RG(r->rd) | ((uint64_t)RG(r->ra) << 32); NEXT(); }
+H(h_vmov_rss) { uint32_t a = SW(c)[r->rm], b = SW(c)[r->rm + 1]; RG(r->rd) = a; RG(r->ra) = b; NEXT(); }
+H(h_vmov_ssr) { SW(c)[r->rm] = RG(r->rd); SW(c)[r->rm + 1] = RG(r->ra); NEXT(); }
+
+/* VLDR / VSTR: rd = word (S) or D index, imm = offset (or the address, _a) */
+H(h_vldr_s)   { SYNC(); SW(c)[r->rd] = rd32(RG(r->rn) + r->imm); NEXT(); }
+H(h_vldr_s_a) { SYNC(); SW(c)[r->rd] = rd32(r->imm); NEXT(); }
+H(h_vldr_d)   { SYNC(); uint32_t a = RG(r->rn) + r->imm; uint64_t lo = rd32(a), hi = rd32(a + 4); c->D[r->rd] = lo | (hi << 32); NEXT(); }
+H(h_vldr_d_a) { SYNC(); uint32_t a = r->imm; uint64_t lo = rd32(a), hi = rd32(a + 4); c->D[r->rd] = lo | (hi << 32); NEXT(); }
+H(h_vstr_s)   { SYNC(); wr32(RG(r->rn) + r->imm, SW(c)[r->rd]); NEXT(); }
+H(h_vstr_d)
+{
+    uint32_t a = RG(r->rn) + r->imm;
+    if (CROSS(a, 8)) GENK();
+    SYNC();
+    wr32(a, (uint32_t)c->D[r->rd]); wr32(a + 4, (uint32_t)(c->D[r->rd] >> 32));
+    NEXT();
+}
+/* VLDM / VSTM / VPUSH / VPOP: rd = first word, ra = words, x bit 0 = writeback, bit 1 = decrement before */
+H(h_vldm)
+{
+    uint32_t base = RG(r->rn), n = r->ra * 4u, a = (r->x & 2) ? base - n : base;
+    if (CROSS(a, n)) GENK();
+    SYNC();
+    __builtin_memcpy(SW(c) + r->rd, gptr(a), n);
+    if (r->x & 1) RG(r->rn) = (r->x & 2) ? base - n : base + n;
+    NEXT();
+}
+H(h_vstm)
+{
+    uint32_t base = RG(r->rn), n = r->ra * 4u, a = (r->x & 2) ? base - n : base;
+    if (CROSS(a, n)) GENK();
+    SYNC();
+    __builtin_memcpy(gptr(a), SW(c) + r->rd, n);
+    if (r->x & 1) RG(r->rn) = (r->x & 2) ? base - n : base + n;
+    NEXT();
+}
+/* VLD1 / VST1 (multiple, any element size: the bytes are in memory order either way): rd = first D, ra = registers,
+ * x = 0 no writeback, 1 by the size, 2 by Rm */
+H(h_vld1)
+{
+    uint32_t a = RG(r->rn), n = r->ra * 8u;
+    if (CROSS(a, n)) GENK();
+    SYNC();
+    __builtin_memcpy(&c->D[r->rd], gptr(a), n);
+    if (r->x) RG(r->rn) = a + (r->x == 1 ? n : RG(r->rm));
+    NEXT();
+}
+H(h_vst1)
+{
+    uint32_t a = RG(r->rn), n = r->ra * 8u;
+    if (CROSS(a, n)) GENK();
+    SYNC();
+    __builtin_memcpy(gptr(a), &c->D[r->rd], n);
+    if (r->x) RG(r->rn) = a + (r->x == 1 ? n : RG(r->rm));
+    NEXT();
+}
+/* VMOV.32 between a core register (rd) and a D lane (word index rm) */
+H(h_vmov_rsc) { RG(r->rd) = SW(c)[r->rm]; NEXT(); }
+H(h_vmov_scr) { SW(c)[r->rm] = RG(r->rd); NEXT(); }
+
+/* Advanced SIMD data processing: the decoder's own entry on the A32 form (imm; the Thumb word in k64 for events) */
+H(h_neondp)
+{
+    arm32_event ev = arm32_neon_dp_a32(cpu, r->imm);
+    if (ev) { if (ev == ARM32_EV_UNDEFINED) cpu->event_insn = (uint32_t)r->k64; EV_EXIT(ev); }
+    NEXT();
+}
+/* and its most common integer forms: ra = registers (1 or 2, even numbers for 2), k64 = lane sign bits (add / sub) */
+#define NEON3(name, expr)                                                                                    \
+    H(name) { for (unsigned i = 0; i < r->ra; i++) { uint64_t x = c->D[r->rn + i], y = c->D[r->rm + i], d = c->D[r->rd + i]; (void)d; c->D[r->rd + i] = (expr); } NEXT(); }
+NEON3(h_vand, x & y)
+NEON3(h_vbic, x & ~y)
+NEON3(h_vorr, x | y)
+NEON3(h_veor, x ^ y)
+NEON3(h_vbsl, (d & x) | (~d & y))
+NEON3(h_vadd_i, ((x & ~r->k64) + (y & ~r->k64)) ^ ((x ^ y) & r->k64))
+NEON3(h_vsub_i, ((x | r->k64) - (y & ~r->k64)) ^ ((x ^ ~y) & r->k64))
+
+/* LDM / STM (IA or DB; not SP-only PUSH / POP, not with PC): imm = list, ra = count, x bit 0 = writeback,
+ * bit 1 = decrement before. Loads read everything before any register changes, as the decoders do. */
+H(h_ldm)
+{
+    uint32_t base = RG(r->rn), n = r->ra * 4u, a = (r->x & 2) ? base - n : base, vals[15];
+    SYNC();
+    for (uint32_t l = r->imm; l; l &= l - 1, a += 4) vals[__builtin_ctz(l)] = rd32(a);
+    if ((r->x & 1) && !(r->imm & (1u << r->rn))) RG(r->rn) = (r->x & 2) ? base - n : base + n;
+    for (uint32_t l = r->imm; l; l &= l - 1) RG(__builtin_ctz(l)) = vals[__builtin_ctz(l)];
+    NEXT();
+}
+H(h_stm)
+{
+    uint32_t base = RG(r->rn), n = r->ra * 4u, a = (r->x & 2) ? base - n : base;
+    if (CROSS(a, n)) GENK();
+    SYNC();
+    for (uint32_t l = r->imm; l; l &= l - 1, a += 4) wr32(a, RG(__builtin_ctz(l)));
+    if (r->x & 1) RG(r->rn) = (r->x & 2) ? base - n : base + n;
+    NEXT();
+}
+/* MRC p15 TPIDRURW / TPIDRURO: the TEB pointer reads of every API call */
+H(h_mrc_tpidrurw) { RG(r->rd) = cpu->tpidrurw; NEXT(); }
+H(h_mrc_tpidruro) { RG(r->rd) = cpu->tpidruro; NEXT(); }
+
 /* ======================= decoding into records ======================= */
 static inline void set3(prec *p, hfn fn, unsigned rd, unsigned rn, unsigned rm)
 {
@@ -432,6 +635,145 @@ static inline void set3(prec *p, hfn fn, unsigned rd, unsigned rn, unsigned rm)
 static inline void seti(prec *p, hfn fn, unsigned rd, unsigned rn, uint32_t imm)
 {
     p->fn = fn; p->rd = (uint8_t)rd; p->rn = (uint8_t)rn; p->imm = imm;
+}
+
+/* VFP / Advanced SIMD / coprocessor space (T32 outside IT): the fast records, else the generic one (p->fn stays) */
+#define SNUM(v, b) (((v) << 1) | (b))
+#define DNUM(v, b) (((b) << 4) | (v))
+static void cls_cp(prec *p, uint32_t insn)
+{
+    uint32_t pcv = p->pc + 4;
+    p->k64 = insn;
+    if ((insn & 0xef000000u) == 0xef000000u) {          /* Advanced SIMD data processing */
+        uint32_t a32 = 0xf2000000u | (BIT(insn, 28) << 24) | (insn & 0x00ffffffu);
+        unsigned U = BIT(a32, 24), D = BIT(a32, 22), N = BIT(a32, 7), Q = BIT(a32, 6), M = BIT(a32, 5);
+        unsigned d = DNUM(BITS(a32, 15, 12), D), n = DNUM(BITS(a32, 19, 16), N), m = DNUM(a32 & 15, M);
+        p->fn = h_neondp; p->imm = a32;
+        if (!BIT(a32, 23) && !(Q && ((d | n | m) & 1))) {   /* 3 registers of the same length */
+            unsigned A = BITS(a32, 11, 8), B = BIT(a32, 4), C = BITS(a32, 21, 20);
+            static const uint64_t sign[4] = { 0x8080808080808080ull, 0x8000800080008000ull, 0x8000000080000000ull, 0x8000000000000000ull };
+            hfn f = 0;
+            if (A == 1 && B == 1) {
+                static const hfn lg[8] = { h_vand, h_vbic, h_vorr, 0, h_veor, h_vbsl, 0, 0 };
+                f = lg[(U << 2) | C];
+            } else if (A == 8 && B == 0) {
+                f = U ? h_vsub_i : h_vadd_i;
+                p->k64 = sign[C];
+            }
+            if (f) { set3(p, f, d, n, m); p->ra = (uint8_t)(Q ? 2 : 1); }
+            else p->k64 = insn;
+        }
+        return;
+    }
+    if ((insn & 0xff100000u) == 0xf9000000u) {          /* element / structure load / store: VLD1 / VST1 multiple */
+        unsigned type = BITS(insn, 11, 8), align = BITS(insn, 5, 4), rn = BITS(insn, 19, 16), rm = insn & 15;
+        unsigned d = DNUM(BITS(insn, 15, 12), BIT(insn, 22)), nregs;
+        if (BIT(insn, 23) || rn == 15) return;
+        switch (type) {
+        case 7:  nregs = 1; if (align & 2) return; break;
+        case 10: nregs = 2; if (align == 3) return; break;
+        case 6:  nregs = 3; if (align & 2) return; break;
+        case 2:  nregs = 4; break;
+        default: return;
+        }
+        if (d + nregs > 32) return;
+        set3(p, BIT(insn, 21) ? h_vld1 : h_vst1, d, rn, rm);
+        p->ra = (uint8_t)nregs;
+        p->x = (uint8_t)(rm == 15 ? 0 : rm == 13 ? 1 : 2);
+        return;
+    }
+    unsigned coproc = BITS(insn, 11, 8), rt = BITS(insn, 15, 12);
+    if (coproc == 15) {                                 /* MRC p15, 0, Rt, c13, c0, 2 / 3 */
+        if ((insn & 0xffff0fffu) == 0xee1d0f50u && rt != 15) { p->fn = h_mrc_tpidrurw; p->rd = (uint8_t)rt; }
+        if ((insn & 0xffff0fffu) == 0xee1d0f70u && rt != 15) { p->fn = h_mrc_tpidruro; p->rd = (uint8_t)rt; }
+        return;
+    }
+    if ((coproc & 0xe) != 0xa || BIT(insn, 28)) return;
+    unsigned dbl = BIT(insn, 8), D = BIT(insn, 22), N = BIT(insn, 7), M = BIT(insn, 5);
+    unsigned vd = BITS(insn, 15, 12), vn = BITS(insn, 19, 16), vm = insn & 15;
+    if ((insn & 0xffe00000u) == 0xec400000u) {          /* VMOV two core registers <-> D / two S */
+        unsigned rt2 = vn;
+        if ((insn & 0xd0) != 0x10 || rt == 15 || rt2 == 15) return;
+        if (dbl) set3(p, BIT(insn, 20) ? h_vmov_rrd : h_vmov_drr, rt, 0, DNUM(vm, M));
+        else {
+            if (SNUM(vm, M) == 31) return;
+            set3(p, BIT(insn, 20) ? h_vmov_rss : h_vmov_ssr, rt, 0, SNUM(vm, M));
+        }
+        p->ra = (uint8_t)rt2;
+        return;
+    }
+    if ((insn & 0xfe000000u) == 0xec000000u) {          /* VLDR / VSTR / VLDM / VSTM */
+        unsigned pp = BIT(insn, 24), u = BIT(insn, 23), w = BIT(insn, 21), l = BIT(insn, 20), rn = vn;
+        uint32_t imm8 = insn & 0xff, off = u ? imm8 * 4 : 0u - imm8 * 4;
+        unsigned reg = dbl ? DNUM(vd, D) : SNUM(vd, D);
+        if (pp && !w) {
+            if (rn == 15) {
+                if (l) seti(p, dbl ? h_vldr_d_a : h_vldr_s_a, reg, 0, (pcv & ~3u) + off);
+                return;
+            }
+            seti(p, l ? (dbl ? h_vldr_d : h_vldr_s) : (dbl ? h_vstr_d : h_vstr_s), reg, rn, off);
+            return;
+        }
+        if (rn == 15 || !imm8 || !((!pp && u) || (pp && !u && w))) return;
+        if (dbl ? ((imm8 & 1) || reg + imm8 / 2 > 32) : reg + imm8 > 32) return;
+        set3(p, l ? h_vldm : h_vstm, dbl ? 2 * reg : reg, rn, 0);
+        p->ra = (uint8_t)imm8;
+        p->x = (uint8_t)(w | (pp << 1));
+        return;
+    }
+    if ((insn & 0xff000000u) != 0xee000000u) return;
+    if (!BIT(insn, 4)) {                                /* data processing */
+        unsigned opc1 = (BIT(insn, 23) << 2) | BITS(insn, 21, 20), op = BIT(insn, 6), opc3 = BITS(insn, 7, 6);
+        unsigned d = dbl ? DNUM(vd, D) : SNUM(vd, D), n = dbl ? DNUM(vn, N) : SNUM(vn, N), m = dbl ? DNUM(vm, M) : SNUM(vm, M);
+        static const hfn ar[7][2][2] = {
+            { { h_vmla_s, h_vmla_d }, { h_vmls_s, h_vmls_d } }, { { h_vnmls_s, h_vnmls_d }, { h_vnmla_s, h_vnmla_d } },
+            { { h_vmul_s, h_vmul_d }, { h_vnmul_s, h_vnmul_d } }, { { h_vadd_s, h_vadd_d }, { h_vsub_s, h_vsub_d } },
+            { { h_vdiv_s, h_vdiv_d }, { 0, 0 } }, { { h_vfnms_s, h_vfnms_d }, { h_vfnma_s, h_vfnma_d } },
+            { { h_vfma_s, h_vfma_d }, { h_vfms_s, h_vfms_d } } };
+        if (opc1 < 7) { if (ar[opc1][op][dbl]) set3(p, ar[opc1][op][dbl], d, n, m); return; }
+        if (opc1 != 7) return;
+        if (!op) {                                      /* VMOV immediate (VFPExpandImm) */
+            unsigned imm8 = (vn << 4) | vm, sign = BIT(imm8, 7), b6 = BIT(imm8, 6);
+            if (dbl) {
+                uint32_t e = ((uint32_t)!b6 << 10) | (b6 ? 0x3fcu : 0) | BITS(imm8, 5, 4);
+                seti(p, h_vmovi_d, d, 0, (sign << 31) | (e << 20) | ((imm8 & 15) << 16));
+            } else {
+                uint32_t e = ((uint32_t)!b6 << 7) | (b6 ? 0x7cu : 0) | BITS(imm8, 5, 4);
+                seti(p, h_vmovi_s, d, 0, (sign << 31) | (e << 23) | ((imm8 & 15) << 19));
+            }
+            return;
+        }
+        switch (vn) {                                   /* opc2 */
+        case 0: set3(p, opc3 == 1 ? (dbl ? h_vmovr_d : h_vmovr_s) : (dbl ? h_vabs_d : h_vabs_s), d, 0, m); return;
+        case 1: set3(p, opc3 == 1 ? (dbl ? h_vneg_d : h_vneg_s) : (dbl ? h_vsqrt_d : h_vsqrt_s), d, 0, m); return;
+        case 4: case 5:
+            set3(p, h_vcmp, d, 0, m);
+            p->x = (uint8_t)(BIT(insn, 7) | ((vn == 5) << 1) | (dbl << 2));
+            return;
+        case 7:
+            if (opc3 == 3) { if (dbl) set3(p, h_vcvt_sd, SNUM(vd, D), 0, m); else set3(p, h_vcvt_ds, DNUM(vd, D), 0, m); }
+            return;
+        case 8:
+            set3(p, h_vcvt_if, d, 0, SNUM(vm, M));
+            p->x = (uint8_t)(BIT(insn, 7) | (dbl << 1));
+            return;
+        case 12: case 13:
+            set3(p, h_vcvt_fi, SNUM(vd, D), 0, m);
+            p->x = (uint8_t)((vn == 13) | (dbl << 1) | (BIT(insn, 7) << 2));
+            return;
+        }
+        return;
+    }
+    unsigned l = BIT(insn, 20), a = BITS(insn, 23, 21);
+    if (rt == 15 && !(l && a == 7 && vn == 1 && !dbl)) return;
+    if (!dbl) {
+        if (a == 0) { set3(p, l ? h_vmov_rs : h_vmov_sr, rt, 0, SNUM(vn, N)); return; }
+        if (a == 7 && l && vn == 1) { p->fn = rt == 15 ? h_vmrs_apsr : h_vmrs; p->rd = (uint8_t)rt; }
+        return;
+    }
+    /* VMOV.32 core <-> scalar: opc = 0 or 4 (bit 21 = the lane), not VDUP (bit 23 when storing, U when loading) */
+    if (BIT(insn, 23) || BIT(insn, 22) || BITS(insn, 6, 5)) return;
+    set3(p, l ? h_vmov_rsc : h_vmov_scr, rt, 0, 2 * DNUM(vn, N) + BIT(insn, 21));
 }
 
 /* 16-bit Thumb outside IT blocks (thumb16.c with in_it = 0). *term: the block ends after it. */
@@ -590,11 +932,19 @@ static void cls_t32(prec *p, uint32_t insn, int *term)
         if ((op2 & 0x64) == 0x00) {                     /* LDM / STM: PUSH.W / POP.W */
             unsigned op = BITS(insn, 24, 23), w = BIT(insn, 21), l = BIT(insn, 20), rn = BITS(insn, 19, 16);
             uint32_t list = insn & 0xffff;
-            if (rn != 13 || !w || !list || (list & (1u << 13))) return;
-            if (!l && op == 2 && !(list & 0x8000)) { p->fn = h_push; p->imm = list; p->ra = (uint8_t)__builtin_popcount(list); }
-            if (l && op == 1) {
-                p->fn = (list & 0x8000) ? h_pop_pc : h_pop; p->imm = list;
-                if (list & 0x8000) *term = 1;
+            if (rn == 13 && w && list && !(list & (1u << 13))) {
+                if (!l && op == 2 && !(list & 0x8000)) { p->fn = h_push; p->imm = list; p->ra = (uint8_t)__builtin_popcount(list); }
+                if (l && op == 1) {
+                    p->fn = (list & 0x8000) ? h_pop_pc : h_pop; p->imm = list;
+                    if (list & 0x8000) *term = 1;
+                }
+                if (p->fn != h_gen32) return;
+            }
+            if ((op == 1 || op == 2) && rn != 15 && list && !(list & 0x8000)) {
+                seti(p, l ? h_ldm : h_stm, 0, rn, list);
+                p->ra = (uint8_t)__builtin_popcount(list);
+                p->x = (uint8_t)(w | ((op == 2) << 1));
+                p->k64 = insn;
             }
             return;
         }
@@ -660,7 +1010,8 @@ static void cls_t32(prec *p, uint32_t insn, int *term)
             if (f) { set3(p, f, rd, rn, rm); p->x = (uint8_t)t; p->ra = (uint8_t)imm5; }
             return;
         }
-        return;                                         /* coprocessor / SIMD */
+        cls_cp(p, insn);                                /* coprocessor / SIMD */
+        return;
     }
 
     if (op1 == 2) {
@@ -769,6 +1120,10 @@ static void cls_t32(prec *p, uint32_t insn, int *term)
         static const hfn rr[8] = { h_ldrb_rr, h_ldrh_rr, h_ldrsb_rr, h_ldrsh_rr, h_ldr_rr, h_strb_rr, h_strh_rr, h_str_rr };
         static const hfn pre[8] = { h_ldrb_pre, h_ldrh_pre, h_ldrsb_pre, h_ldrsh_pre, h_ldr_pre, h_strb_pre, h_strh_pre, h_str_pre };
         static const hfn post[8] = { h_ldrb_post, h_ldrh_post, h_ldrsb_post, h_ldrsh_post, h_ldr_post, h_strb_post, h_strh_post, h_str_post };
+        if (rt == 15 && l && size < 2 && (rn == 15 || BIT(insn, 23) || BIT(insn, 11) || BITS(insn, 11, 6) == 0)) {
+            p->fn = h_nop;                              /* PLD / PLI */
+            return;
+        }
         if (size == 3 || (!l && sgn) || rt == 15) return;
         if (l && !sgn && size == 2) k = 4;
         if (l && sgn && size == 2) return;              /* no LDRSW */
@@ -794,7 +1149,7 @@ static void cls_t32(prec *p, uint32_t insn, int *term)
         }
         return;
     }
-    if ((op2 & 0x71) == 0x10) return;                   /* SIMD element / structure load / store */
+    if ((op2 & 0x71) == 0x10) { cls_cp(p, insn); return; }   /* SIMD element / structure load / store */
     if ((op2 & 0x70) == 0x20) {                         /* data processing (register) */
         unsigned o1 = BITS(insn, 23, 20), o2 = BITS(insn, 7, 4);
         unsigned rn = BITS(insn, 19, 16), rd = BITS(insn, 11, 8), rm = insn & 15;
@@ -841,6 +1196,7 @@ static void cls_t32(prec *p, uint32_t insn, int *term)
         if (f) { set3(p, f, rlo, rn, rm); p->ra = (uint8_t)rhi; }
         return;
     }
+    if (op2 & 0x40) cls_cp(p, insn);                    /* Advanced SIMD data processing, coprocessor */
 }
 
 /* A32: all generic; the block ends at what is (or is likely to be) a branch or an event */

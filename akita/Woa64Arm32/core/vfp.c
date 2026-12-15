@@ -634,3 +634,10 @@ arm32_event arm32_vfp_neon(arm32_cpu *cpu, exec_state *es, uint32_t insn, int th
         return ARM32_EV_NONE;
     }
 }
+
+/* the block engine's entries (block.c): the same semantics without the decoding */
+uint32_t arm32_vfp_to_int(arm32_cpu *cpu, unsigned dbl, unsigned r, int is_signed, unsigned rmode)
+{
+    return fp_to_int(cpu, cvt_src(cpu, dbl, r), is_signed, rmode, 32);
+}
+arm32_event arm32_neon_dp_a32(arm32_cpu *cpu, uint32_t a32) { return neon_dp(cpu, a32); }

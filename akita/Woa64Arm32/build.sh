@@ -21,7 +21,7 @@ if [ "$1" = test ]; then
     TESTS="$ROOT/tests/test_main.c $ROOT/tests/test_ntdll.c $ROOT/tests/test_blocks.c"
     ${CC:-clang} $TF -DARM32_NO_BLOCKS -o "$T/arm32test-plain" $CORE $TESTS -lm -lpthread
     ${CC:-clang} $TF -o "$T/arm32test" $CORE $TESTS -lm -lpthread
-    clang --target=armv7a-none-eabi -mthumb -mcpu=cortex-a15 -mfloat-abi=hard -mfpu=vfpv4 -O2 -ffreestanding -fno-builtin \
+    clang --target=armv7a-none-eabi -mthumb -mcpu=cortex-a15 -mfloat-abi=hard -mfpu=neon-vfpv4 -O2 -ffreestanding -fno-builtin \
         -ffunction-sections -c "$ROOT/tests/lockstep_guest.c" -o "$T/guest.o"
     ld.lld -T "$ROOT/tests/guest.ld" -o "$T/guest.elf" "$T/guest.o"
     llvm-objcopy -O binary "$T/guest.elf" "$T/guest.bin"

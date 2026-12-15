@@ -51,7 +51,7 @@ static void show_diff(const ARM32_CONTEXT *a, const ARM32_CONTEXT *b)
 /* ---------------- lockstep against the plain interpreter ---------------- */
 static int lockstep(const char *bin)
 {
-    static const unsigned scale[7] = { 2, 2, 1, 1, 10, 2, 5 };
+    static const unsigned scale[8] = { 2, 2, 1, 1, 10, 2, 5, 16 };
     uint8_t *ma = new_space(), *mb = new_space();
     FILE *f = fopen(bin, "rb");
     if (!f) { perror(bin); return 1; }
@@ -63,7 +63,7 @@ static int lockstep(const char *bin)
     struct arm32_cache *k = arm32_cache_new();
     unsigned seed = 12345;
     for (int pass = 0; pass < 2; pass++)
-    for (unsigned id = 0; id < 7; id++) {
+    for (unsigned id = 0; id < 8; id++) {
         static ARM32_CONTEXT ca, cb;
         arm32_cpu a, b;
         memset(&ca, 0, sizeof ca); memset(&a, 0, sizeof a);
@@ -336,6 +336,49 @@ static void setup_pop(ARM32_CONTEXT *c) { c->R[13] = BAD - 8; c->R[5] = 0x55; } 
 static void setup_push(ARM32_CONTEXT *c) { c->R[13] = BAD + 24; }                  /* PUSH {r0-r7}: faults after 2 */
 static void setup_bx(ARM32_CONTEXT *c) { c->R[3] = BAD | 1; }
 
+
+/* VFP / Advanced SIMD and LDM / STM accesses that fault part-way or at once: registers, the words stored before the
+ * fault and the base register as the plain interpreter leaves them */
+static uint32_t g_r3, g_sp;
+static void setup_simd(ARM32_CONTEXT *c)
+{
+    c->R[3] = g_r3; c->R[2] = 40;
+    if (g_sp) c->R[13] = g_sp;
+    for (int i = 0; i < 8; i++) c->R[i == 3 ? 12 : i] = 0x11111111u * (i + 1);
+    for (int i = 0; i < 32; i++) c->D[i] = 0x0101010101010101ull * (i + 1) ^ 0x8000000000000000ull;
+}
+static void fault_case_mem(const char *name, uint32_t insn, uint32_t r3, uint32_t sp)
+{
+    char msg[160];
+    uint32_t pc = 0x86000;
+    put16(pc, t_movs(0, 1)); put32t(pc + 2, insn); put16(pc + 6, t_movs(4, 4)); put16(pc + 8, T_UDF);
+    arm32_invalidate(pc, 10);
+    g_r3 = r3; g_sp = sp;
+    for (int rep = 0; rep < 3; rep++) {
+        static uint8_t mem_a[0x100], mem_b[0x100];
+        reset_cpu(pc, 1);
+        setup_simd(&ctx);
+        ARM32_CONTEXT init = ctx;
+        arm32_event ev, rev;
+        memset(M + BAD - 0x100, 0x5a, 0x100);
+        int fa = run_catch(&cpu, 100000, &ev);
+        memcpy(mem_a, M + BAD - 0x100, 0x100);
+        static ARM32_CONTEXT c2;
+        arm32_cpu p;
+        c2 = init;
+        memset(&p, 0, sizeof p);
+        p.ctx = &c2;
+        memset(M + BAD - 0x100, 0x5a, 0x100);
+        int fb = run_catch(&p, 100000, &rev);
+        memcpy(mem_b, M + BAD - 0x100, 0x100);
+        int ok = fa && fb && same_ctx(&ctx, &c2) && !memcmp(mem_a, mem_b, sizeof mem_a);
+        snprintf(msg, sizeof msg, "fault mid-instruction: %s (run %d): pc %08x / %08x%s", name, rep, ctx.R[15], c2.R[15],
+                 memcmp(mem_a, mem_b, sizeof mem_a) ? ", memory differs" : "");
+        check(ok, msg);
+        if (!ok) show_diff(&ctx, &c2);
+    }
+}
+
 static void test_faults(void)
 {
     struct sigaction sa;
@@ -375,6 +418,20 @@ static void test_faults(void)
     uint32_t f = 0x85000;                          /* a branch into the bad page: the fetch faults, PC = target */
     put16(f, t_movs(0, 1)); put16(f + 2, t_bx(3)); put16(f + 4, T_UDF);
     fault_case("fetch after bx", f, setup_bx);
+
+    fault_case_mem("vldmia {d0-d3}, third double faults", 0xec930b08u, BAD - 16, 0);
+    fault_case_mem("vstmdb! {d0-d3}, two stored", 0xed230b08u, BAD + 16, 0);
+    fault_case_mem("vldmia! {s3-s9}, at once", 0xecf31a07u, BAD, 0);
+    fault_case_mem("vstmia! {s3-s9}, five stored", 0xece31a07u, BAD - 20, 0);
+    fault_case_mem("vld1.8 {d0-d3}!, across", 0xf923020du, BAD - 8, 0);
+    fault_case_mem("vst1.8 {d0-d3}!, 8 bytes stored", 0xf903020du, BAD - 8, 0);
+    fault_case_mem("vst1.8 {d0-d3}!, unaligned, 13 bytes stored", 0xf903020du, BAD - 13, 0);
+    fault_case_mem("vst1.32 {d4, d5}, r2: at once", 0xf9034a82u, BAD, 0);
+    fault_case_mem("vstr d0, high word faults", 0xed030b01u, BAD, 0);
+    fault_case_mem("vldr d1, high word faults", 0xed131b01u, BAD, 0);
+    fault_case_mem("stmia.w r3!, 3 stored", 0xe8a300f7u, BAD - 12, 0);
+    fault_case_mem("ldmia.w r3 {r4-r9}, last faults", 0xe89303f0u, BAD - 20, 0);
+    fault_case_mem("vpush {d8-d11}, two stored", 0xed2d8b08u, 0, BAD + 16);
 
     mprotect(M + BAD, 0x1000, PROT_READ | PROT_WRITE);
     signal(SIGSEGV, SIG_DFL);
