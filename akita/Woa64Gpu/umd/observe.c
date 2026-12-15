@@ -58,6 +58,7 @@ typedef struct OBJ {
     UCHAR   Samples, Pad;
     ULONG   Info;                       /* as W64UMD_OBJECT.Info */
     ULONG   Extra;
+    ULONG   Pitch;                      /* an opened surface's (the miniport's), 0: not known */
     ULONG   NextFree;
 } OBJ;
 
@@ -814,11 +815,11 @@ static void OpenResource(void *hDev, const W64D_OPENRESOURCE *a, const void *h)
     W64UMD_RESCLASS r;
     OBJ *o;
     USHORT c;
-    ULONG Km = 0, W = 0, H = 0, Fmt = 0;
+    ULONG Km = 0, W = 0, H = 0, Fmt = 0, Pitch = 0;
 
     if (gShadowOn && gO.Describe != NULL && a != NULL && a->NumAllocations >= 1 && a->pOpenAllocationInfo != NULL) {
         Km = a->pOpenAllocationInfo[0];
-        if (Km == 0 || gO.Describe(hDev, Km, &W, &H, &Fmt) != 0 || w64c_format_bytes(Fmt) != 4 || W == 0 || H == 0 ||
+        if (Km == 0 || gO.Describe(hDev, Km, &W, &H, &Fmt, &Pitch) != 0 || w64c_format_bytes(Fmt) != 4 || W == 0 || H == 0 ||
             W > 0xFFFF || H > 0xFFFF) {
             Km = 0;
         }
@@ -839,6 +840,7 @@ static void OpenResource(void *hDev, const W64D_OPENRESOURCE *a, const void *h)
             o->Hgt = (USHORT)H;
             o->Format = (USHORT)Fmt;
             o->Extra = Km;
+            o->Pitch = Pitch;
         }
     }
 }
@@ -1626,6 +1628,7 @@ static ULONG Snap(ULONG Id)
     if (o->Dim == 0xFF && o->Extra != 0) {
         p->Status = W64C_S_SURFACE;                     /* the miniport reads it (step A2) */
         p->Km = o->Extra;
+        p->Pitch = o->Pitch;
     } else if (s != NULL && s->Status != W64C_S_UNKNOWN) {
         if (c->SnapBytes + s->Bytes <= SNAP_ALL_MOST && (p->Data = (UCHAR *)gO.Alloc(s->Bytes)) != NULL) {
             memcpy(p->Data, s->Data, s->Bytes);
@@ -1766,6 +1769,7 @@ static void CaptureEnd(void *hDev)
         return;
     }
     c->Frame = gFrames - 1;
+    c->OnePass = (gO.Config & W64UMD_CFG_REPLAY_KEEP) != 0;
     c->Shadows = gShadowCount;
     c->ShadowBytes = gShadowBytes;
     c->ShadowsRefused = gShadowRefused + gShadowLost;

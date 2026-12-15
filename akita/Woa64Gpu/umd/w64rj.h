@@ -199,7 +199,9 @@ typedef struct W64RJ_A1INFO {
     ULONG   Format;                     /* the target's DXGI format */
     ULONG   Snaps, SnapBytes, SnapsUnknown, Shadows;    /* the capture's */
     ULONG   Surfaces;                   /* W64RJ_R_SURFACE surfaces (each has a record per pass) */
-    ULONG   Reserved[3];
+    ULONG   Passes;                     /* 2; 1: nothing stood in, drawn once (Target2Buffer is TargetBuffer; the
+                                           buffers no record fills are not used) */
+    ULONG   Reserved[2];
     W64RJ_A1DRAW Draw[W64RJ_A1_DRAWS];
 } W64RJ_A1INFO;                         /* 0x40 + 0x300 */
 

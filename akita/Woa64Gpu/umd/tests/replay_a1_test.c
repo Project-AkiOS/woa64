@@ -666,6 +666,7 @@ static int SurfRead(void *Ctx, ULONG Km, UCHAR *Dst, ULONG Pitch, ULONG W, ULONG
 #define SURF_KM(Id)     (0x40000000u | (Id))
 #define SURF_W          1440u
 #define SURF_H          3200u
+#define SURF_PITCH      6016u           /* (Content 3: the surface's own, 1440 * 4 rounded up to 256) */
 
 /* the snapshot of resource Id (one per resource: the r152 frame writes none between its draws); Content: made-up
    bytes for what the UMD would shadow (buffers, textures of a known size and format); 2: opened resources too, as
@@ -685,10 +686,11 @@ static ULONG SnapOfRes(W64U_CAPTURE *c, const REPORT *r, ULONG Id, ULONG ViewFor
     if (c->Snaps == W64C_SNAPS) {
         return W64C_NONE;
     }
-    if (Content == 2 && o != NULL && o->Kind == 1 && o->Dim == 0xFF) {
+    if (Content >= 2 && o != NULL && o->Kind == 1 && o->Dim == 0xFF) {
         s = NewSnap(c, Id, W64C_S_UNKNOWN, 0xFF, (USHORT)ViewFormat, SURF_W, SURF_H, 0, 0);
         s->Status = W64C_S_SURFACE;
         s->Km = SURF_KM(Id);
+        s->Pitch = Content == 3 ? SURF_PITCH : 0;
         return c->Snaps - 1;
     }
     if (o == NULL || o->Kind != 1 || (o->Dim != 1 && o->Dim != 3) ||
@@ -1186,8 +1188,11 @@ static void Walk(const W64U_CAPTURE *Cap, const LOADED *L, WALK *w)
             w->Fragments++;
         }
     }
-    CHECK(w->Idvs == 2 * NOrder && w->Fragments == 2 && Fbd[0] != Fbd[1], "stream: %u RUN_IDVS for %u draws, %u "
-          "RUN_FRAGMENT", w->Idvs, NOrder, w->Fragments);
+    {
+        ULONG Np = Info->Passes == 1 ? 1 : 2;
+        CHECK(w->Idvs == Np * NOrder && w->Fragments == Np && (Np == 1 || Fbd[0] != Fbd[1]), "stream: %u RUN_IDVS for "
+              "%u draws, %u RUN_FRAGMENT, %u passes", w->Idvs, NOrder, w->Fragments, Np);
+    }
 }
 
 /* builds, checks, loads and walks a capture's job; returns its INFO copy */
@@ -1212,7 +1217,9 @@ static ULONG RunCapture(const char *Name, const W64U_CAPTURE *Cap, W64RJ_A1INFO 
     CHECK(w64rj_a1info(&L.V) == Info, "%s: the miniport's INFO check refuses it", Name);
     CHECK(Info != NULL && L.V.InfoBytes == sizeof(*Info) && Info->Magic == W64RJ_A1_MAGIC &&
           L.V.H->Kind == W64RJ_KIND_A1 && Info->Target2Buffer < L.V.H->Buffers &&
-          Info->Target2Buffer != L.V.H->TargetBuffer, "%s: info", Name);
+          (Info->Passes == 1 ? Info->Target2Buffer == L.V.H->TargetBuffer :
+           Info->Passes != 1 && Info->Target2Buffer != L.V.H->TargetBuffer), "%s: info (%u passes)", Name,
+          Info != NULL ? Info->Passes : 0);
     if (Info == NULL) {
         Unload(&L);
         return 98;
@@ -1695,6 +1702,37 @@ int main(int argc, char **argv)
     Why = RunCapture("r152, the surface not readable", c, &Info, &Bytes);
     gSurfFail = 0;
     CHECK(Why == 0 && Info.Draw[0].Flags == (W64RJ_D_DRAWN | W64RJ_D_SURFACE), "surface fallback");
+    FreeCapture(c);
+
+    /* the kept loop (UmdConfig KEEP): one pass where nothing stands in, the surface at its own pitch */
+    c = CaptureOfReport(&r, 3, &Found, &Unique);
+    c->OnePass = 1;
+    gSurfReads = 0;
+    Why = RunCapture("r152 with the surface, one pass", c, &Info, &Bytes);
+    CHECK(Why == 0 && Info.Passes == 1 && Info.Surfaces == 1 && gSurfReads == 1 &&
+          Info.Draw[0].Flags == (W64RJ_D_DRAWN | W64RJ_D_SURFACE), "one pass: why %u, %u passes, %u surfaces, %u "
+          "reads, draw 0 %x", Why, Info.Passes, Info.Surfaces, gSurfReads, Info.Draw[0].Flags);
+    {
+        static UCHAR Job[W64U_REPLAY_BUF];
+        ULONG W2, n = w64u_replay_a1(c, Job, sizeof(Job), &W2), Surf = 0, Fills = 0;
+        W64RJ_VIEW V;
+        if (n != 0 && w64rj_check(Job, n, &V) == 0) {
+            const UCHAR *p = V.Rec;
+            for (i = 0; i < V.H->Records; i++) {
+                const W64RJ_RECORD *Rr = (const W64RJ_RECORD *)p;
+                Surf += Rr->Type == W64RJ_R_SURFACE && Rr->D == SURF_PITCH;
+                Fills += Rr->Type == W64RJ_R_FILL && Rr->A == W64RJ_P_WORD;
+                p += sizeof(*Rr) + (Rr->Type == W64RJ_R_DATA || Rr->Type == W64RJ_R_INFO ? ((Rr->Bytes + 7) & ~7u) : 0);
+            }
+        }
+        CHECK(Surf == 1 && Fills == 1, "one pass: %u surface records at the surface's pitch, %u sentinel fills", Surf,
+              Fills);
+    }
+    FreeCapture(c);
+    c = CaptureOfReport(&r, 1, &Found, &Unique);
+    c->OnePass = 1;
+    Why = RunCapture("r152 with content, one pass asked (a pattern stands in)", c, &Info, &Bytes);
+    CHECK(Why == 0 && Info.Passes == 2, "patterns: %u passes", Info.Passes);
     FreeCapture(c);
 
     /* B0's statistics: verdicts, the worst replay, the ranges, the stops */

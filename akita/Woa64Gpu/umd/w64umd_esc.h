@@ -195,6 +195,9 @@ typedef struct W64UMD_JOB {
 #define W64UMD_CFG_REPLAY_SOON  0x10u   /* the replay armed 30 s after boot instead of 120 s (tests) */
 #define W64UMD_CFG_REPLAY_FILES 0x20u   /* the miniport writes the full-size images of A1 too (2 x 18 MB) */
 #define W64UMD_CFG_REPLAY_LOOP  0x40u   /* step B0: every Nth frame replayed, the whole boot (no single A1 job) */
+#define W64UMD_CFG_REPLAY_KEEP  0x80u   /* with LOOP: the miniport keeps its GPU address space, buffers and heap
+                                           across replays and maps shared surfaces in place; the job draws once
+                                           where nothing stands in (the B1 groundwork) */
 /* N: bits 8..15 of UmdConfig, 0 = 30 */
 #define W64UMD_CFG_REPLAY_EVERY(c) ((((c) >> 8) & 0xFFu) != 0 ? (((c) >> 8) & 0xFFu) : 30u)
 

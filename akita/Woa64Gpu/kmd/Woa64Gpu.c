@@ -142,6 +142,7 @@ static const ULONG gL2Hash[3] = { 0x36db6d, 0x5b6db6, 0x0 };
  * the monitor's per-boot trace budget (200 for all drivers).
  */
 extern void Woa64GpuHvcTrace(ULONG Tag, ULONG64 A, ULONG64 B);
+extern void Woa64GpuCacheClean(PVOID Va, SIZE_T Bytes);    /* Woa64GpuHvc.asm: DC CIVAC over the range, DSB */
 static BOOLEAN gTrace;
 static LONG gTraceLeft = 128;
 static BOOLEAN gKeep, gSelfTest;
@@ -1327,15 +1328,16 @@ static ULONG Stage2b(PDEVICE_CONTEXT Ctx)
  * One address space register set (AS1) and one group serve all: before a job the registers are pointed at the job's
  * client (the group is idle between jobs; the MMU's walks and the caches are dropped by AsProgram).
  */
-#define CLIENT_TABLES           96u
+#define CLIENT_TABLES           192u     /* (a kernel client: about 128 MiB of objects and imports) */
 
 typedef struct _GPU_BO {
     PMDL Mdl;
     PVOID UserVa;
     PVOID KernelVa;                 /* (BO_KMAP: a kernel client's) */
     ULONG64 GpuVa;
-    ULONG Bytes, Flags;
+    ULONG Bytes, Flags;             /* (BO_IMPORT: no Mdl, the pages are not ours) */
 } GPU_BO;
+#define BO_USED(B)              ((B)->Mdl != NULL || ((B)->Flags & BO_IMPORT) != 0)
 
 typedef struct _GPU_CLIENT {
     ULONG64 *Root, *Level1;
@@ -1349,6 +1351,8 @@ typedef struct _GPU_CLIENT {
 
 #define BO_KERNEL               0x80000000u     /* the driver's in a client's space (a heap): not in its process */
 #define BO_KMAP                 0x40000000u     /* (with BO_KERNEL) a kernel client's (w64csf.h): mapped in the kernel */
+#define BO_IMPORT               0x20000000u     /* (with BO_KERNEL) a kernel client's import: pages not ours */
+#define BO_CACHED               0x10000000u     /* (with BO_KMAP) the kernel's mapping cached */
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(GPU_CLIENT, GetClient)
 
 static PGPU_CLIENT gBound;          /* whose tables AS1 has (NULL: the driver's own, gLevel1) */
@@ -1480,7 +1484,7 @@ static ULONG64 ClientVa(const GPU_CLIENT *C, ULONG Bytes)
         const GPU_BO *B = &C->Bos[i];
         ULONG64 End;
 
-        if (B->Mdl == NULL || B->Bytes == 0) {
+        if (!BO_USED(B) || B->Bytes == 0) {
             continue;
         }
         End = B->GpuVa + (((ULONG64)B->Bytes + 0x1fffff) & ~0x1fffffULL);
@@ -1504,7 +1508,7 @@ static NTSTATUS BoCreate(PDEVICE_CONTEXT Ctx, PGPU_CLIENT C, const W64GPU_BO_CRE
     if (!ClientMake(C)) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    for (Slot = 0; Slot < W64GPU_BOS_MOST && C->Bos[Slot].Mdl != NULL; Slot++) {
+    for (Slot = 0; Slot < W64GPU_BOS_MOST && BO_USED(&C->Bos[Slot]); Slot++) {
     }
     if (Slot == W64GPU_BOS_MOST || C->Bytes + Bytes > W64GPU_CLIENT_MOST) {
         return STATUS_QUOTA_EXCEEDED;
@@ -1513,7 +1517,8 @@ static NTSTATUS BoCreate(PDEVICE_CONTEXT Ctx, PGPU_CLIENT C, const W64GPU_BO_CRE
     Lo.QuadPart = 0;
     Hi.QuadPart = 0xffffffffffLL;
     Skip.QuadPart = 0;
-    B->Mdl = MmAllocatePagesForMdlEx(Lo, Hi, Skip, Bytes, MmWriteCombined, MM_ALLOCATE_FULLY_REQUIRED);
+    B->Mdl = MmAllocatePagesForMdlEx(Lo, Hi, Skip, Bytes, (In->Flags & BO_CACHED) ? MmCached : MmWriteCombined,
+                                     MM_ALLOCATE_FULLY_REQUIRED);
     if (B->Mdl == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -1533,11 +1538,15 @@ static NTSTATUS BoCreate(PDEVICE_CONTEXT Ctx, PGPU_CLIENT C, const W64GPU_BO_CRE
             return STATUS_INSUFFICIENT_RESOURCES;
         }
     } else if (In->Flags & BO_KMAP) {
-        B->KernelVa = MmMapLockedPagesSpecifyCache(B->Mdl, KernelMode, MmWriteCombined, NULL, FALSE,
+        B->KernelVa = MmMapLockedPagesSpecifyCache(B->Mdl, KernelMode, (In->Flags & BO_CACHED) ? MmCached :
+                                                   MmWriteCombined, NULL, FALSE,
                                                    NormalPagePriority | MdlMappingNoExecute);
         if (B->KernelVa == NULL) {
             BoRelease(B);
             return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        if (In->Flags & BO_CACHED) {
+            Woa64GpuCacheClean(B->KernelVa, Bytes);     /* (its zeroes in memory, no line of the pages' past) */
         }
     }
     B->GpuVa = ClientVa(C, Bytes);
@@ -1662,7 +1671,9 @@ static VOID BoFree(PDEVICE_CONTEXT Ctx, PGPU_CLIENT C, GPU_BO *B)
     if (gBound == C && Ctx->Kept) {
         (void)ClientBind(Ctx, C, TRUE);
     }
-    C->Bytes -= B->Bytes;
+    if (!(B->Flags & BO_IMPORT)) {
+        C->Bytes -= B->Bytes;
+    }
     BoRelease(B);
 }
 
@@ -1680,7 +1691,7 @@ static VOID ClientFree(PDEVICE_CONTEXT Ctx, PGPU_CLIENT C)
             gBound = NULL;
         }
         for (i = 0; i < W64GPU_BOS_MOST; i++) {
-            if (C->Bos[i].Mdl != NULL) {
+            if (BO_USED(&C->Bos[i])) {
                 BoRelease(&C->Bos[i]);
             }
         }
@@ -2074,18 +2085,18 @@ static NTSTATUS KiBoCreate(PVOID Device, W64CSF_VM *Vm, ULONG Bytes, ULONG Flags
     ULONG i;
 
     RtlZeroMemory(Out, sizeof(*Out));
-    if (C == NULL || Bytes == 0 || Bytes > W64CSF_BO_MOST || (Flags & ~W64CSF_BO_EXECUTE) != 0) {
+    if (C == NULL || Bytes == 0 || Bytes > W64CSF_BO_MOST || (Flags & ~(W64CSF_BO_EXECUTE | W64CSF_BO_CACHED)) != 0) {
         return STATUS_INVALID_PARAMETER;
     }
     RtlZeroMemory(&In, sizeof(In));
     In.Version = W64GPU_VERSION;
     In.Bytes = Bytes;
-    In.Flags = Flags | BO_KERNEL | BO_KMAP;
+    In.Flags = (Flags & W64CSF_BO_EXECUTE) | BO_KERNEL | BO_KMAP | ((Flags & W64CSF_BO_CACHED) ? BO_CACHED : 0);
     (void)KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
     Status = BoCreate(Ctx, C, &In, &Bo);
     if (NT_SUCCESS(Status)) {
         for (i = 0; i < W64GPU_BOS_MOST; i++) {
-            if (C->Bos[i].Mdl != NULL && C->Bos[i].GpuVa == Bo.GpuVa) {
+            if (BO_USED(&C->Bos[i]) && C->Bos[i].GpuVa == Bo.GpuVa) {
                 Out->GpuVa = Bo.GpuVa;
                 Out->Cpu = C->Bos[i].KernelVa;
                 Out->Bytes = Bo.Bytes;
@@ -2156,6 +2167,160 @@ static NTSTATUS KiSubmit(PVOID Device, W64CSF_VM *Vm, ULONG64 StreamVa, ULONG St
     return Status;
 }
 
+/* version 2: pages not ours mapped for the GPU (an allocation's, a carve-out's): a slot, an address, the entries */
+static NTSTATUS KiBoImport(PVOID Device, W64CSF_VM *Vm, const PFN_NUMBER *Pfn, ULONG Pages, ULONG Flags,
+                           W64CSF_BO *Out)
+{
+    PDEVICE_CONTEXT Ctx = (PDEVICE_CONTEXT)Device;
+    PGPU_CLIENT C = (PGPU_CLIENT)Vm;
+    NTSTATUS Status = STATUS_SUCCESS;
+    ULONG Slot, i, Bytes;
+    GPU_BO *B = NULL;
+
+    RtlZeroMemory(Out, sizeof(*Out));
+    if (C == NULL || Pfn == NULL || Pages == 0 || Pages > W64CSF_IMPORT_MOST || (Flags & ~W64CSF_BO_READONLY) != 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    for (i = 0; i < Pages; i++) {
+        if (Pfn[i] == 0 || ((ULONG64)Pfn[i] << 12 & ~PTE_ADDR) != 0) {
+            return STATUS_INVALID_PARAMETER;
+        }
+    }
+    Bytes = Pages * GPU_PAGE;
+    (void)KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+    for (Slot = 0; Slot < W64GPU_BOS_MOST && BO_USED(&C->Bos[Slot]); Slot++) {
+    }
+    if (Slot == W64GPU_BOS_MOST) {
+        Status = STATUS_QUOTA_EXCEEDED;
+    } else if (!ClientMake(C)) {
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (NT_SUCCESS(Status)) {
+        B = &C->Bos[Slot];
+        B->GpuVa = ClientVa(C, Bytes);
+        for (i = 0; i < Pages; i++) {
+            volatile ULONG64 *E = ClientEntry(C, B->GpuVa + (ULONG64)i * GPU_PAGE, TRUE);
+
+            if (E == NULL) {
+                while (i-- != 0) {
+                    *ClientEntry(C, B->GpuVa + (ULONG64)i * GPU_PAGE, FALSE) = 0;
+                }
+                RtlZeroMemory(B, sizeof(*B));
+                Status = STATUS_INSUFFICIENT_RESOURCES;
+                break;
+            }
+            *E = ((ULONG64)Pfn[i] << 12 & PTE_ADDR) | ((Flags & W64CSF_BO_READONLY) ? PTE_RO : PTE_RW) | PTE_NX |
+                 (ULONG64)ATTR_CACHED << 2 | PTE_SH_OS | PTE_AF | PTE_VALID_TABLE;
+        }
+    }
+    if (NT_SUCCESS(Status) && B != NULL) {
+        __dsb(_ARM64_BARRIER_SY);
+        B->Bytes = Bytes;
+        B->Flags = BO_KERNEL | BO_IMPORT;
+        Out->GpuVa = B->GpuVa;
+        Out->Bytes = Bytes;
+        Out->Flags = Flags;
+        if (gBound == C && Ctx->Kept) {
+            (void)ClientBind(Ctx, C, TRUE);         /* (the new entries seen) */
+        }
+    }
+    (void)KeReleaseMutex(&Ctx->Lock, FALSE);
+    return Status;
+}
+
+/* version 2: one of the caller's objects or imports gone (not a heap's) */
+static NTSTATUS KiBoFree(PVOID Device, W64CSF_VM *Vm, ULONG64 GpuVa)
+{
+    PDEVICE_CONTEXT Ctx = (PDEVICE_CONTEXT)Device;
+    PGPU_CLIENT C = (PGPU_CLIENT)Vm;
+    NTSTATUS Status = STATUS_NOT_FOUND;
+    ULONG i;
+
+    if (C == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    (void)KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+    for (i = 0; i < W64GPU_BOS_MOST; i++) {
+        GPU_BO *B = &C->Bos[i];
+
+        if (BO_USED(B) && B->GpuVa == GpuVa && (B->Flags & (BO_KMAP | BO_IMPORT)) != 0) {
+            BoFree(Ctx, C, B);
+            Status = STATUS_SUCCESS;
+            break;
+        }
+    }
+    (void)KeReleaseMutex(&Ctx->Lock, FALSE);
+    return Status;
+}
+
+/* version 2: no lock: the caller's own range */
+static VOID KiCacheSync(PVOID Device, PVOID Va, SIZE_T Bytes)
+{
+    UNREFERENCED_PARAMETER(Device);
+    if (Va != NULL && Bytes != 0) {
+        Woa64GpuCacheClean(Va, Bytes);
+    }
+}
+
+/* version 2: the heap as HeapCreate left it -- the context page zeroed, the chunks (grown ones too) one list again,
+ * the newest its head. Between jobs only (Ctx->Lock held: no job runs) */
+static NTSTATUS KiHeapReset(PVOID Device, W64CSF_VM *Vm, W64GPU_HEAP *Out)
+{
+    PDEVICE_CONTEXT Ctx = (PDEVICE_CONTEXT)Device;
+    PGPU_CLIENT C = (PGPU_CLIENT)Vm;
+    NTSTATUS Status = STATUS_SUCCESS;
+    ULONG64 Last = 0;
+    ULONG i, n = 0, k;
+
+    RtlZeroMemory(Out, sizeof(*Out));
+    if (C == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    (void)KeWaitForSingleObject(&Ctx->Lock, Executive, KernelMode, FALSE, NULL);
+    if (C->Heap.Chunks == 0) {
+        Status = STATUS_NOT_FOUND;
+    }
+    for (i = 0; NT_SUCCESS(Status) && i < W64GPU_BOS_MOST; i++) {
+        GPU_BO *B = &C->Bos[i];
+        volatile ULONG64 *P;
+
+        /* the heap's own objects: the driver's (BO_KERNEL alone), the context page and the chunks */
+        if (B->Mdl == NULL || B->Flags != BO_KERNEL) {
+            continue;
+        }
+        if (B->GpuVa != C->Heap.ContextVa && B->Bytes != C->Heap.ChunkBytes) {
+            continue;
+        }
+        P = (volatile ULONG64 *)MmMapLockedPagesSpecifyCache(B->Mdl, KernelMode, MmWriteCombined, NULL, FALSE,
+                                                             NormalPagePriority | MdlMappingNoExecute);
+        if (P == NULL) {
+            Status = STATUS_INSUFFICIENT_RESOURCES;
+            break;
+        }
+        if (B->GpuVa == C->Heap.ContextVa) {
+            for (k = 0; k < GPU_PAGE / 8; k++) {
+                P[k] = 0;
+            }
+        } else {
+            P[0] = Last == 0 ? 0 : (Last & ~0xfffULL) | (C->Heap.ChunkBytes >> 12);
+            Last = B->GpuVa;
+            n++;
+        }
+        __dsb(_ARM64_BARRIER_SY);
+        MmUnmapLockedPages((PVOID)P, B->Mdl);
+    }
+    if (NT_SUCCESS(Status)) {
+        C->Heap.Chunks = n;
+        C->Heap.FirstChunkVa = Last;
+        *Out = C->Heap;
+        if (n == 0) {
+            Status = STATUS_NOT_FOUND;
+        }
+    }
+    (void)KeReleaseMutex(&Ctx->Lock, FALSE);
+    return Status;
+}
+
 VOID GpuIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLength, size_t InLength, ULONG Code)
 {
     PDEVICE_CONTEXT Ctx = GetContext(WdfIoQueueGetDevice(Queue));
@@ -2202,6 +2367,10 @@ VOID GpuIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLength, size_t InLen
             I->BoCreate = KiBoCreate;
             I->HeapCreate = KiHeapCreate;
             I->Submit = KiSubmit;
+            I->BoImport = KiBoImport;
+            I->BoFree = KiBoFree;
+            I->CacheSync = KiCacheSync;
+            I->HeapReset = KiHeapReset;
             Info = sizeof(*I);
             TRACE("GKIF", (ULONG)(ULONG_PTR)PsGetCurrentProcessId(), 0);
         }

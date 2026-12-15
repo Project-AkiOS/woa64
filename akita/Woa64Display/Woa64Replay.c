@@ -25,6 +25,14 @@
  * first replay whose verdict is 0 is written as A1's files with the name B0-bad. The loop stops for good at the first
  * fault, timeout or failure to run a job (the UMD hears it in its next job's answer).
  *
+ * With UmdConfig W64UMD_CFG_REPLAY_KEEP too (the groundwork of step B1): the loop's address space, buffers and tiler
+ * heap are kept across replays (buffers reused when big enough, the heap reset between jobs, everything given up after
+ * any failure); each SURFACE record whose buffer holds only that surface is mapped in place instead (its pages,
+ * carve-out included, imported read-only into the space after the processors' caches are cleaned over them; checked
+ * not moved after the job), else read when the job is loaded; and the UMD draws once where nothing else stands in.
+ * Buffers are cached for the processors in every mode (Woa64Gpu interface version 2): cleaned after loading,
+ * invalidated before the read-back.
+ *
  * SPDX-License-Identifier: BSD-2-Clause-Patent
  *
  * Nothing here touches the display path: the escapes only copy (PASSIVE_LEVEL, the sender's thread) and the work is
@@ -145,11 +153,40 @@ typedef struct _RPL_OUT {
     ULONG   Fault, Frame, Verdict, Pass;
     ULONG64 FaultAddress;
     ULONG   SetupUs, GpuUs, CompareUs;
-    BOOLEAN Compared, HaveRef;
-    ULONG   RefMs;
+    ULONG   AllocUs, WaitUs, LoadUs, ReadUs, CmpUs;     /* SetupUs = Alloc + Wait + Load; CompareUs = Read + Cmp */
+    BOOLEAN Compared, HaveRef, Kept;
+    ULONG   RefMs, Passes;
     ULONG   SurfWanted, SurfRead;
+    ULONG   Imported, ImportFailed, ImportMoved;
     W64RJ_COUNTS All;
 } RPL_OUT;
+
+/* the GPU side of a run: Woa64Gpu's interface, our address space, its heap, the buffers. One run's (made and freed
+ * with it), or, with UmdConfig LOOP + KEEP, the loop's (gKeep: kept across replays, only the loop's thread touches
+ * it, one job at a time; given up after any failure) */
+typedef struct _RPL_GPU {
+    W64CSF_INTERFACE If;
+    HANDLE      Gpu;
+    W64CSF_VM  *Vm;
+    W64GPU_HEAP Heap;
+    BOOLEAN     HeapMade;
+    W64CSF_BO   Bo[W64RJ_BUFFERS_MOST];         /* (Bytes 0: none) */
+} RPL_GPU;
+
+static RPL_GPU          gKeep;
+
+/* a buffer mapped in place (step B1's groundwork): a surface's pages imported for one job */
+typedef struct _RPL_IMPORT {
+    ULONG64 GpuVa;
+    ULONG   Km;
+    LONG    Moves;
+} RPL_IMPORT;
+
+/* what the job's SURFACE records are filled from */
+typedef struct _RPL_READ {
+    BOOLEAN Marked;                     /* the job's frame is the marked one: its surfaces are gSurf's */
+    BOOLEAN Direct;                     /* no copies at the mark (KEEP): read the surface now */
+} RPL_READ;
 
 static VOID RplTraceOn(volatile LONG *Budget, ULONG Tag, ULONG64 A, ULONG64 B)
 {
@@ -276,6 +313,9 @@ static VOID W64SurfThread(PVOID Context)
     ULONG i;
 
     UNREFERENCED_PARAMETER(Context);
+    /* above dwm's threads (its compile thread builds the job now, for 100 ms and more: r156's copy ran 336 ms after
+       the mark at our default priority), for the few milliseconds of the copies */
+    (VOID)KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
     for (i = 0; i < gSurfN; i++) {
         RPL_SURF *S = &gSurf[i];
         W64_SURFACE_DESC D;
@@ -359,7 +399,9 @@ NTSTATUS W64ReplayMark(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULONG6
         gSurf[i].Status = STATUS_PENDING;
     }
     gSurfProcess = PsGetCurrentProcess();
-    if (gSurfN != 0) {
+    if (gSurfN != 0 && (gUmdConfig & W64UMD_CFG_REPLAY_KEEP) && Loop) {
+        /* KEEP: the job maps the surfaces in place (or reads them then): nothing copied now */
+    } else if (gSurfN != 0) {
         KeClearEvent(&gSurfDone);
         InterlockedExchange(&gSurfCopying, 1);
         InitializeObjectAttributes(&Oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
@@ -430,13 +472,21 @@ VOID W64ReplayScanout(const UCHAR *Va, ULONG Width, ULONG Height, ULONG Pitch, U
     KeSetEvent(&gRefDone, 0, FALSE);
 }
 
-/* a W64RJ_R_SURFACE record's content: the mark's copy of the surface (Ctx: the job's frame was the one marked) */
+/* a W64RJ_R_SURFACE record's content: the mark's copy of the surface, or (KEEP) the surface read now; Dst NULL: its
+   buffer is the surface itself, mapped in place */
 static int RplSurfRead(void *Ctx, ULONG Km, UCHAR *Dst, ULONG Pitch, ULONG Width, ULONG Height)
 {
+    const RPL_READ *Rd = (const RPL_READ *)Ctx;
     ULONG i, y;
 
-    if (Ctx == NULL || gSurfCopying) {
+    if (Dst == NULL) {
+        return 1;
+    }
+    if (Rd == NULL || !Rd->Marked || gSurfCopying) {
         return 0;
+    }
+    if (Rd->Direct) {
+        return NT_SUCCESS(W64SurfaceCopy(gSurfProcess, Km, Dst, Pitch, Width, Height));
     }
     for (i = 0; i < gSurfN; i++) {
         const RPL_SURF *S = &gSurf[i];
@@ -659,36 +709,201 @@ Out:
 /* ---------------------------------------------------------------------------------------------------------------- */
 /* a job, start to end (our thread, PASSIVE_LEVEL). Loop (B0): no traces but failures, no files but a bad one's      */
 
+static VOID RplClean(PVOID Ctx, PVOID Va, SIZE_T Bytes)
+{
+    w64csf_cache_sync((const W64CSF_INTERFACE *)Ctx, Va, Bytes);
+}
+
+/* the interface, an address space (and checks the GPU is up) */
+static NTSTATUS GpuOpen(RPL_GPU *G, W64GPU_INFO *Info, LONG *Why)
+{
+    UNICODE_STRING U;
+    OBJECT_ATTRIBUTES Oa;
+    IO_STATUS_BLOCK Io;
+    NTSTATUS Status;
+
+    if (G->Gpu == NULL) {
+        RtlInitUnicodeString(&U, L"\\??\\Woa64Gpu");
+        InitializeObjectAttributes(&Oa, &U, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+        Status = ZwCreateFile(&G->Gpu, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, &Oa, &Io, NULL, 0, 0, FILE_OPEN,
+                              FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+        if (!NT_SUCCESS(Status)) {
+            G->Gpu = NULL;
+            *Why = RPLX_OPEN;
+            return Status;
+        }
+        RtlZeroMemory(&G->If, sizeof(G->If));
+        Status = ZwDeviceIoControlFile(G->Gpu, NULL, NULL, NULL, &Io, IOCTL_W64GPU_KERNEL_INTERFACE, NULL, 0, &G->If,
+                                       sizeof(G->If));
+        if (NT_SUCCESS(Status) && (G->If.Size != sizeof(G->If) || G->If.Version != W64CSF_VERSION ||
+                                   G->If.Submit == NULL || G->If.CacheSync == NULL)) {
+            Status = STATUS_REVISION_MISMATCH;      /* (an older Woa64Gpu.sys) */
+        }
+        if (!NT_SUCCESS(Status)) {
+            ZwClose(G->Gpu);
+            G->Gpu = NULL;
+            *Why = RPLX_INTERFACE;
+            return Status;
+        }
+    }
+    Status = w64csf_info(&G->If, Info);
+    if (!NT_SUCCESS(Status)) {
+        *Why = RPLX_INTERFACE;
+        return Status;
+    }
+    if (!Info->Ready) {
+        *Why = RPLX_NOT_READY;
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (G->Vm == NULL) {
+        Status = w64csf_vm_create(&G->If, &G->Vm);
+        if (!NT_SUCCESS(Status)) {
+            G->Vm = NULL;
+            *Why = RPLX_VM;
+            return Status;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+/* everything given back (the address space takes its buffers, heap and imports with it) */
+static VOID GpuClose(RPL_GPU *G)
+{
+    if (G->Vm != NULL) {
+        w64csf_vm_destroy(&G->If, G->Vm);
+    }
+    if (G->Gpu != NULL) {
+        ZwClose(G->Gpu);
+    }
+    RtlZeroMemory(G, sizeof(*G));
+}
+
+/* buffer i at least Bytes (a kept one reused when big enough and alike), cached for the processors */
+static NTSTATUS GpuBuffer(RPL_GPU *G, ULONG i, ULONG Bytes, ULONG Flags)
+{
+    W64CSF_BO *B = &G->Bo[i];
+    ULONG Want = Flags | W64CSF_BO_CACHED;
+
+    if (B->Bytes != 0 && (B->Bytes < Bytes || B->Flags != Want)) {
+        (VOID)w64csf_bo_free(&G->If, G->Vm, B->GpuVa);
+        RtlZeroMemory(B, sizeof(*B));
+    }
+    if (B->Bytes == 0) {
+        return w64csf_bo_create(&G->If, G->Vm, Bytes, Want, B);
+    }
+    return STATUS_SUCCESS;
+}
+
+static VOID GpuBufferFree(RPL_GPU *G, ULONG i)
+{
+    if (G->Bo[i].Bytes != 0) {
+        (VOID)w64csf_bo_free(&G->If, G->Vm, G->Bo[i].GpuVa);
+        RtlZeroMemory(&G->Bo[i], sizeof(G->Bo[i]));
+    }
+}
+
+/* what the job's records and relocations do to each buffer: Recs[i] records fill it, Rels[i] relocations are in it,
+   Surf[i] the one SURFACE record (at its start) when that is all that fills it */
+static VOID BufferUse(const W64RJ_VIEW *V, ULONG *Recs, ULONG *Rels, const W64RJ_RECORD **Surf)
+{
+    const UCHAR *P = V->Rec;
+    ULONG i;
+
+    RtlZeroMemory(Recs, sizeof(ULONG) * W64RJ_BUFFERS_MOST);
+    RtlZeroMemory(Rels, sizeof(ULONG) * W64RJ_BUFFERS_MOST);
+    RtlZeroMemory((PVOID)Surf, sizeof(*Surf) * W64RJ_BUFFERS_MOST);
+    for (i = 0; i < V->H->Records; i++) {
+        const W64RJ_RECORD *R = (const W64RJ_RECORD *)P;
+
+        if (R->Type != W64RJ_R_INFO && R->Buffer < W64RJ_BUFFERS_MOST) {
+            Recs[R->Buffer]++;
+            Surf[R->Buffer] = R->Type == W64RJ_R_SURFACE && R->Offset == 0 && Recs[R->Buffer] == 1 ? R : NULL;
+        }
+        P += sizeof(*R) + (R->Type == W64RJ_R_DATA || R->Type == W64RJ_R_INFO ? (((ULONG64)R->Bytes + 7) & ~7ull) : 0);
+    }
+    for (i = 0; i < V->H->Relocs; i++) {
+        if (V->Rel[i].Buffer < W64RJ_BUFFERS_MOST) {
+            Rels[V->Rel[i].Buffer]++;
+        }
+    }
+    for (i = 0; i < W64RJ_BUFFERS_MOST; i++) {
+        if (Recs[i] != 1 || Rels[i] != 0) {
+            Surf[i] = NULL;
+        }
+    }
+}
+
+/* a SURFACE record's surface mapped in place (KEEP): its pages, cleaned, imported read-only; FALSE: not possible */
+static BOOLEAN GpuImport(RPL_GPU *G, const W64RJ_RECORD *R, ULONG64 *Va, RPL_IMPORT *Imp)
+{
+    ULONG Most = (ULONG)(((ULONG64)R->D * R->C) >> PAGE_SHIFT) + 2, Pages = 0, Offset = 0, Pitch = 0;
+    PFN_NUMBER *Pfn;
+    W64CSF_BO B = { 0 };
+    LONG Moves = 0;
+    NTSTATUS Status;
+
+    if (Most > W64CSF_IMPORT_MOST) {
+        return FALSE;
+    }
+    Pfn = (PFN_NUMBER *)ExAllocatePoolWithTag(NonPagedPoolNx, (SIZE_T)Most * sizeof(PFN_NUMBER), W64_RPL_TAG);
+    if (Pfn == NULL) {
+        return FALSE;
+    }
+    Status = W64SurfacePages(gSurfProcess, R->A, R->B, R->C, Pfn, Most, &Pages, &Offset, &Pitch, &Moves, RplClean,
+                             &G->If);
+    if (NT_SUCCESS(Status) && Pitch == R->D) {
+        Status = w64csf_bo_import(&G->If, G->Vm, Pfn, Pages, W64CSF_BO_READONLY, &B);
+    } else if (NT_SUCCESS(Status)) {
+        Status = STATUS_NOT_SUPPORTED;              /* (the job's texture has another pitch) */
+    }
+    ExFreePoolWithTag(Pfn, W64_RPL_TAG);
+    if (!NT_SUCCESS(Status)) {
+        return FALSE;
+    }
+    *Va = B.GpuVa + Offset;
+    Imp->GpuVa = B.GpuVa;
+    Imp->Km = R->A;
+    Imp->Moves = Moves;
+    return TRUE;
+}
+
 static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
 {
-    W64CSF_INTERFACE If;
-    W64CSF_VM *Vm = NULL;
-    W64CSF_BO Bo[W64RJ_BUFFERS_MOST];
+    RPL_GPU *G, Own;
     UCHAR *Cpu[W64RJ_BUFFERS_MOST];
-    ULONG64 Va[W64RJ_BUFFERS_MOST], T0 = Us(), T1 = 0;
+    ULONG64 Va[W64RJ_BUFFERS_MOST], T0 = Us(), T1 = 0, Tp;
+    ULONG Recs[W64RJ_BUFFERS_MOST], Rels[W64RJ_BUFFERS_MOST];
+    const W64RJ_RECORD *Surf[W64RJ_BUFFERS_MOST];
+    RPL_IMPORT Imp[W64RJ_BUFFERS_MOST];
+    BOOLEAN Alias[W64RJ_BUFFERS_MOST];
+    ULONG NImp = 0;
     W64GPU_INFO Info, After;
-    W64GPU_HEAP Heap;
     W64GPU_RESULT R;
     W64RJ_RESULT Res;
     W64RJ_VIEW V;
     const W64RJ_HEADER *H = (const W64RJ_HEADER *)Job;
-    UNICODE_STRING U;
-    OBJECT_ATTRIBUTES Oa;
-    IO_STATUS_BLOCK Io;
-    HANDLE Gpu = NULL;
     UCHAR *Target = NULL, *Target2 = NULL;
     const W64RJ_A1INFO *A1 = NULL;
+    BOOLEAN Keep = Loop && (gUmdConfig & W64UMD_CFG_REPLAY_KEEP) != 0, Failed = FALSE;
+    RPL_READ Rd;
     ULONG i, Files = 0, TargetBytes = 0, Verdict = 0;
     LARGE_INTEGER Wait;
     NTSTATUS Status;
+    LONG Why = 0;
     int Check;
 
     RtlZeroMemory(O, sizeof(*O));
     RtlZeroMemory(&Res, sizeof(Res));
-    RtlZeroMemory(&Heap, sizeof(Heap));
     RtlZeroMemory(&R, sizeof(R));
     RtlZeroMemory(&Info, sizeof(Info));
     RtlZeroMemory(&After, sizeof(After));
+    RtlZeroMemory(Alias, sizeof(Alias));
+    RtlZeroMemory(Cpu, sizeof(Cpu));
+    RtlZeroMemory(Va, sizeof(Va));
+    RtlZeroMemory(&Own, sizeof(Own));
+    G = Keep ? &gKeep : &Own;
+    O->Kept = Keep;
+    O->Passes = 2;
     Res.Magic = W64RJ_RESULT_MAGIC;
     Res.Kind = H->Kind;
     Res.Stage = W64RJ_S_RECEIVED;
@@ -712,88 +927,111 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
             RPL_FAIL(RPLX_INFO, V.InfoBytes);
             goto Done;
         }
-        O->SurfWanted = 2 * A1->Surfaces;
+        O->Passes = A1->Passes == 1 ? 1 : 2;
+        O->SurfWanted = O->Passes * A1->Surfaces;
     }
     Res.Stage = W64RJ_S_CHECKED;
 
-    /* Woa64Gpu's kernel interface */
-    RtlInitUnicodeString(&U, L"\\??\\Woa64Gpu");
-    InitializeObjectAttributes(&Oa, &U, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
-    Status = ZwCreateFile(&Gpu, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, &Oa, &Io, NULL, 0, 0, FILE_OPEN,
-                          FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
-    if (!NT_SUCCESS(Status)) {
-        Gpu = NULL;
-        Res.Stage = -W64RJ_S_INTERFACE;
-        Res.Status = Status;
-        RPL_FAIL(RPLX_OPEN, Status);
-        goto Done;
-    }
-    RtlZeroMemory(&If, sizeof(If));
-    Status = ZwDeviceIoControlFile(Gpu, NULL, NULL, NULL, &Io, IOCTL_W64GPU_KERNEL_INTERFACE, NULL, 0, &If, sizeof(If));
-    if (NT_SUCCESS(Status) && (If.Size != sizeof(If) || If.Version != W64CSF_VERSION || If.Submit == NULL)) {
-        Status = STATUS_REVISION_MISMATCH;
-    }
-    if (NT_SUCCESS(Status)) {
-        Status = w64csf_info(&If, &Info);
-    }
+    /* Woa64Gpu's kernel interface and our address space (kept ones as they are) */
+    Status = GpuOpen(G, &Info, &Why);
     if (!NT_SUCCESS(Status)) {
         Res.Stage = -W64RJ_S_INTERFACE;
         Res.Status = Status;
-        RPL_FAIL(RPLX_INTERFACE, Status);
+        RPL_FAIL(Why, Status);
+        Failed = TRUE;
         goto Done;
     }
     Res.GpuJobsBefore = Info.Jobs;
-    if (!Info.Ready || (H->TilerFeatures != 0 && Info.TilerFeatures != H->TilerFeatures)) {
+    if (H->TilerFeatures != 0 && Info.TilerFeatures != H->TilerFeatures) {
         Res.Stage = -W64RJ_S_INTERFACE;
-        Res.Status = Info.Ready ? STATUS_REVISION_MISMATCH : STATUS_DEVICE_NOT_READY;
+        Res.Status = STATUS_REVISION_MISMATCH;
         RPL_FAIL(RPLX_NOT_READY, ((ULONG64)Info.TilerFeatures << 8) | Info.Ready);
+        Failed = TRUE;
         goto Done;
     }
     Res.Stage = W64RJ_S_INTERFACE;
 
-    /* our address space, the job's buffers and heap, filled and relocated */
-    Status = w64csf_vm_create(&If, &Vm);
-    if (!NT_SUCCESS(Status)) {
-        Vm = NULL;
-        Res.Stage = -W64RJ_S_BUFFERS;
-        Res.Status = Status;
-        RPL_FAIL(RPLX_VM, Status);
-        goto Done;
-    }
+    /* the buffers: in place (KEEP: a surface's pages), not used (a one-pass job's second target and surface copies:
+       given the first target's address), or ours (kept ones reused) */
+    BufferUse(&V, Recs, Rels, Surf);
+    RtlZeroMemory(Imp, sizeof(Imp));
     for (i = 0; i < H->Buffers; i++) {
-        Status = w64csf_bo_create(&If, Vm, V.Buf[i].Bytes,
-                                  (V.Buf[i].Flags & W64RJ_B_EXECUTE) ? W64CSF_BO_EXECUTE : 0, &Bo[i]);
+        if (A1 != NULL && Keep && Surf[i] != NULL && i != H->TargetBuffer && i != H->StreamBuffer) {
+            if (GpuImport(G, Surf[i], &Va[i], &Imp[NImp])) {
+                NImp++;
+                O->Imported++;
+                GpuBufferFree(G, i);
+                continue;
+            }
+            O->ImportFailed++;
+        }
+        if (O->Passes == 1 && Recs[i] == 0 && Rels[i] == 0 && i != H->TargetBuffer && i != H->StreamBuffer) {
+            Alias[i] = TRUE;
+            GpuBufferFree(G, i);
+            continue;
+        }
+        Status = GpuBuffer(G, i, V.Buf[i].Bytes, (V.Buf[i].Flags & W64RJ_B_EXECUTE) ? W64CSF_BO_EXECUTE : 0);
         if (!NT_SUCCESS(Status)) {
             Res.Stage = -W64RJ_S_BUFFERS;
             Res.Status = Status;
             RPL_FAIL(RPLX_BO, ((ULONG64)i << 32) | (ULONG)Status);
+            Failed = TRUE;
             goto Done;
         }
-        Cpu[i] = (UCHAR *)Bo[i].Cpu;
-        Va[i] = Bo[i].GpuVa;
+        Cpu[i] = (UCHAR *)G->Bo[i].Cpu;
+        Va[i] = G->Bo[i].GpuVa;
+    }
+    for (i = 0; i < H->Buffers; i++) {
+        if (Alias[i]) {
+            Va[i] = Va[H->TargetBuffer];            /* (named only by the descriptors of the pass not run) */
+        }
+    }
+    for (; i < W64RJ_BUFFERS_MOST; i++) {
+        if (Keep) {
+            GpuBufferFree(G, i);                    /* (a kept buffer this job has not) */
+        }
     }
     if (H->HeapChunks != 0) {
-        Status = w64csf_heap_create(&If, Vm, H->HeapChunkBytes, H->HeapChunks, &Heap);
+        if (G->HeapMade && G->Heap.ChunkBytes != H->HeapChunkBytes) {
+            Status = STATUS_REVISION_MISMATCH;      /* (one heap a space: the next replay starts a new one) */
+        } else if (G->HeapMade) {
+            Status = w64csf_heap_reset(&G->If, G->Vm, &G->Heap);
+        } else {
+            Status = w64csf_heap_create(&G->If, G->Vm, H->HeapChunkBytes, H->HeapChunks, &G->Heap);
+            G->HeapMade = NT_SUCCESS(Status);
+        }
         if (!NT_SUCCESS(Status)) {
             Res.Stage = -W64RJ_S_BUFFERS;
             Res.Status = Status;
             RPL_FAIL(RPLX_HEAP, Status);
+            Failed = TRUE;
             goto Done;
         }
     }
     Res.Stage = W64RJ_S_BUFFERS;
     if (!Loop) {
-        RPL_TRACE("RPLB", ((ULONG64)H->Buffers << 32) | H->Relocs, Heap.ContextVa);
+        RPL_TRACE("RPLB", ((ULONG64)H->Buffers << 32) | H->Relocs, G->Heap.ContextVa);
     }
+    Tp = Us();
+    O->AllocUs = (ULONG)(Tp - T0);
     /* A2: the marked frame's surfaces, once their copy is done */
-    if (A1 != NULL && A1->Surfaces != 0 && gCycleInit == 2 && gRefFrame == H->Frame && gSurfCopying) {
+    Rd.Marked = gCycleInit == 2 && gRefFrame == H->Frame;
+    Rd.Direct = Keep;
+    if (A1 != NULL && A1->Surfaces != 0 && Rd.Marked && gSurfCopying) {
         Wait.QuadPart = -10000ll * W64_SURF_WAIT_MS;
         (VOID)KeWaitForSingleObject(&gSurfDone, Executive, KernelMode, FALSE, &Wait);
     }
-    w64rj_load_ex(&V, Cpu, Va, Heap.ContextVa, Heap.FirstChunkVa, RplSurfRead,
-                  (gCycleInit == 2 && gRefFrame == H->Frame) ? (PVOID)1 : NULL, &O->SurfRead);
-    KeMemoryBarrier();
+    O->WaitUs = (ULONG)(Us() - Tp);
+    Tp = Us();
+    w64rj_load_ex(&V, Cpu, Va, G->Heap.ContextVa, G->Heap.FirstChunkVa, RplSurfRead, &Rd, &O->SurfRead);
+    /* what the processors wrote, in memory for the GPU (it does not snoop their caches) */
+    for (i = 0; i < H->Buffers; i++) {
+        if (Cpu[i] != NULL) {
+            w64csf_cache_sync(&G->If, Cpu[i], V.Buf[i].Bytes);
+        }
+    }
     Res.Stage = W64RJ_S_RELOCATED;
+    O->LoadUs = (ULONG)(Us() - Tp);
     Res.SetupUs = (ULONG)(Us() - T0);
     if (!Loop && A1 != NULL && A1->Surfaces != 0) {
         RPL_TRACE("RPLV", ((ULONG64)O->SurfWanted << 32) | O->SurfRead,
@@ -801,7 +1039,7 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
     }
 
     /* the one submission */
-    Status = w64csf_submit(&If, Vm, Va[H->StreamBuffer] + H->StreamOffset, H->StreamBytes, H->TimeoutMs, &R);
+    Status = w64csf_submit(&G->If, G->Vm, Va[H->StreamBuffer] + H->StreamOffset, H->StreamBytes, H->TimeoutMs, &R);
     T1 = Us();
     Res.Status = Status;
     Res.JobStatus = R.Status;
@@ -812,6 +1050,7 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
     if (!NT_SUCCESS(Status)) {
         Res.Stage = -W64RJ_S_SUBMITTED;
         RPL_FAIL(RPLX_SUBMIT, Status);
+        Failed = TRUE;
         goto Done;
     }
     Res.Stage = W64RJ_S_SUBMITTED;
@@ -820,22 +1059,32 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
     }
     if (R.Status != 0 || R.FaultAddress != 0) {
         RPL_TRACE("RPLF", R.FaultAddress, R.Fault);
+        Failed = TRUE;
     }
-    (VOID)w64csf_info(&If, &After);
+    (VOID)w64csf_info(&G->If, &After);
     Res.Restarts = After.Restarts;
+    /* the surfaces mapped in place: still where they were while the GPU read them */
+    for (i = 0; i < NImp; i++) {
+        if (!W64SurfaceStill(gSurfProcess, Imp[i].Km, Imp[i].Moves)) {
+            O->ImportMoved++;
+        }
+    }
 
-    /* the target(s), read back whatever the job's status (what it wrote so far is the evidence) */
+    /* the target(s), read back whatever the job's status (what it wrote so far is the evidence); their lines
+       dropped from the processors' caches first (the GPU wrote memory) */
     TargetBytes = H->TargetStride * H->TargetHeight;
     Target = (UCHAR *)ExAllocatePoolWithTag(PagedPool, TargetBytes, W64_RPL_TAG);
-    if (A1 != NULL) {
+    if (A1 != NULL && A1->Target2Buffer != H->TargetBuffer) {
         Target2 = (UCHAR *)ExAllocatePoolWithTag(PagedPool, TargetBytes, W64_RPL_TAG);
         if (Target2 != NULL) {
+            w64csf_cache_sync(&G->If, Cpu[A1->Target2Buffer], TargetBytes);
             RtlCopyMemory(Target2, Cpu[A1->Target2Buffer], TargetBytes);
         } else {
             RPL_FAIL(RPLX_MEMORY, TargetBytes);
         }
     }
     if (Target != NULL) {
+        w64csf_cache_sync(&G->If, Cpu[H->TargetBuffer], TargetBytes);
         RtlCopyMemory(Target, Cpu[H->TargetBuffer], TargetBytes);
         w64rj_stats(H, Target, &Res);
         if (!Loop) {
@@ -845,23 +1094,27 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
         RPL_FAIL(RPLX_MEMORY, TargetBytes);
     }
     Res.Stage = W64RJ_S_DONE;
+    O->ReadUs = (ULONG)(Us() - T1);
 
 Done:
-    if (Vm != NULL) {
-        w64csf_vm_destroy(&If, Vm);
+    /* the imports go with each job; the rest with the run, or (KEEP) after a failure */
+    for (i = 0; i < NImp; i++) {
+        (VOID)w64csf_bo_free(&G->If, G->Vm, Imp[i].GpuVa);
     }
-    if (Gpu != NULL) {
-        ZwClose(Gpu);
+    if (!Keep || Failed) {
+        GpuClose(G);
     }
+    Tp = Us();
     Res.Pass = Target != NULL ? w64rj_passed(H, &Res) : 0;
-    if (A1 != NULL && Target != NULL && Target2 != NULL) {
-        Verdict = RplA1(H, A1, Target, Target2, &Res, &Files, Loop, O);
+    if (A1 != NULL && Target != NULL && (Target2 != NULL || A1->Target2Buffer == H->TargetBuffer)) {
+        Verdict = RplA1(H, A1, Target, Target2 != NULL ? Target2 : Target, &Res, &Files, Loop, O);
         Res.Pass = Res.Pass ? Verdict : 0;
         Res.Reserved[0] = Verdict;
         Res.Reserved[1] = (ULONG)gRefState;
     } else if (A1 != NULL) {
         Res.Pass = 0;
     }
+    O->CmpUs = (ULONG)(Us() - Tp);
     O->Stage = Res.Stage;
     O->Status = Res.Status;
     O->JobStatus = Res.JobStatus;
@@ -1050,7 +1303,10 @@ static VOID LoopSummary(VOID)
         L->Verdict[2], L->Verdict[1], L->Verdict[0], L->NoReference);
     Say(&T, "pixels over all replays: compared %llu, different %llu, tainted %llu; worst replay: %u different "
         "(frame %u)\r\n", L->Compared, L->Different, L->Tainted, L->WorstDifferent, L->WorstFrame);
-    Say(&T, "surface records %u, filled from the surface %u\r\n", L->SurfacesWanted, L->SurfacesRead);
+    Say(&T, "surface records %u, filled from the surface %u (mapped in place %u, not mappable %u, moved under the GPU "
+        "%u)\r\n", L->SurfacesWanted, L->SurfacesRead, L->Imported, L->ImportFailed, L->ImportMoved);
+    Say(&T, "kept address space: %u replays; drawn once (nothing stood in): %u; one-pass replays without a verdict "
+        "(a surface not read): %u\r\n", L->Kept, L->OnePass, L->Unverified);
     Say(&T, "no job (the UMD's reasons, w64umd_esc.h):");
     for (i = 0; i < W64RJ_WHYS; i++) {
         if (L->Refused[i] != 0) {
@@ -1062,8 +1318,13 @@ static VOID LoopSummary(VOID)
     SayRange(&T, "UMD build (compile thread)", &L->BuildUs);
     SayRange(&T, "UMD job escape (previous job)", &L->SendUs);
     SayRange(&T, "buffers made, filled, relocated", &L->SetupUs);
+    SayRange(&T, "  of it: space, buffers, heap", &L->AllocUs);
+    SayRange(&T, "  of it: wait for surface copies", &L->WaitUs);
+    SayRange(&T, "  of it: load, relocate, clean", &L->LoadUs);
     SayRange(&T, "GPU", &L->GpuUs);
     SayRange(&T, "read back and compared", &L->CompareUs);
+    SayRange(&T, "  of it: invalidate, read back", &L->ReadUs);
+    SayRange(&T, "  of it: compare (and files)", &L->CmpUs);
     SayRange(&T, "reference copied after mark (ms)", &L->RefMs);
     SayRange(&T, "surface copied after mark (ms)", &L->SurfMs);
     if (L->Stopped != 0) {
@@ -1080,15 +1341,31 @@ static VOID W64LoopThread(PVOID Context)
     RPL_OUT O;
     ULONG Stop, i;
 
+    BOOLEAN Unverified;
+
     RplRun(J->Job, J->Bytes, TRUE, &O);
+    /* a one-pass replay whose surface was not read (or moved under the GPU): its pattern is not excluded by a second
+       pass, so it says nothing -- counted apart, no verdict */
+    Unverified = O.Passes == 1 && (O.SurfRead < O.SurfWanted || O.ImportMoved != 0);
+    gLoop.Unverified += Unverified && O.Compared;
     Stop = w64rj_loop_replay(&gLoop, O.Frame, O.Stage, O.Status, O.JobStatus, O.Fault, O.FaultAddress,
-                             O.Compared ? &O.All : NULL, O.HaveRef);
+                             O.Compared && !Unverified ? &O.All : NULL, O.HaveRef);
+    gLoop.Kept += O.Kept;
+    gLoop.OnePass += O.Passes == 1;
+    gLoop.Imported += O.Imported;
+    gLoop.ImportFailed += O.ImportFailed;
+    gLoop.ImportMoved += O.ImportMoved;
     if (O.Stage >= W64RJ_S_RELOCATED || O.Stage <= -W64RJ_S_SUBMITTED) {
         w64rj_range_add(&gLoop.SetupUs, O.SetupUs);
+        w64rj_range_add(&gLoop.AllocUs, O.AllocUs);
+        w64rj_range_add(&gLoop.WaitUs, O.WaitUs);
+        w64rj_range_add(&gLoop.LoadUs, O.LoadUs);
     }
     if (O.Stage >= W64RJ_S_SUBMITTED) {
         w64rj_range_add(&gLoop.GpuUs, O.GpuUs);
         w64rj_range_add(&gLoop.CompareUs, O.CompareUs);
+        w64rj_range_add(&gLoop.ReadUs, O.ReadUs);
+        w64rj_range_add(&gLoop.CmpUs, O.CmpUs);
     }
     if (O.HaveRef) {
         w64rj_range_add(&gLoop.RefMs, O.RefMs);
@@ -1106,6 +1383,7 @@ static VOID W64LoopThread(PVOID Context)
     (VOID)CycleReset(TRUE);
     ExReleaseFastMutex(&gCycleLock);
     if (Stop != 0) {
+        GpuClose(&gKeep);                               /* (KEEP: nothing kept after the loop) */
         InterlockedExchange(&gLoopStop, (LONG)Stop);
         LOOP_TRACE("RPLZ", ((ULONG64)Stop << 32) | gLoop.Replays, ((ULONG64)(ULONG)O.JobStatus << 32) | O.Fault);
         LoopSummary();

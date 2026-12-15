@@ -540,7 +540,7 @@ static void Mark(void *hDevice, ULONG Frame, const ULONG *Km, ULONG Surfaces)
 }
 
 /* step A2: what the miniport knows of an allocation this process opened (from OpenResource, under the lock) */
-static int Describe(void *hDevice, ULONG Km, ULONG *Width, ULONG *Height, ULONG *Format)
+static int Describe(void *hDevice, ULONG Km, ULONG *Width, ULONG *Height, ULONG *Format, ULONG *Pitch)
 {
     W64U_DEVREC Rec;
     W64UMD_SURFACE S;
@@ -560,6 +560,7 @@ static int Describe(void *hDevice, ULONG Km, ULONG *Width, ULONG *Height, ULONG 
     *Width = S.Width;
     *Height = S.Height;
     *Format = S.Format;
+    *Pitch = S.Pitch;
     return 0;
 }
 

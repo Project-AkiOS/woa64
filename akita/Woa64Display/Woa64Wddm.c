@@ -325,7 +325,22 @@ typedef struct _W64_ALLOC {         /* DXGK_ALLOCATIONINFO.hAllocation */
     /* where MAP_APERTURE_SEGMENT last put the allocation's first page (0: nowhere). A context with virtual
        addressing is given no segment address with the allocations of a blt */
     volatile LONG64 ApAddr;
+    /* step A2: its address in the memory segment (the carve-out) plus 1, 0: not there (or not known). Learnt from
+       the allocation lists Patch sees and from the paging operations (FILL, TRANSFER) that put it there or take it
+       away; Moves counts every change of where it is (any segment), so a reader can tell it moved under it */
+    volatile LONG64 MemAt;
+    volatile LONG   Moves;
 } W64_ALLOC;
+
+/* step A2: where an allocation is in the memory segment (Addr: the segment address; -1: not there) */
+static VOID MemPlace(W64_ALLOC *A, LONGLONG Addr)
+{
+    LONG64 New = Addr < 0 ? 0 : Addr + 1;
+
+    if (InterlockedExchange64(&A->MemAt, New) != New) {
+        InterlockedIncrement(&A->Moves);
+    }
+}
 
 typedef struct _W64_RESOURCE {      /* DXGKARG_CREATEALLOCATION.hResource */
     ULONG   Magic;
@@ -3135,6 +3150,7 @@ static VOID SysUnmap(W64_ALLOC *A)
     KeEnterCriticalRegion();
     ExAcquireResourceExclusiveLite(&gSysLock, TRUE);
     if (A->SysMdl != NULL) {
+        InterlockedIncrement(&A->Moves);
         RemoveEntryList(&A->SysLink);
         MmUnmapLockedPages(A->SysBase, A->SysMdl);
         A->SysMdl = NULL;
@@ -3176,6 +3192,7 @@ static VOID SysMap(W64_ALLOC *A, PMDL Mdl, SIZE_T MdlOffset, SIZE_T Pages)
     A->SysVa = (PUCHAR)Base + MdlOffset * PAGE_SIZE;
     A->SysBytes = Pages * PAGE_SIZE - (MdlOffset == 0 ? MmGetMdlByteOffset(Mdl) : 0);
     InsertTailList(&gSysList, &A->SysLink);
+    InterlockedIncrement(&A->Moves);
     ExReleaseResourceLite(&gSysLock);
     KeLeaveCriticalRegion();
 }
@@ -3464,13 +3481,18 @@ static VOID OpenListRemove(W64_OPENALLOC *O)
 }
 
 /* what is known of the allocation Process opened as Km, copied out under the lock (the allocation itself may go
-   away after: what reads it maps its memory through MapSeg, which checks the range is still an allocation's) */
+   away after: what reads it maps its memory through MapSeg, which checks the range is still an allocation's, or
+   checks Moves after) */
 typedef struct _W64_OPENED {
     W64_FULL   *F;
+    W64_ALLOC  *A;                  /* (a key only after the lock: never dereferenced) */
     W64_SURF    Surf;
     ULONG       Format;
     PUCHAR      SysVa;
+    PMDL        SysMdl;
     LONGLONG    ApAddr;
+    LONGLONG    MemAt;              /* segment address + 1, 0: not in the memory segment */
+    LONG        Moves;
 } W64_OPENED;
 
 static BOOLEAN OpenedFind(PEPROCESS Process, ULONG Km, W64_OPENED *Out)
@@ -3486,16 +3508,58 @@ static BOOLEAN OpenedFind(PEPROCESS Process, ULONG Km, W64_OPENED *Out)
         if (O->Process == Process && O->hKmAllocation == Km && O->Alloc != NULL && O->Alloc->Magic == W64_MAGIC_ALLOC &&
             O->Full != NULL) {
             Out->F = O->Full;
+            Out->A = O->Alloc;
+            Out->Moves = O->Alloc->Moves;
+            KeMemoryBarrier();
             Out->Surf = O->Alloc->Info.Surf;
             Out->Format = O->Alloc->DxgiFormat;
             Out->SysVa = O->Alloc->SysVa;
+            Out->SysMdl = O->Alloc->SysMdl;
             Out->ApAddr = O->Alloc->ApAddr;
+            Out->MemAt = O->Alloc->MemAt;
             Found = TRUE;
             break;
         }
     }
     KeReleaseSpinLock(&gOpenLock, Irql);
     return Found;
+}
+
+/* A is still in gSysList with that MDL (gSysLock held: through a MapSeg of system memory): A may be dereferenced */
+static BOOLEAN SysListHas(const W64_ALLOC *A, PMDL Mdl)
+{
+    PLIST_ENTRY L;
+
+    for (L = gSysList.Flink; L != &gSysList; L = L->Flink) {
+        if (CONTAINING_RECORD(L, W64_ALLOC, SysLink) == A) {
+            return A->SysMdl == Mdl;
+        }
+    }
+    return FALSE;
+}
+
+/* where it is now: W64_SEG_SYSTEM, W64_SEG_APERTURE, W64_SEG_MEMORY or 0 (nowhere the CPU reaches) */
+static ULONG OpenedSeg(const W64_OPENED *O)
+{
+    if (O->SysVa != NULL) {
+        return W64_SEG_SYSTEM;
+    }
+    if (O->ApAddr != 0) {
+        return W64_SEG_APERTURE;
+    }
+    if (O->MemAt != 0 && O->F->CarveVa != NULL && (ULONG64)(O->MemAt - 1) < O->F->CarveSize &&
+        O->Surf.Size <= O->F->CarveSize - (ULONG64)(O->MemAt - 1)) {
+        return W64_SEG_MEMORY;
+    }
+    return 0;
+}
+
+/* the same allocation, not moved since O was taken */
+static BOOLEAN OpenedStill(PEPROCESS Process, ULONG Km, const W64_OPENED *O)
+{
+    W64_OPENED Again;
+
+    return OpenedFind(Process, Km, &Again) && Again.A == O->A && Again.Moves == O->Moves;
 }
 
 NTSTATUS W64SurfaceDescribe(PEPROCESS Process, ULONG Km, W64_SURFACE_DESC *Out)
@@ -3514,7 +3578,7 @@ NTSTATUS W64SurfaceDescribe(PEPROCESS Process, ULONG Km, W64_SURFACE_DESC *Out)
     Out->Pitch = O.Surf.Pitch;
     Out->Bpp = O.Surf.Bpp;
     Out->Format = O.Format;
-    Out->Segment = O.SysVa != NULL ? W64_SEG_SYSTEM : O.ApAddr != 0 ? W64_SEG_APERTURE : 0;
+    Out->Segment = OpenedSeg(&O);
     return STATUS_SUCCESS;
 }
 
@@ -3549,14 +3613,17 @@ static BOOLEAN ApStill(W64_FULL *F, const W64_MAP *M, LONGLONG Addr)
 
 /* Width x Height 32-bit pixels of the allocation into Dst (rows of DstPitch bytes); PASSIVE_LEVEL.
  * System memory: in batches of about 1 MiB of rows, gSysLock (shared) taken for each batch only, and the allocation
- * found again before each (same system address, or the copy fails): an allocation created or destroyed meanwhile
- * waits for one batch, not the whole surface. The aperture: mapped once (no lock is held), its pages checked after */
+ * found again before each (not moved, or the copy fails): an allocation created or destroyed meanwhile waits for one
+ * batch, not the whole surface. The aperture: mapped once (no lock is held), its pages checked after. The memory
+ * segment (the carve-out, ours for good: no lock, nothing to map): copied, then checked not moved meanwhile.
+ * STATUS_RETRY: it moved during the copy (the copy is not to be used) */
 NTSTATUS W64SurfaceCopy(PEPROCESS Process, ULONG Km, UCHAR *Dst, ULONG DstPitch, ULONG Width, ULONG Height)
 {
-    W64_OPENED O, Again;
+    W64_OPENED O;
     W64_MAP M;
     PUCHAR Va;
-    ULONG y, y0, Rows;
+    ULONG y, y0, Rows, Seg;
+    BOOLEAN Ok;
 
     if (!OpenedFind(Process, Km, &O)) {
         return STATUS_NOT_FOUND;
@@ -3564,7 +3631,8 @@ NTSTATUS W64SurfaceCopy(PEPROCESS Process, ULONG Km, UCHAR *Dst, ULONG DstPitch,
     if (!SurfUsable(&O.Surf) || O.Surf.Width != Width || O.Surf.Height != Height || DstPitch < Width * 4) {
         return STATUS_NOT_SUPPORTED;
     }
-    if (O.SysVa != NULL) {
+    Seg = OpenedSeg(&O);
+    if (Seg == W64_SEG_SYSTEM || Seg == W64_SEG_MEMORY) {
         Rows = W64_SURF_BATCH_BYTES / O.Surf.Pitch;
         if (Rows == 0) {
             Rows = 1;
@@ -3572,12 +3640,16 @@ NTSTATUS W64SurfaceCopy(PEPROCESS Process, ULONG Km, UCHAR *Dst, ULONG DstPitch,
         for (y0 = 0; y0 < Height; y0 += Rows) {
             ULONG n = Height - y0 < Rows ? Height - y0 : Rows;
 
-            if (y0 != 0 && (!OpenedFind(Process, Km, &Again) || Again.SysVa != O.SysVa ||
-                            Again.Surf.Pitch != O.Surf.Pitch)) {
+            if (y0 != 0 && !OpenedStill(Process, Km, &O)) {
                 return STATUS_RETRY;                /* moved or gone during the copy */
             }
-            Va = MapSeg(O.F, W64_SEG_SYSTEM, (LONGLONG)(ULONG_PTR)(O.SysVa + (SIZE_T)y0 * O.Surf.Pitch),
-                        (ULONG64)O.Surf.Pitch * (n - 1) + (ULONG64)Width * 4, &M);
+            if (Seg == W64_SEG_SYSTEM) {
+                Va = MapSeg(O.F, W64_SEG_SYSTEM, (LONGLONG)(ULONG_PTR)(O.SysVa + (SIZE_T)y0 * O.Surf.Pitch),
+                            (ULONG64)O.Surf.Pitch * (n - 1) + (ULONG64)Width * 4, &M);
+            } else {
+                Va = MapSeg(O.F, W64_SEG_MEMORY, O.MemAt - 1 + (LONGLONG)y0 * O.Surf.Pitch,
+                            (ULONG64)O.Surf.Pitch * (n - 1) + (ULONG64)Width * 4, &M);
+            }
             if (Va == NULL) {
                 return STATUS_INVALID_ADDRESS;
             }
@@ -3586,10 +3658,10 @@ NTSTATUS W64SurfaceCopy(PEPROCESS Process, ULONG Km, UCHAR *Dst, ULONG DstPitch,
             }
             UnmapSeg(&M);
         }
-        return STATUS_SUCCESS;
+        return OpenedStill(Process, Km, &O) ? STATUS_SUCCESS : STATUS_RETRY;
     }
-    if (O.ApAddr == 0) {
-        return STATUS_DEVICE_NOT_READY;             /* in a segment the CPU does not reach here (or not resident) */
+    if (Seg != W64_SEG_APERTURE) {
+        return STATUS_DEVICE_NOT_READY;             /* in no segment the CPU reaches (or not resident) */
     }
     Va = MapSeg(O.F, W64_SEG_APERTURE, O.ApAddr, O.Surf.Size, &M);
     if (Va == NULL) {
@@ -3598,9 +3670,114 @@ NTSTATUS W64SurfaceCopy(PEPROCESS Process, ULONG Km, UCHAR *Dst, ULONG DstPitch,
     for (y = 0; y < Height; y++) {
         RtlCopyMemory(Dst + (SIZE_T)y * DstPitch, Va + (SIZE_T)y * O.Surf.Pitch, (SIZE_T)Width * 4);
     }
-    y = ApStill(O.F, &M, O.ApAddr) && OpenedFind(Process, Km, &Again) && Again.ApAddr == O.ApAddr;
+    Ok = ApStill(O.F, &M, O.ApAddr) && OpenedStill(Process, Km, &O);
     UnmapSeg(&M);
-    return y ? STATUS_SUCCESS : STATUS_RETRY;
+    return Ok ? STATUS_SUCCESS : STATUS_RETRY;
+}
+
+/* step B0 (kept address space): the physical pages of the allocation, for the GPU to read in place. Pfn gets up to
+ * Most page numbers from the page of its first byte; *Offset that byte's offset in its page; *Pitch, *Moves the
+ * allocation's (W64SurfaceStill compares Moves after the job). Clean(Ctx, Va, Bytes) is called over the memory
+ * through a kernel mapping first, so what the processors wrote is in memory for the GPU (it does not snoop them).
+ * PASSIVE_LEVEL */
+NTSTATUS W64SurfacePages(PEPROCESS Process, ULONG Km, ULONG Width, ULONG Height, PFN_NUMBER *Pfn, ULONG Most,
+                         ULONG *Pages, ULONG *Offset, ULONG *Pitch, LONG *Moves, W64_CLEAN Clean, PVOID Ctx)
+{
+    W64_OPENED O;
+    W64_MAP M;
+    PUCHAR Va = NULL;
+    ULONG64 Bytes, Phys;
+    ULONG Seg, i, n;
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    *Pages = 0;
+    if (!OpenedFind(Process, Km, &O)) {
+        return STATUS_NOT_FOUND;
+    }
+    if (!SurfUsable(&O.Surf) || O.Surf.Width != Width || O.Surf.Height != Height) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    Bytes = (ULONG64)O.Surf.Pitch * (Height - 1) + (ULONG64)Width * 4;
+    Seg = OpenedSeg(&O);
+    if (Seg == W64_SEG_MEMORY) {
+        Phys = (ULONG64)O.F->CarvePhys.QuadPart + (ULONG64)(O.MemAt - 1);
+        *Offset = (ULONG)(Phys & (PAGE_SIZE - 1));
+        n = (ULONG)((*Offset + Bytes + PAGE_SIZE - 1) >> PAGE_SHIFT);
+        if (n > Most) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        for (i = 0; i < n; i++) {
+            Pfn[i] = (PFN_NUMBER)((Phys >> PAGE_SHIFT) + i);
+        }
+        Va = MapSeg(O.F, W64_SEG_MEMORY, O.MemAt - 1, Bytes, &M);
+    } else if (Seg == W64_SEG_APERTURE) {
+        ULONG64 Off = (ULONG64)O.ApAddr - W64_APERTURE_BASE;
+
+        if ((ULONG64)O.ApAddr < W64_APERTURE_BASE) {
+            return STATUS_NOT_SUPPORTED;
+        }
+        Va = MapSeg(O.F, W64_SEG_APERTURE, O.ApAddr, Bytes, &M);
+        if (Va == NULL) {
+            return STATUS_INVALID_ADDRESS;
+        }
+        *Offset = (ULONG)(Off & (PAGE_SIZE - 1));
+        n = (ULONG)ADDRESS_AND_SIZE_TO_SPAN_PAGES(MmGetMdlVirtualAddress(M.Mdl), MmGetMdlByteCount(M.Mdl));
+        if (n > Most) {
+            Status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            RtlCopyMemory(Pfn, MmGetMdlPfnArray(M.Mdl), (SIZE_T)n * sizeof(PFN_NUMBER));
+        }
+    } else if (Seg == W64_SEG_SYSTEM) {
+        Va = MapSeg(O.F, W64_SEG_SYSTEM, (LONGLONG)(ULONG_PTR)O.SysVa, Bytes, &M);  /* (gSysLock held: SysMdl stays) */
+        if (Va == NULL) {
+            return STATUS_INVALID_ADDRESS;
+        }
+        *Offset = (ULONG)((ULONG_PTR)O.SysVa & (PAGE_SIZE - 1));
+        n = (ULONG)((*Offset + Bytes + PAGE_SIZE - 1) >> PAGE_SHIFT);
+        if (n > Most) {
+            Status = STATUS_BUFFER_TOO_SMALL;
+        } else if (!SysListHas(O.A, O.SysMdl)) {
+            Status = STATUS_RETRY;              /* (gone or mapped again since OpenedFind) */
+        } else {
+            /* the MDL's pages from the one of the first byte (SysBase maps the MDL from its first page) */
+            SIZE_T First = (SIZE_T)(((ULONG_PTR)O.SysVa - ((ULONG_PTR)O.A->SysBase & ~(ULONG_PTR)(PAGE_SIZE - 1))) >>
+                                    PAGE_SHIFT);
+            SIZE_T MdlPages = ADDRESS_AND_SIZE_TO_SPAN_PAGES(MmGetMdlVirtualAddress(O.SysMdl),
+                                                             MmGetMdlByteCount(O.SysMdl));
+
+            if (First + n > MdlPages) {
+                Status = STATUS_RETRY;
+            } else {
+                RtlCopyMemory(Pfn, MmGetMdlPfnArray(O.SysMdl) + First, (SIZE_T)n * sizeof(PFN_NUMBER));
+            }
+        }
+    } else {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (Va == NULL) {
+        return STATUS_INVALID_ADDRESS;
+    }
+    if (NT_SUCCESS(Status) && Clean != NULL) {
+        Clean(Ctx, Va, (SIZE_T)Bytes);
+    }
+    UnmapSeg(&M);
+    if (NT_SUCCESS(Status)) {
+        *Pages = n;
+        *Pitch = O.Surf.Pitch;
+        *Moves = O.Moves;
+        if (!OpenedStill(Process, Km, &O)) {
+            Status = STATUS_RETRY;
+        }
+    }
+    return Status;
+}
+
+/* not moved since W64SurfacePages gave Moves (the GPU read what it was given) */
+BOOLEAN W64SurfaceStill(PEPROCESS Process, ULONG Km, LONG Moves)
+{
+    W64_OPENED O;
+
+    return OpenedFind(Process, Km, &O) && O.Moves == Moves;
 }
 
 /* escape W64UMD_ESC_SURFACE (PASSIVE_LEVEL, the sending process): the answer is written into the escape's data */
@@ -3638,7 +3815,7 @@ static NTSTATUS EscUmdSurface(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User)
         return STATUS_INVALID_PARAMETER;
     }
     TRACE_FEW("UMSF", ((ULONG64)S.Km << 32) | (ULONG)Status, ((ULONG64)D.Width << 32) | ((ULONG64)D.Height << 8) |
-              (D.Segment == W64_SEG_SYSTEM ? 2 : D.Segment));
+              (D.Segment == W64_SEG_SYSTEM ? 3 : D.Segment));
     return STATUS_SUCCESS;
 }
 
@@ -4288,6 +4465,7 @@ static NTSTATUS ApertureMap(W64_FULL *F, const DXGKARG_BUILDPAGINGBUFFER *p, BOO
             if (A != NULL && Off >= p->MapApertureSegment.MdlOffset) {
                 InterlockedExchange64(&A->ApAddr, (LONG64)W64_APERTURE_BASE +
                                       (LONG64)(Off - p->MapApertureSegment.MdlOffset) * PAGE_SIZE);
+                InterlockedIncrement(&A->Moves);
             }
         }
     } else {
@@ -4295,6 +4473,7 @@ static NTSTATUS ApertureMap(W64_FULL *F, const DXGKARG_BUILDPAGINGBUFFER *p, BOO
 
         if (A != NULL) {
             InterlockedExchange64(&A->ApAddr, 0);
+            InterlockedIncrement(&A->Moves);
         }
         for (i = 0; i < Pages; i++) {
             F->ApPfn[Off + i] = 0;
@@ -4319,6 +4498,23 @@ static NTSTATUS EmitPaging(W64_FULL *F, DXGKARG_BUILDPAGINGBUFFER *p)
     }
     Pkt = (W64_PKT_PAGING *)p->pDmaBuffer;
     RtlZeroMemory(Pkt, sizeof(*Pkt));
+    {
+        /* step A2: where the allocation is in the memory segment from now on (its content there once this runs) */
+        W64_ALLOC *A = AllocFromHandle(p->Operation == DXGK_OPERATION_FILL ? p->Fill.hAllocation :
+                                       p->Transfer.hAllocation);
+
+        if (A != NULL) {
+            if (p->Operation == DXGK_OPERATION_FILL) {
+                if (p->Fill.Destination.SegmentId == W64_SEG_MEMORY) {
+                    MemPlace(A, p->Fill.Destination.SegmentAddress.QuadPart);
+                }
+            } else if (p->Transfer.Destination.SegmentId == W64_SEG_MEMORY && p->Transfer.TransferOffset == 0) {
+                MemPlace(A, p->Transfer.Destination.SegmentAddress.QuadPart);
+            } else if (p->Transfer.Source.SegmentId == W64_SEG_MEMORY) {
+                MemPlace(A, -1);                    /* moved out (evicted or to another segment) */
+            }
+        }
+    }
     Pkt->Hdr.Magic = W64_MAGIC_PACKET;
     Pkt->Hdr.Size = sizeof(*Pkt);
     if (p->Operation == DXGK_OPERATION_FILL) {
@@ -4416,6 +4612,18 @@ static NTSTATUS APIENTRY W64Patch(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_PA
         }
         Priv->Base = (PUCHAR)p->pDmaBuffer;
         Priv->Size = p->DmaBufferSize;
+    }
+    if (p->pAllocationList != NULL) {
+        UINT i;
+
+        /* step A2: every listed allocation in the memory segment is there, at that address, for this submission */
+        for (i = 0; i < p->AllocationListSize; i++) {
+            W64_ALLOC *A = AllocFromListEntry(p->pAllocationList[i].hDeviceSpecificAllocation);
+
+            if (A != NULL && p->pAllocationList[i].SegmentId == W64_SEG_MEMORY) {
+                MemPlace(A, p->pAllocationList[i].PhysicalAddress.QuadPart);
+            }
+        }
     }
     P = (PUCHAR)p->pDmaBuffer + p->DmaBufferSubmissionStartOffset;
     End = (PUCHAR)p->pDmaBuffer + p->DmaBufferSubmissionEndOffset;

@@ -847,6 +847,90 @@ static void kernel_vm_bos_are_kernel_mapped_and_freed_with_it(void)
     CHECK(Ctx->Lock.Held == 0);
 }
 
+static void kernel_v2_cached_imports_free_and_heap_reset(void)
+{
+    KSHIM_OBJ *F = NewFile();
+    W64CSF_INTERFACE I;
+    W64CSF_VM *Vm = NULL;
+    W64CSF_BO A, M, X;
+    W64GPU_HEAP H, H2;
+    GPU_CLIENT *C;
+    volatile ULONG64 *E;
+    PFN_NUMBER Pfn[4] = { 0x80000, 0x80001, 0x80002, 0x90000 }, Bad[2] = { 0x80000, 0 };
+    ULONG Cleans, i, Bytes0;
+
+    Keep();
+    CHECK(KernelIoctl(F, KernelMode, &I) == STATUS_SUCCESS);
+    CHECK(I.Version == 2 && I.BoImport == KiBoImport && I.BoFree == KiBoFree && I.CacheSync == KiCacheSync &&
+          I.HeapReset == KiHeapReset);
+    CHECK(w64csf_vm_create(&I, &Vm) == STATUS_SUCCESS);
+    C = (GPU_CLIENT *)Vm;
+    /* a cached object: cleaned once when made (its zeroes in memory) */
+    Cleans = kshim.CacheCleans;
+    CHECK(w64csf_bo_create(&I, Vm, 0x3000, W64CSF_BO_CACHED, &A) == STATUS_SUCCESS && A.Cpu != NULL);
+    CHECK(kshim.CacheCleans == Cleans + 1 && kshim.CacheCleanLast == A.Cpu && kshim.CacheCleanBytes >= 0x3000);
+    CHECK((C->Bos[0].Flags & BO_CACHED) != 0);
+    CHECK(w64csf_bo_create(&I, Vm, 0x1000, 0x400, &X) == STATUS_INVALID_PARAMETER);
+    w64csf_cache_sync(&I, A.Cpu, 0x40);
+    CHECK(kshim.CacheCleans == Cleans + 2);
+    /* imports: entries at the given pages, read-only when asked, not in the space's bytes, no kernel mapping */
+    Bytes0 = C->Bytes;
+    CHECK(w64csf_bo_import(&I, Vm, Pfn, 4, W64CSF_BO_READONLY, &M) == STATUS_SUCCESS);
+    CHECK(M.Cpu == NULL && M.Bytes == 0x4000 && (M.GpuVa & 0x1fffff) == 0 && M.GpuVa >= A.GpuVa + 0x200000 &&
+          C->Bytes == Bytes0);
+    for (i = 0; i < 4; i++) {
+        E = ClientEntry(C, M.GpuVa + i * 0x1000ULL, FALSE);
+        CHECK(E != NULL && (*E & PTE_ADDR) == (ULONG64)Pfn[i] << 12 && (*E & PTE_NX) != 0 && (*E & (3ULL << 6)) ==
+              PTE_RO);
+    }
+    CHECK(w64csf_bo_import(&I, Vm, Bad, 2, 0, &X) == STATUS_INVALID_PARAMETER);
+    CHECK(w64csf_bo_import(&I, Vm, Pfn, 0, 0, &X) == STATUS_INVALID_PARAMETER);
+    CHECK(w64csf_bo_import(&I, Vm, Pfn, 1, W64CSF_BO_CACHED, &X) == STATUS_INVALID_PARAMETER);
+    CHECK(w64csf_bo_import(&I, Vm, Pfn, 1, 0, &X) == STATUS_SUCCESS);
+    E = ClientEntry(C, X.GpuVa, FALSE);
+    CHECK(E != NULL && (*E & (3ULL << 6)) == PTE_RW && (*E & PTE_NX) != 0);
+    /* freed: entries cleared, the address serves the next import */
+    CHECK(w64csf_bo_free(&I, Vm, M.GpuVa) == STATUS_SUCCESS && C->Bytes == Bytes0);
+    E = ClientEntry(C, M.GpuVa, FALSE);
+    CHECK(E != NULL && *E == 0);
+    CHECK(w64csf_bo_free(&I, Vm, M.GpuVa) == STATUS_NOT_FOUND);
+    CHECK(w64csf_bo_import(&I, Vm, Pfn + 3, 1, 0, &M) == STATUS_SUCCESS);
+    CHECK(w64csf_bo_free(&I, Vm, A.GpuVa) == STATUS_SUCCESS && C->Bytes == Bytes0 - 0x3000);
+    /* the heap: no reset before it exists; after growth every chunk is in the list again, the context zeroed */
+    CHECK(w64csf_heap_reset(&I, Vm, &H2) == STATUS_NOT_FOUND);
+    CHECK(w64csf_heap_create(&I, Vm, 0x20000, 2, &H) == STATUS_SUCCESS && H.Chunks == 2);
+    CHECK(w64csf_bo_free(&I, Vm, H.ContextVa) == STATUS_NOT_FOUND);         /* (the heap's: not the caller's) */
+    CHECK(HeapGrow(Ctx, C) != 0 && C->Heap.Chunks == 3);
+    for (i = 0; i < W64GPU_BOS_MOST; i++) {
+        if (C->Bos[i].Mdl != NULL && C->Bos[i].GpuVa == H.ContextVa) {
+            memset(C->Bos[i].Mdl->Pages, 0x5A, 0x1000);
+        }
+    }
+    CHECK(w64csf_heap_reset(&I, Vm, &H2) == STATUS_SUCCESS && H2.Chunks == 3 && H2.ContextVa == H.ContextVa);
+    {
+        ULONG Seen = 0;
+        ULONG64 Va = H2.FirstChunkVa;
+        while (Va != 0 && Seen < 8) {
+            ULONG64 Next = 0;
+            for (i = 0; i < W64GPU_BOS_MOST; i++) {
+                const GPU_BO *B = &C->Bos[i];
+                if (B->Mdl != NULL && B->GpuVa == Va && B->Bytes == 0x20000) {
+                    Next = *(ULONG64 *)B->Mdl->Pages;
+                    CHECK(Next == 0 || (Next & 0xfff) == 0x20);
+                }
+                if (B->Mdl != NULL && B->GpuVa == H.ContextVa) {
+                    CHECK(((ULONG64 *)B->Mdl->Pages)[0] == 0 && ((ULONG64 *)B->Mdl->Pages)[511] == 0);
+                }
+            }
+            Seen++;
+            Va = Next & ~0xfffULL;
+        }
+        CHECK(Seen == 3);
+    }
+    w64csf_vm_destroy(&I, Vm);
+    CHECK(Ctx->Lock.Held == 0);
+}
+
 static void kernel_submit_runs_streams_in_its_own_objects_only(void)
 {
     KSHIM_OBJ *F = NewFile(), *U = NewFile();
@@ -955,6 +1039,7 @@ static const TEST gTests[] = {
     T(compute_job_runs_in_shared_buffer),
     T(kernel_interface_only_for_kernel_callers),
     T(kernel_vm_bos_are_kernel_mapped_and_freed_with_it),
+    T(kernel_v2_cached_imports_free_and_heap_reset),
     T(kernel_submit_runs_streams_in_its_own_objects_only),
 };
 

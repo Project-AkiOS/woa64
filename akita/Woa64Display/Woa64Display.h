@@ -98,7 +98,12 @@ NTSTATUS W64ReplayJob(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULONG64
 /* step A2 (Woa64Wddm.c): an allocation a process opened (its kernel handle Km there): described, and read */
 typedef struct _W64_SURFACE_DESC {
     ULONG   Width, Height, Pitch, Bpp, Format;
-    ULONG   Segment;                    /* where it is read from: 1 aperture, 0x100 system memory, 0 nowhere (yet) */
+    ULONG   Segment;                    /* where it is read from: 1 aperture, 2 the memory segment (carve-out), 0x100
+                                           system memory, 0 nowhere (yet) */
 } W64_SURFACE_DESC;
 NTSTATUS W64SurfaceDescribe(PEPROCESS Process, ULONG Km, W64_SURFACE_DESC *Out);
 NTSTATUS W64SurfaceCopy(PEPROCESS Process, ULONG Km, UCHAR *Dst, ULONG DstPitch, ULONG Width, ULONG Height);
+typedef VOID (*W64_CLEAN)(PVOID Ctx, PVOID Va, SIZE_T Bytes);
+NTSTATUS W64SurfacePages(PEPROCESS Process, ULONG Km, ULONG Width, ULONG Height, PFN_NUMBER *Pfn, ULONG Most,
+                         ULONG *Pages, ULONG *Offset, ULONG *Pitch, LONG *Moves, W64_CLEAN Clean, PVOID Ctx);
+BOOLEAN  W64SurfaceStill(PEPROCESS Process, ULONG Km, LONG Moves);

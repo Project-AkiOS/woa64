@@ -933,7 +933,9 @@ static int SurfOf(A1 *a, const W64C_SNAP *s)
             return a->Surf[i].W == s->W && a->Surf[i].H == s->H ? (int)i : -1;
         }
     }
-    Pitch = ((ULONG64)s->W * 4 + 63) & ~63ull;
+    /* the surface's own row pitch when a texture may use it (the miniport can then map it in place), else packed */
+    Pitch = s->Pitch >= s->W * 4 && (s->Pitch & 63) == 0 && s->Pitch <= 4 * 8192 ? s->Pitch :
+            ((ULONG64)s->W * 4 + 63) & ~63ull;
     Bytes = Pitch * s->H;
     for (i = 0; i < a->B.NBuf; i++) {
         All += (a->B.Buf[i].Bytes + 0x1FFFFFull) & ~0x1FFFFFull;
@@ -1725,7 +1727,7 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
     CS c;
     DRAWOUT *Do = NULL;
     ULONG Bytes = 0, i, k, Fbd[2], Tiler[2], Heap, Samples, Zsd, Tls, Stream_, Clear[2], Last = W64C_NONE, Pa;
-    ULONG Fmt = 0, Drawn = 0, Seen = 0, *Wd;
+    ULONG Fmt = 0, Drawn = 0, Seen = 0, *Wd, NPass = 2;
     int Srgb = 0, Cleared = 0;
 
     *Why = 0;
@@ -1868,7 +1870,9 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
         *Why = 10;
         goto Done;
     }
-    /* the stream: both passes */
+    /* the stream: both passes; one where nothing stands in and the capture allows it (the surfaces are read by
+       the miniport, as they are) */
+    NPass = Cap->OnePass && a->Patterns == 0 ? 1 : 2;
     Stream_ = Take(&a->D, 0x10000, 64);
     if (a->D.Bad || a->X.Bad || a->S.Bad) {
         *Why = 5;
@@ -1891,7 +1895,7 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
     Cs(&c, CS_WAIT_ALL);
     CsAddr(&c, 0, W64RJ_TARGET_HEAP, 0);
     Cs(&c, 48ULL << 56);                                    /* HEAP_SET */
-    for (Pa = 0; Pa < 2; Pa++) {
+    for (Pa = 0; Pa < NPass; Pa++) {
         Cs(&c, 49ULL << 56);                                /* HEAP_OPERATION vertex/tiler started */
         for (i = 0; i < a->Info.Draws; i++) {
             if (a->Info.Draw[i].Flags & W64RJ_D_DRAWN) {
@@ -1923,7 +1927,8 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
 
     a->Info.Magic = W64RJ_A1_MAGIC;
     a->Info.Size = sizeof(a->Info);
-    a->Info.Target2Buffer = a->T2;
+    a->Info.Target2Buffer = NPass == 2 ? a->T2 : a->T1;
+    a->Info.Passes = NPass;
     a->Info.Clear2 = BGRA_OF(Clear[1]);
     a->Info.Drawn = Drawn;
     a->Info.Format = Fmt;
@@ -1952,7 +1957,7 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
     for (i = 0; i < a->NSurf; i++) {
         /* A2: the miniport's copy of each surface, in both passes (each pass's pattern where it has none) */
         ULONG Pass;
-        for (Pass = 0; Pass < 2; Pass++) {
+        for (Pass = 0; Pass < NPass; Pass++) {
             W64RJ_RECORD *R = RjbRecord(&a->B, W64RJ_R_SURFACE, a->Surf[i].Buf[Pass], 0,
                                         a->Surf[i].Pitch * a->Surf[i].H, 0);
             if (R != NULL) {
@@ -1965,7 +1970,9 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
         }
     }
     RjbFill(&a->B, a->T1, 0, a->W * a->H * 4, W64RJ_P_WORD, 0, 0, 0, A1_SENTINEL);
-    RjbFill(&a->B, a->T2, 0, a->W * a->H * 4, W64RJ_P_WORD, 0, 0, 0, A1_SENTINEL);
+    if (NPass == 2) {
+        RjbFill(&a->B, a->T2, 0, a->W * a->H * 4, W64RJ_P_WORD, 0, 0, 0, A1_SENTINEL);
+    }
 
     memset(&H, 0, sizeof(H));
     H.Kind = W64RJ_KIND_A1;

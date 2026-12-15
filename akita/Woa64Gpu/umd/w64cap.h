@@ -85,6 +85,7 @@ typedef struct W64U_CAPTURE {
     ULONG   Snaps, SnapBytes, SnapsDropped; /* SnapsDropped: no room (their draws read W64C_S_UNKNOWN) */
     ULONG   Shadows, ShadowBytes, ShadowsRefused;   /* the shadows when it was taken */
     ULONG   CaptureUs;                  /* its own time on the present path (draws, clears, the present) */
+    ULONG   OnePass;                    /* the job may draw once where nothing stands in (W64UMD_CFG_REPLAY_KEEP) */
     W64C_DRAW Draw[W64C_DRAWS];
     W64C_SNAP Snap[W64C_SNAPS];
     W64UMD_BLEND   Blend[W64C_BLENDS];

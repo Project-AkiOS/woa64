@@ -520,6 +520,7 @@ static NTSTATUS Unreached(const char *Name)
 }
 
 void Woa64GpuHvcTrace(ULONG Tag, ULONG64 A, ULONG64 B) { (void)Tag; (void)A; (void)B; kshim.Traces++; }
+void Woa64GpuCacheClean(PVOID Va, SIZE_T Bytes) { kshim.CacheCleans++; kshim.CacheCleanBytes += Bytes; kshim.CacheCleanLast = Va; }
 VOID RtlInitUnicodeString(PUNICODE_STRING U, const void *S) { U->Buffer = (const WCHAR *)S; }
 NTSTATUS ZwCreateFile(HANDLE *File, ACCESS_MASK A, OBJECT_ATTRIBUTES *Oa, IO_STATUS_BLOCK *Io, PLARGE_INTEGER Size,
                       ULONG Attr, ULONG Share, ULONG Disp, ULONG Options, PVOID Ea, ULONG EaLen)

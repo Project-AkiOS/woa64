@@ -15,6 +15,9 @@ typedef struct _KSHIM_STATE {
     BOOLEAN ShortMdl;               /* MmAllocatePagesForMdlEx returns a page less than asked */
     LONGLONG Now;                   /* virtual time, 100 ns */
     ULONG Traces;
+    ULONG CacheCleans;              /* Woa64GpuCacheClean calls, bytes, the last address */
+    SIZE_T CacheCleanBytes;
+    PVOID CacheCleanLast;
     /* register hooks (Pa: the physical address of the register); a write hook returning 1 took the write */
     void (*ReadHook)(ULONG64 Pa, ULONG *Reg);
     int (*WriteHook)(ULONG64 Pa, ULONG *Reg, ULONG Value);

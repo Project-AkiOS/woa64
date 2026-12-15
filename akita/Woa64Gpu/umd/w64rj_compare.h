@@ -70,7 +70,7 @@ static __inline const W64RJ_A1INFO *w64rj_a1info(const W64RJ_VIEW *V)
         ((size_t)I & 3) != 0 || I->Magic != W64RJ_A1_MAGIC || I->Draws > W64RJ_A1_DRAWS ||
         I->Size < sizeof(W64RJ_A1INFO) - sizeof(I->Draw) + (ULONG64)I->Draws * sizeof(W64RJ_A1DRAW) ||
         I->Size > V->InfoBytes || I->Drawn > I->Draws || I->Target2Buffer >= H->Buffers ||
-        I->Target2Buffer == H->TargetBuffer || H->TargetBuffer >= H->Buffers || H->TargetWidth == 0 ||
+        (I->Passes == 1) != (I->Target2Buffer == H->TargetBuffer) || I->Passes > 2 || H->TargetBuffer >= H->Buffers || H->TargetWidth == 0 ||
         H->TargetHeight == 0 || H->TargetStride < (ULONG64)H->TargetWidth * 4 || (H->TargetStride & 3) != 0 ||
         V->Buf[H->TargetBuffer].Bytes < Need || V->Buf[I->Target2Buffer].Bytes < Need) {
         return 0;
@@ -325,6 +325,14 @@ typedef struct W64RJ_LOOP {
     W64RJ_RANGE CaptureUs, BuildUs, SendUs; /* the UMD's: capture on the present path, build, the job's escape */
     W64RJ_RANGE SetupUs, GpuUs, CompareUs;  /* the miniport's: buffers made and loaded, the GPU, read back and compared */
     W64RJ_RANGE RefMs, SurfMs;          /* the reference and the surfaces copied, after the mark */
+    /* the set-up and the read-back in parts: address space, buffers and heap made (or found, kept); the wait for the
+       mark's surface copies; the job loaded (records, relocations) and the caches cleaned; the targets' caches
+       invalidated and read back; the comparison (and A1's files) */
+    W64RJ_RANGE AllocUs, WaitUs, LoadUs, ReadUs, CmpUs;
+    ULONG   Kept;                       /* replays in a kept address space (UmdConfig KEEP) */
+    ULONG   OnePass;                    /* replays drawn once (nothing stood in) */
+    ULONG   Imported, ImportFailed, ImportMoved;    /* surfaces mapped in place; not (copied instead); moved meanwhile */
+    ULONG   Unverified;                 /* one-pass replays with a surface not read (or moved): no verdict counted */
     ULONG   Stopped;                    /* W64RJ_STOP_*, 0: running */
     LONG    StopStatus, StopJobStatus;
     ULONG   StopFault, StopFrame, StopStage;

@@ -345,7 +345,7 @@ static void Mark(void *hDevice, ULONG Frame, const ULONG *Km, ULONG Surfaces)
 #define LOOP_KM         0x40000123u
 static ULONG gDescribes, gJobs, gJobFrame[16], gJobBytes[16], gStopAfter = 4, gMarkKm, gSurfSnaps;
 
-static int Describe(void *hDevice, ULONG Km, ULONG *W, ULONG *H, ULONG *Format)
+static int Describe(void *hDevice, ULONG Km, ULONG *W, ULONG *H, ULONG *Format, ULONG *Pitch)
 {
     (void)hDevice;
     gDescribes++;
@@ -355,6 +355,7 @@ static int Describe(void *hDevice, ULONG Km, ULONG *W, ULONG *H, ULONG *Format)
     *W = 1440;
     *H = 3200;
     *Format = 87;
+    *Pitch = 6016;                                      /* (1440 * 4 rounded up to 256) */
     return 0;
 }
 
@@ -386,7 +387,7 @@ static ULONG LoopBuild(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Wh
     __atomic_add_fetch(&gBuilds, 1, __ATOMIC_RELAXED);
     for (i = 0; i < Cap->Snaps; i++) {
         if (Cap->Snap[i].Status == W64C_S_SURFACE && Cap->Snap[i].Km == LOOP_KM && Cap->Snap[i].W == 1440 &&
-            Cap->Snap[i].H == 3200 && Cap->Snap[i].Data == NULL) {
+            Cap->Snap[i].H == 3200 && Cap->Snap[i].Data == NULL && Cap->Snap[i].Pitch == 6016 && Cap->OnePass == 1) {
             gSurfSnaps++;
         }
     }
@@ -423,7 +424,7 @@ static int LoopMain(void)
     O.Mark = LoopMark;
     O.Describe = Describe;
     O.SendJob = SendJob;
-    O.Config = W64UMD_CFG_REPLAY_LOOP | (2u << 8);
+    O.Config = W64UMD_CFG_REPLAY_LOOP | W64UMD_CFG_REPLAY_KEEP | (2u << 8);
     w64u_observe_init(&O);
     for (i = 0; i < DEV_SLOTS; i++) {
         gTable[i] = (void *)Fake;

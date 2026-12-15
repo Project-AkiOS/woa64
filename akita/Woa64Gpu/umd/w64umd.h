@@ -141,8 +141,8 @@ typedef struct W64U_OBS_PLATFORM {
        processes the frame read: Km[0..Surfaces), step A2) */
     void    (*Mark)(void *hDevice, ULONG Frame, const ULONG *Km, ULONG Surfaces);
     /* step A2, optional: what the miniport knows of an allocation the process opened (OpenResource, under the
-       lock); 0: described (Format: DXGI_FORMAT, 32-bit pixels only) */
-    int     (*Describe)(void *hDevice, ULONG Km, ULONG *Width, ULONG *Height, ULONG *Format);
+       lock); 0: described (Format: DXGI_FORMAT, 32-bit pixels only; Pitch: bytes a row) */
+    int     (*Describe)(void *hDevice, ULONG Km, ULONG *Width, ULONG *Height, ULONG *Format, ULONG *Pitch);
     /* step B0, optional (Config W64UMD_CFG_REPLAY_LOOP): a job (or Bytes 0 and Why) to the miniport, from a present
        under the lock; returns its W64UMD_JOB_* answer */
     LONG    (*SendJob)(void *hDevice, const void *Job, ULONG Bytes, ULONG Why, ULONG Frame, ULONG CaptureUs,
