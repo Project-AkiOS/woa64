@@ -403,6 +403,26 @@ typedef struct W64RJ_LOOP {
     LONG    PinStatus;
     ULONG   ShowMatched;
     W64RJ_RANGE ShowWriteUs, ShowReadUs;
+    /* the r163 follow-up (the miniport's RPL_SC_* and RPL_SRC_*): the replays by how their surfaces of other processes
+       changed between the mark, the present and the scanout, and by what the GPU read of them; the verdicts by each
+       (verdicts counted only); the fair verdicts (no surface, or one the same throughout and read as at the mark),
+       the replays with a verdict left out of them, and those not judged (not the marked frame's); one surface CRC's
+       time at the mark; the pins the time bound let go */
+    ULONG   SurfClass[5], SrcClass[6];
+    ULONG   ClassVerdict[5][3], SrcVerdict[6][3];
+    ULONG   Fair[3], Unfair, NotJudged;
+    W64RJ_RANGE CrcUs;
+    ULONG   PinsTimedOut;
+    /* the set-up's first part in parts: the interface and space, the surfaces mapped in place (of it: their caches
+       cleaned), the buffers made or found, the heap made or reset */
+    W64RJ_RANGE OpenUs, ImportUs, ImportCleanUs, BuffersUs, HeapUs;
+    /* the load in parts: records and relocations; data copied, left in a kept buffer (the same CRC), filled, and the
+       caches cleaned (KiB) */
+    W64RJ_RANGE LoadedUs, CopiedKb, SameKb, FilledKb, CleanKb;
+    /* cut 1 after r164: shows tried after later flips, those whose last flip had the reference picture (and so went
+       to the panel), and the check time */
+    ULONG   ShowChecked, ShowSame;
+    W64RJ_RANGE ShowSameUs;
     ULONG   Stopped;                    /* W64RJ_STOP_*, 0: running */
     LONG    StopStatus, StopJobStatus;
     ULONG   StopFault, StopFrame, StopStage;

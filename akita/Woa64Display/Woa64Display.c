@@ -270,6 +270,16 @@ static ULONG FbCrc32(ULONG Crc, const UCHAR *P, SIZE_T Bytes)
     return ~Crc;
 }
 
+ULONG Woa64RowsCrc(const UCHAR *P, ULONG Pitch, ULONG Width, ULONG Height)
+{
+    ULONG y, Crc = 0;
+
+    for (y = 0; y < Height; y++) {
+        Crc = FbCrc32(Crc, P + (SIZE_T)y * Pitch, (SIZE_T)Width * 4);
+    }
+    return Crc;
+}
+
 /* the panel area a whole desktop picture covers: first line, lines, pixels a line */
 static VOID ShowArea(PWOA64_DISPLAY Dev, ULONG *Y0, ULONG *Rows, ULONG *Cols)
 {
@@ -583,6 +593,7 @@ static VOID Woa64ResetDevice(IN_CONST_PVOID MiniportDeviceContext)
 
 static VOID Woa64Unload(VOID)
 {
+    W64ReplayUnload();
 }
 
 static NTSTATUS Woa64QueryInterface(IN_CONST_PVOID MiniportDeviceContext, IN_PQUERY_INTERFACE QueryInterface)

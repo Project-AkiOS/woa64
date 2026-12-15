@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <time.h>
 
 #include "w64umd.h"
 #include "w64cap.h"
@@ -1555,6 +1556,83 @@ static void TestCompare(void)
     free(Mask4);
 }
 
+/* the host bench (W64UMD_BENCH=N): the kept loop's job (one pass, the surface) built N times as the compile thread
+   builds it, then loaded N times as the miniport's kept loop loads it (buffers made once): the times, and the bytes
+   copied, left as they were, filled and cleaned (cleaning whole buffers, as before, and only what a load wrote) */
+static double Now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e6 + t.tv_nsec / 1e3;
+}
+
+static void Bench(const W64U_CAPTURE *c, ULONG N)
+{
+    static UCHAR Job[W64U_REPLAY_BUF];
+    UCHAR *Cpu[W64RJ_BUFFERS_MOST];
+    ULONG64 Va[W64RJ_BUFFERS_MOST], At = 0x100000000ull, Whole = 0, Clean = 0, Copied = 0, Same = 0, Filled = 0;
+    double First = 0, Min = 1e30, Sum = 0, LMin = 1e30, LSum = 0, t;
+    ULONG i, k, Why = 0, Bytes = 0;
+    W64RJ_VIEW V;
+    W64RJ_LOADED Ld;
+
+    for (i = 0; i < N; i++) {
+        t = Now();
+        Bytes = w64u_replay_a1(c, Job, sizeof(Job), &Why);
+        t = Now() - t;
+        if (i == 0) {
+            First = t;
+        }
+        Min = t < Min ? t : Min;
+        Sum += t;
+    }
+    printf("bench build: %u builds of %u bytes, first %.0f us, min %.0f us, avg %.0f us\n", N, Bytes, First, Min,
+           Sum / N);
+    if (Bytes == 0 || w64rj_check(Job, Bytes, &V) != 0) {
+        CHECK(0, "bench: no job (%u)", Why);
+        return;
+    }
+    memset(Cpu, 0, sizeof(Cpu));
+    for (i = 0; i < V.H->Buffers; i++) {
+        Cpu[i] = (UCHAR *)calloc(1, V.Buf[i].Bytes);
+        Va[i] = At;
+        At += ((ULONG64)V.Buf[i].Bytes + 0x1FFFFF) & ~0x1FFFFFull;
+    }
+    for (k = 0; k < N; k++) {
+        Bytes = w64u_replay_a1(c, Job, sizeof(Job), &Why);     /* (a new job each time, as the loop gets) */
+        memset(&Ld, 0, sizeof(Ld));
+        for (i = 0; i < V.H->Buffers; i++) {
+            Ld.Kept[i] = k != 0;
+        }
+        t = Now();
+        if (w64rj_check(Job, Bytes, &V) == 0) {
+            w64rj_load_kept(&V, Cpu, Va, At, At + 0x200000, SurfRead, NULL, NULL, &Ld);
+        }
+        t = Now() - t;
+        LMin = t < LMin ? t : LMin;
+        LSum += t;
+        if (k != 0) {
+            for (i = 0; i < V.H->Buffers; i++) {
+                Whole += V.Buf[i].Bytes;
+                Clean += Ld.Hi[i] - Ld.Lo[i];
+            }
+            Copied += Ld.Copied;
+            Same += Ld.Same;
+            Filled += Ld.Filled;
+        }
+    }
+    if (N > 1) {
+        printf("bench load (kept buffers, after the first): check and load min %.0f us, avg %.0f us; a load: copied %llu "
+               "KiB, left %llu KiB, filled %llu KiB; caches to clean %llu KiB (whole buffers: %llu KiB)\n", LMin,
+               LSum / N, (unsigned long long)(Copied / (N - 1) >> 10), (unsigned long long)(Same / (N - 1) >> 10),
+               (unsigned long long)(Filled / (N - 1) >> 10),
+               (unsigned long long)(Clean / (N - 1) >> 10), (unsigned long long)(Whole / (N - 1) >> 10));
+    }
+    for (i = 0; i < W64RJ_BUFFERS_MOST; i++) {
+        free(Cpu[i]);
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *Report = argc > 1 ? argv[1] : "/mnt/c/AkiWP/re/r152-umd1.bin";
@@ -1727,6 +1805,9 @@ int main(int argc, char **argv)
         }
         CHECK(Surf == 1 && Fills == 1, "one pass: %u surface records at the surface's pitch, %u sentinel fills", Surf,
               Fills);
+    }
+    if (getenv("W64UMD_BENCH") != NULL && atoi(getenv("W64UMD_BENCH")) > 0) {
+        Bench(c, (ULONG)atoi(getenv("W64UMD_BENCH")));
     }
     FreeCapture(c);
     c = CaptureOfReport(&r, 1, &Found, &Unique);

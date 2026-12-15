@@ -228,11 +228,72 @@ static __inline int w64rj_check(const void *Job, ULONG Bytes, W64RJ_VIEW *V)
  * Dst (rows of Pitch bytes) and returns 1, or 0 when it cannot (the record's pattern then) */
 typedef int (*W64RJ_SURFACE_READ)(void *Ctx, ULONG Handle, UCHAR *Dst, ULONG Pitch, ULONG Width, ULONG Height);
 
+/* What a load did, for a loader that keeps its buffers (w64rj_load_kept): Kept[i] buffer i holds what an earlier
+ * job's load left (in: set by the caller); Lo[i], Hi[i] the bytes of it the processor wrote ([0, 0): none; the
+ * caller cleans the caches over those only); Copied, Same, Filled: bytes of data copied, left as they were (the same
+ * CRC), and filled */
+typedef struct W64RJ_LOADED {
+    UCHAR   Kept[W64RJ_BUFFERS_MOST];
+    ULONG   Lo[W64RJ_BUFFERS_MOST], Hi[W64RJ_BUFFERS_MOST];
+    ULONG64 Copied, Same, Filled;
+} W64RJ_LOADED;
+
+static __inline void w64rj_wrote(W64RJ_LOADED *L, ULONG Buf, ULONG Off, ULONG Bytes)
+{
+    if (L == 0 || Bytes == 0 || Buf >= W64RJ_BUFFERS_MOST) {
+        return;
+    }
+    if (L->Hi[Buf] == 0) {
+        L->Lo[Buf] = Off;
+        L->Hi[Buf] = Off + Bytes;
+    } else {
+        L->Lo[Buf] = Off < L->Lo[Buf] ? Off : L->Lo[Buf];
+        L->Hi[Buf] = Off + Bytes > L->Hi[Buf] ? Off + Bytes : L->Hi[Buf];
+    }
+}
+
+/* every 32-bit word of [Dst, Dst + Bytes) := Word (Dst 4-aligned), eight bytes a store */
+static __inline void w64rj_fill_word(UCHAR *Dst, ULONG64 Bytes, ULONG Word)
+{
+    ULONG64 W2 = (ULONG64)Word << 32 | Word, n;
+
+    if (((size_t)Dst & 4) != 0 && Bytes >= 4) {
+        *(volatile ULONG *)Dst = Word;
+        Dst += 4;
+        Bytes -= 4;
+    }
+    for (n = Bytes / 32; n != 0; n--) {
+        ((volatile ULONG64 *)Dst)[0] = W2;
+        ((volatile ULONG64 *)Dst)[1] = W2;
+        ((volatile ULONG64 *)Dst)[2] = W2;
+        ((volatile ULONG64 *)Dst)[3] = W2;
+        Dst += 32;
+    }
+    for (Bytes &= 31; Bytes >= 8; Bytes -= 8) {
+        *(volatile ULONG64 *)Dst = W2;
+        Dst += 8;
+    }
+    if (Bytes >= 4) {
+        *(volatile ULONG *)Dst = Word;
+    }
+}
+
 /* Fills the buffers (Cpu[i]: buffer i's memory, zeroed, at least its Bytes) from the records, then writes the
  * relocations with the buffers' GPU addresses Va[i] (and the heap's). The job must have passed w64rj_check. Surface
- * records through Read (NULL: their patterns); *Surfaces (may be NULL) counts the records Read filled. */
+ * records through Read (NULL: their patterns); *Surfaces (may be NULL) counts the records Read filled. Ld (may be
+ * NULL): kept buffers in, what was written out (W64RJ_LOADED). */
+static __inline void w64rj_load_kept(const W64RJ_VIEW *V, UCHAR *const *Cpu, const ULONG64 *Va, ULONG64 HeapVa,
+                                     ULONG64 ChunkVa, W64RJ_SURFACE_READ Read, void *Ctx, ULONG *Surfaces,
+                                     W64RJ_LOADED *Ld);
 static __inline void w64rj_load_ex(const W64RJ_VIEW *V, UCHAR *const *Cpu, const ULONG64 *Va, ULONG64 HeapVa,
                                    ULONG64 ChunkVa, W64RJ_SURFACE_READ Read, void *Ctx, ULONG *Surfaces)
+{
+    w64rj_load_kept(V, Cpu, Va, HeapVa, ChunkVa, Read, Ctx, Surfaces, 0);
+}
+
+static __inline void w64rj_load_kept(const W64RJ_VIEW *V, UCHAR *const *Cpu, const ULONG64 *Va, ULONG64 HeapVa,
+                                     ULONG64 ChunkVa, W64RJ_SURFACE_READ Read, void *Ctx, ULONG *Surfaces,
+                                     W64RJ_LOADED *Ld)
 {
     const UCHAR *P = V->Rec;
     ULONG i, x, y;
@@ -250,18 +311,28 @@ static __inline void w64rj_load_ex(const W64RJ_VIEW *V, UCHAR *const *Cpu, const
             continue;
         }
         if (R->Type == W64RJ_R_DATA) {
-            W64RJ_COPY(Dst, R + 1, R->Bytes);
+            if (Ld != 0 && Ld->Kept[R->Buffer] && (R->E & W64RJ_DATA_SAME) && w64rj_crc32(0, Dst, R->Bytes) == R->A) {
+                Ld->Same += R->Bytes;                   /* (there, and cleaned when it was written) */
+            } else {
+                W64RJ_COPY(Dst, R + 1, R->Bytes);
+                if (Ld != 0) {
+                    Ld->Copied += R->Bytes;
+                    w64rj_wrote(Ld, R->Buffer, R->Offset, R->Bytes);
+                }
+            }
             P += sizeof(*R) + (((ULONG64)R->Bytes + 7) & ~7ull);
             continue;
+        }
+        if (Ld != 0) {
+            w64rj_wrote(Ld, R->Buffer, R->Offset, R->Bytes);
+            Ld->Filled += R->Bytes;
         }
         if (R->Type == W64RJ_R_SURFACE && Read != 0 && Read(Ctx, R->A, Dst, R->D, R->B, R->C)) {
             if (Surfaces != 0) {
                 (*Surfaces)++;
             }
         } else if (R->Type == W64RJ_R_FILL && R->A == W64RJ_P_WORD) {
-            for (x = 0; x < R->Bytes / 4; x++) {
-                ((volatile ULONG *)Dst)[x] = R->E;
-            }
+            w64rj_fill_word(Dst, R->Bytes, R->E);
         } else {
             for (y = 0; y < R->C; y++) {
                 volatile ULONG *Row = (volatile ULONG *)(Dst + (ULONG64)y * R->D);
@@ -281,6 +352,7 @@ static __inline void w64rj_load_ex(const W64RJ_VIEW *V, UCHAR *const *Cpu, const
         ULONG64 Field = ((Base + R->Addend) >> R->Shift) & Mask;
 
         *W = (*W & ~(Mask << R->Bit)) | Field << R->Bit;
+        w64rj_wrote(Ld, R->Buffer, R->Offset, 8);
     }
 }
 

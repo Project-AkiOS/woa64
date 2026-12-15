@@ -77,6 +77,8 @@ VOID Woa64FbCopyRect(PWOA64_DISPLAY Dev, const UCHAR *Src, LONG SrcPitch, const 
    that CRC read back from the framebuffer */
 BOOLEAN Woa64FbShow(PWOA64_DISPLAY Dev, const UCHAR *Src, LONG SrcPitch, ULONG Every, ULONG *Expect);
 ULONG   Woa64FbCrc(PWOA64_DISPLAY Dev, ULONG Every);
+/* the CRC of a picture's rows (Width * 4 bytes each; the replay's RplCrc and w64rj_crc32 give the same) */
+ULONG   Woa64RowsCrc(const UCHAR *P, ULONG Pitch, ULONG Width, ULONG Height);
 
 /* the full mode (Woa64Wddm.c) */
 VOID     Woa64FullFillInit(PDRIVER_INITIALIZATION_DATA Init);
@@ -101,6 +103,8 @@ VOID     W64ReplayScanout(const UCHAR *Va, ULONG Width, ULONG Height, ULONG Pitc
 VOID     W64ReplayOnPanel(LONG PanelSeq);
 /* the A2 follow-up: a process is going away (DxgkDdiDestroyProcess): no page of it stays locked by the replay */
 VOID     W64ReplayProcessGone(PEPROCESS Process);
+/* the driver goes: the replay's process notification and pin timer removed, its pins let go */
+VOID     W64ReplayUnload(VOID);
 /* step B0: a job of the loop (W64UMD_ESC_JOB), copied from the sending process in the escape */
 NTSTATUS W64ReplayJob(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULONG64 Name);
 
@@ -132,5 +136,11 @@ typedef struct _W64_SHOW_RESULT {
     ULONG   Panel;                      /* ... and as read back from the framebuffer */
     ULONG   Every;
     ULONG   WriteUs, ReadUs;
+    /* the panel had later writes: all of them whole flips, the last one's picture checked against the reference
+       (Same: the same picture, so the panel still shows the replayed frame), its CRC and the check's time */
+    BOOLEAN Checked, Same;
+    ULONG   ShownCrc, SameUs;
 } W64_SHOW_RESULT;
-VOID W64Show(const UCHAR *Va, ULONG Width, ULONG Height, ULONG Pitch, LONG Panel, ULONG Every, W64_SHOW_RESULT *Out);
+/* RefCrc: the reference's Woa64RowsCrc (0: no check, a later write makes it late) */
+VOID W64Show(const UCHAR *Va, ULONG Width, ULONG Height, ULONG Pitch, LONG Panel, ULONG RefCrc, ULONG Every,
+             W64_SHOW_RESULT *Out);

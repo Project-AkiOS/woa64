@@ -61,7 +61,9 @@ static ULONG RjbBuffer(RJB *B, ULONG Bytes, ULONG Flags)
     return B->NBuf++;
 }
 
-static W64RJ_RECORD *RjbRecord(RJB *B, ULONG Type, ULONG Buf, ULONG Off, ULONG Bytes, ULONG Data)
+/* a record with Data bytes of data after it: zeroed, the data too unless Fill is 0 (the caller writes all Data bytes
+   then; the padding to 8 is zeroed here) */
+static W64RJ_RECORD *RjbRecordEx(RJB *B, ULONG Type, ULONG Buf, ULONG Off, ULONG Bytes, ULONG Data, int Fill)
 {
     W64RJ_RECORD *R;
     ULONG Need = (ULONG)sizeof(*R) + ((Data + 7) & ~7u);
@@ -71,7 +73,12 @@ static W64RJ_RECORD *RjbRecord(RJB *B, ULONG Type, ULONG Buf, ULONG Off, ULONG B
         return NULL;
     }
     R = (W64RJ_RECORD *)(B->Rec + B->RecAt);
-    memset(R, 0, Need);
+    if (Fill) {
+        memset(R, 0, Need);
+    } else {
+        memset(R, 0, sizeof(*R));
+        memset((UCHAR *)(R + 1) + Data, 0, Need - sizeof(*R) - Data);
+    }
     R->Type = Type;
     R->Buffer = Buf;
     R->Offset = Off;
@@ -81,9 +88,23 @@ static W64RJ_RECORD *RjbRecord(RJB *B, ULONG Type, ULONG Buf, ULONG Off, ULONG B
     return R;
 }
 
+static W64RJ_RECORD *RjbRecord(RJB *B, ULONG Type, ULONG Buf, ULONG Off, ULONG Bytes, ULONG Data)
+{
+    return RjbRecordEx(B, Type, Buf, Off, Bytes, Data, 1);
+}
+
+/* the builder on memory kept by the caller (Rel: W64RJ_RELOCS_MOST entries, Rec: RecMax bytes) */
+static void RjbOn(RJB *B, W64RJ_RELOC *Rel, UCHAR *Rec, ULONG RecMax)
+{
+    memset(B, 0, sizeof(*B));
+    B->Rel = Rel;
+    B->Rec = Rec;
+    B->RecMax = RecMax;
+}
+
 static void RjbData(RJB *B, ULONG Buf, ULONG Off, const void *Data, ULONG Bytes)
 {
-    W64RJ_RECORD *R = RjbRecord(B, W64RJ_R_DATA, Buf, Off, Bytes, Bytes);
+    W64RJ_RECORD *R = RjbRecordEx(B, W64RJ_R_DATA, Buf, Off, Bytes, Bytes, 0);
 
     if (R != NULL) {
         memcpy(R + 1, Data, Bytes);
@@ -807,9 +828,83 @@ static ULONG Take(ARENA *a, ULONG Bytes, ULONG Align)
 typedef struct PAIR {
     USHORT  Vs, Ps;
     int     Status;                     /* 0 ok, else W64RJ_W_* */
-    struct w64gpucc_result V, F;
+    struct w64gpucc_result V, F;        /* (Cached: copies of the cache's, its code not ours to free) */
+    int     Cached;
     ULONG   XV, XF;                     /* their code in X */
 } PAIR;
+
+/*
+ * The pairs compiled, kept across builds (dwm draws its frames with a handful of shaders: the build compiled each of
+ * its pairs three times every frame, about half of its time). Keyed by the two shaders' containers (the bytecode
+ * and signatures the compile reads, and nothing else does): a CRC of each picks the entry, the containers' bytes
+ * decide. A pair that did not compile is kept too (as its status). At most A1_PAIRS_KEPT; when full, the entry used
+ * longest ago by an earlier build is replaced; when every entry is this build's, the pair is compiled for this build
+ * only. Used by the compile thread alone (one at a time; a build that raised an exception left no half entry: an
+ * entry is filled first and counted last).
+ */
+#define A1_PAIRS_KEPT   32u
+typedef struct PAIRKEPT {
+    ULONG   CrcV, CrcP;
+    size_t  BytesV, BytesP;
+    UCHAR  *BlobV, *BlobP;              /* the containers */
+    int     Status;                     /* 0 compiled, W64RJ_W_COMPILE */
+    struct w64gpucc_result V, F;
+    ULONG64 Used;                       /* the build that used it last */
+} PAIRKEPT;
+
+static PAIRKEPT gKept[A1_PAIRS_KEPT];
+static ULONG    gKeptN;
+static ULONG64  gBuildNo;
+static W64U_PAIR_STATS gPairStats;
+
+void w64u_replay_pair_stats(W64U_PAIR_STATS *Out)
+{
+    *Out = gPairStats;
+}
+
+static UCHAR *ContainerOf(const W64U_JOB *J, size_t *Bytes)
+{
+    size_t n = w64u_container(J, NULL, 0);
+    UCHAR *Blob = n != 0 ? (UCHAR *)malloc(n) : NULL;
+
+    if (Blob != NULL && w64u_container(J, Blob, n) != n) {
+        free(Blob);
+        Blob = NULL;
+    }
+    *Bytes = Blob != NULL ? n : 0;
+    return Blob;
+}
+
+/* the pair compiled from the containers: 0, or W64RJ_W_COMPILE */
+static int CompilePair(const UCHAR *BlobV, size_t BytesV, const UCHAR *BlobP, size_t BytesP,
+                       struct w64gpucc_result *V, struct w64gpucc_result *F)
+{
+    struct w64gpucc_dxbc_options O;
+    struct w64gpucc_result Alone;
+    char Err[96];
+
+    memset(V, 0, sizeof(*V));
+    memset(F, 0, sizeof(*F));
+    memset(&O, 0, sizeof(O));
+    O.gpu_id = W64GPUCC_GPU_ID_G715;
+    memset(&Alone, 0, sizeof(Alone));
+    if (w64gpucc_compile_dxbc(BlobP, BytesP, &O, &Alone, Err, sizeof(Err)) == 0) {
+        O.noperspective_varyings = Alone.info.noperspective_varyings;
+        w64gpucc_free(&Alone);
+    }
+    if (w64gpucc_compile_dxbc(BlobV, BytesV, &O, V, Err, sizeof(Err)) != 0) {
+        return W64RJ_W_COMPILE;
+    }
+    memset(&O, 0, sizeof(O));
+    O.gpu_id = W64GPUCC_GPU_ID_G715;
+    O.vs_varyings = &V->varyings;
+    if (w64gpucc_compile_dxbc(BlobP, BytesP, &O, F, Err, sizeof(Err)) != 0) {
+        w64gpucc_free(V);
+        memset(V, 0, sizeof(*V));
+        return W64RJ_W_COMPILE;
+    }
+    return 0;
+}
 
 /* what a snapshot's content needs in S: [Lo, Hi) of its bytes (buffers), all of it (textures) */
 typedef struct NEED {
@@ -835,30 +930,16 @@ typedef struct A1 {
     ULONG   NSurf;
 } A1;
 
-static int CompileDxbc(const W64U_JOB *J, const struct w64gpucc_dxbc_options *O, struct w64gpucc_result *R)
-{
-    char Err[96];
-    size_t n = w64u_container(J, NULL, 0);
-    void *Blob = n != 0 ? malloc(n) : NULL;
-    int rc = -1;
-
-    memset(R, 0, sizeof(*R));
-    if (Blob != NULL && w64u_container(J, Blob, n) == n) {
-        rc = w64gpucc_compile_dxbc(Blob, n, O, R, Err, sizeof(Err));
-    }
-    free(Blob);
-    return rc;
-}
-
 /* the pair (vertex shader Vs, pixel shader Ps: shader index + 1) compiled as a pair: the pixel shader alone first for
    its noperspective varyings, the vertex shader with them, the pixel shader against the vertex shader's layout */
 static ULONG PairOf(A1 *a, USHORT Vs, USHORT Ps)
 {
     const W64U_CAPTURE *c = a->Cap;
-    struct w64gpucc_dxbc_options O;
-    struct w64gpucc_result Alone;
     PAIR *p;
-    ULONG i;
+    ULONG i, k, CrcV, CrcP;
+    UCHAR *BlobV, *BlobP;
+    size_t BytesV, BytesP;
+    PAIRKEPT *K;
 
     for (i = 0; i < a->NPair; i++) {
         if (a->Pair[i].Vs == Vs && a->Pair[i].Ps == Ps) {
@@ -877,23 +958,82 @@ static ULONG PairOf(A1 *a, USHORT Vs, USHORT Ps)
         p->Status = Vs == 0 || Ps == 0 ? W64RJ_W_STAGE : W64RJ_W_COMPILE;
         return i;
     }
-    memset(&O, 0, sizeof(O));
-    O.gpu_id = W64GPUCC_GPU_ID_G715;
-    if (CompileDxbc(c->Shader[Ps - 1], &O, &Alone) == 0) {
-        O.noperspective_varyings = Alone.info.noperspective_varyings;
-        w64gpucc_free(&Alone);
-    }
-    if (CompileDxbc(c->Shader[Vs - 1], &O, &p->V) != 0) {
+    BlobV = ContainerOf(c->Shader[Vs - 1], &BytesV);
+    BlobP = ContainerOf(c->Shader[Ps - 1], &BytesP);
+    if (BlobV == NULL || BlobP == NULL) {
+        free(BlobV);
+        free(BlobP);
         p->Status = W64RJ_W_COMPILE;
         return i;
     }
-    memset(&O, 0, sizeof(O));
-    O.gpu_id = W64GPUCC_GPU_ID_G715;
-    O.vs_varyings = &p->V.varyings;
-    if (CompileDxbc(c->Shader[Ps - 1], &O, &p->F) != 0) {
-        p->Status = W64RJ_W_COMPILE;
+    CrcV = w64rj_crc32(0, BlobV, BytesV);
+    CrcP = w64rj_crc32(0, BlobP, BytesP);
+    for (k = 0; k < gKeptN; k++) {
+        K = &gKept[k];
+        if (K->CrcV == CrcV && K->CrcP == CrcP && K->BytesV == BytesV && K->BytesP == BytesP &&
+            memcmp(K->BlobV, BlobV, BytesV) == 0 && memcmp(K->BlobP, BlobP, BytesP) == 0) {
+            break;
+        }
+    }
+    if (k < gKeptN) {
+        gPairStats.Hits++;
+        free(BlobV);
+        free(BlobP);
+    } else {
+        /* a new pair: an empty entry, else the one an earlier build used longest ago, else this build's own */
+        gPairStats.Misses++;
+        K = NULL;
+        if (gKeptN < A1_PAIRS_KEPT) {
+            K = &gKept[gKeptN];
+            memset(K, 0, sizeof(*K));
+        } else {
+            for (k = 0; k < A1_PAIRS_KEPT; k++) {
+                if (gKept[k].Used != gBuildNo && (K == NULL || gKept[k].Used < K->Used)) {
+                    K = &gKept[k];
+                }
+            }
+        }
+        if (K == NULL) {
+            gPairStats.Uncached++;
+            p->Status = CompilePair(BlobV, BytesV, BlobP, BytesP, &p->V, &p->F);
+            free(BlobV);
+            free(BlobP);
+            if (p->Status != 0) {
+                return i;
+            }
+            goto Compiled;
+        }
+        if (K < &gKept[gKeptN]) {
+            gPairStats.Replaced++;
+            free(K->BlobV);
+            free(K->BlobP);
+            w64gpucc_free(&K->V);
+            w64gpucc_free(&K->F);
+            memset(&K->V, 0, sizeof(K->V));
+            memset(&K->F, 0, sizeof(K->F));
+            K->BlobV = K->BlobP = NULL;
+            K->BytesV = K->BytesP = 0;       /* (no match until it is whole again) */
+        }
+        K->Status = CompilePair(BlobV, BytesV, BlobP, BytesP, &K->V, &K->F);
+        K->CrcV = CrcV;
+        K->CrcP = CrcP;
+        K->BlobV = BlobV;
+        K->BlobP = BlobP;
+        K->BytesP = BytesP;
+        K->BytesV = BytesV;                 /* (last: the entry matches only now) */
+        if (K == &gKept[gKeptN]) {
+            gKeptN++;
+        }
+    }
+    K->Used = gBuildNo;
+    if (K->Status != 0) {
+        p->Status = K->Status;
         return i;
     }
+    p->V = K->V;
+    p->F = K->F;
+    p->Cached = 1;
+Compiled:
     if (p->V.info.tls_size != 0 || p->F.info.tls_size != 0 || p->V.info.wls_size != 0) {
         p->Status = W64RJ_W_TLS;
     } else if (p->V.info.textures_used[0] != 0 || p->V.info.textures_used[1] != 0 || p->V.info.samplers_used != 0 ||
@@ -1237,9 +1377,10 @@ static ULONG Plan(A1 *a, ULONG i, ULONG *Flags)
 }
 
 /* phase 2: the content placed in S, in the order of the snapshots (the first ones the frame read first) */
+/* where each snapshot's content goes in S (its bytes go into the job straight from the snapshot: SnapRecords) */
 static void Place(A1 *a)
 {
-    ULONG s, Bytes, At, y;
+    ULONG s, Bytes, At;
 
     for (s = 0; s < a->Cap->Snaps; s++) {
         NEED *n = &a->Need[s];
@@ -1255,9 +1396,6 @@ static void Place(A1 *a)
                 continue;                                   /* no room: a pattern stands in */
             }
             At = Take(&a->S, Bytes, 256);
-            for (y = 0; y < p->H; y++) {
-                memcpy(a->S.P + At + y * n->Pitch, p->Data + (size_t)y * p->Pitch, p->Pitch);
-            }
             n->At = At;
             n->Lo = 0;
         } else {
@@ -1267,9 +1405,42 @@ static void Place(A1 *a)
                 continue;
             }
             At = Take(&a->S, Bytes + 256, 256) + (n->Lo & 255);
-            memcpy(a->S.P + At, p->Data + n->Lo, Bytes);
             n->At = At;
         }
+    }
+}
+
+/* the placed snapshots' content, a data record each, straight from the snapshots (textures: rows at the S pitch,
+   the rest of each row zeroed), each with its CRC: a kept buffer that still holds it is left as it is */
+static void SnapRecords(A1 *a)
+{
+    ULONG s, y, Bytes;
+
+    for (s = 0; s < a->Cap->Snaps; s++) {
+        const NEED *n = &a->Need[s];
+        const W64C_SNAP *p = SnapOf(a, s);
+        W64RJ_RECORD *R;
+        UCHAR *Dst;
+
+        if (n->At == 0) {
+            continue;
+        }
+        Bytes = p->Dim == 3 ? n->Pitch * p->H : n->Hi - n->Lo;
+        R = RjbRecordEx(&a->B, W64RJ_R_DATA, a->Sb, n->At, Bytes, Bytes, 0);
+        if (R == NULL) {
+            return;
+        }
+        Dst = (UCHAR *)(R + 1);
+        if (p->Dim == 3) {
+            for (y = 0; y < p->H; y++) {
+                memcpy(Dst + (size_t)y * n->Pitch, p->Data + (size_t)y * p->Pitch, p->Pitch);
+                memset(Dst + (size_t)y * n->Pitch + p->Pitch, 0, n->Pitch - p->Pitch);
+            }
+        } else {
+            memcpy(Dst, p->Data + n->Lo, Bytes);
+        }
+        R->A = w64rj_crc32(0, Dst, Bytes);
+        R->E = W64RJ_DATA_SAME;
     }
 }
 
@@ -1720,6 +1891,41 @@ static void FramePass(A1 *a, ULONG Fbd, ULONG Tiler, ULONG Geometry, ULONG Heap,
     RjbReloc(&a->B, a->Db, Tiler + 32, a->Db, 12, 52, 12, Geometry);
 }
 
+/* the build's memory, kept across builds (the compile thread's alone): made at the first build; each build zeroes
+   what the one before used (all of it after one that did not end: an exception) */
+static struct {
+    A1         *A;
+    DRAWOUT    *Do;
+    UCHAR      *D, *X, *Rec;
+    W64RJ_RELOC *Rel;
+    ULONG       DUsed, XUsed;
+    int         Open;
+} gWs;
+
+static int Workspace(void)
+{
+    if (gWs.A != NULL) {
+        return 0;
+    }
+    gWs.A = (A1 *)calloc(1, sizeof(*gWs.A));
+    gWs.Do = (DRAWOUT *)calloc(W64RJ_A1_DRAWS, sizeof(*gWs.Do));
+    gWs.D = (UCHAR *)calloc(1, A1_D_IMAGE_MOST);
+    gWs.X = (UCHAR *)calloc(1, A1_X_BYTES);
+    gWs.Rec = (UCHAR *)malloc(W64RJ_MOST);
+    gWs.Rel = (W64RJ_RELOC *)calloc(W64RJ_RELOCS_MOST, sizeof(W64RJ_RELOC));
+    if (gWs.A == NULL || gWs.Do == NULL || gWs.D == NULL || gWs.X == NULL || gWs.Rec == NULL || gWs.Rel == NULL) {
+        free(gWs.A);
+        free(gWs.Do);
+        free(gWs.D);
+        free(gWs.X);
+        free(gWs.Rec);
+        free(gWs.Rel);
+        memset(&gWs, 0, sizeof(gWs));
+        return -1;
+    }
+    return 0;
+}
+
 ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
 {
     A1 *a = NULL;
@@ -1731,6 +1937,7 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
     int Srgb = 0, Cleared = 0;
 
     *Why = 0;
+    gBuildNo++;
     if (Cap == NULL) {
         *Why = 10;
         return 0;
@@ -1739,24 +1946,26 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
         *Why = 1;
         return 0;
     }
-    a = (A1 *)calloc(1, sizeof(*a));
-    Do = (DRAWOUT *)calloc(W64RJ_A1_DRAWS, sizeof(*Do));
-    if (a == NULL || Do == NULL) {
+    if (Workspace() != 0) {
         *Why = 4;
-        goto Done;
+        return 0;
     }
+    a = gWs.A;
+    Do = gWs.Do;
+    memset(a, 0, sizeof(*a));
+    memset(Do, 0, W64RJ_A1_DRAWS * sizeof(*Do));
+    memset(gWs.D, 0, gWs.Open ? A1_D_IMAGE_MOST : gWs.DUsed);
+    memset(gWs.X, 0, gWs.Open ? A1_X_BYTES : gWs.XUsed);
+    gWs.Open = 1;
     a->Cap = Cap;
-    a->D.P = (UCHAR *)calloc(1, A1_D_IMAGE_MOST);
-    a->X.P = (UCHAR *)calloc(1, A1_X_BYTES);
-    a->S.P = (UCHAR *)calloc(1, A1_S_DATA + A1_S_DATA_MOST);
+    a->D.P = gWs.D;
+    a->X.P = gWs.X;
+    a->S.P = NULL;                                          /* (S: positions only, SnapRecords) */
     a->D.Max = A1_D_IMAGE_MOST;
     a->X.Max = A1_X_BYTES;
     a->S.Max = A1_S_DATA + A1_S_DATA_MOST;
     a->S.At = A1_S_DATA;
-    if (a->D.P == NULL || a->X.P == NULL || a->S.P == NULL || RjbInit(&a->B, W64RJ_MOST) != 0) {
-        *Why = 4;
-        goto Done;
-    }
+    RjbOn(&a->B, gWs.Rel, gWs.Rec, W64RJ_MOST);
     /* the target: the last draw's (the frame presents it) */
     for (i = 0; i < Cap->Draws && i < W64RJ_A1_DRAWS; i++) {
         if (Cap->Draw[i].Kind <= W64UMD_E_DRAW_INSTANCED && Cap->Draw[i].Rtvs != 0) {
@@ -1947,9 +2156,7 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
     }
     RjbData(&a->B, a->Db, 0, a->D.P, a->D.At);
     RjbData(&a->B, a->Xb, 0, a->X.P, a->X.At ? a->X.At : 8);
-    if (a->S.At > A1_S_DATA) {
-        RjbData(&a->B, a->Sb, A1_S_DATA, a->S.P + A1_S_DATA, a->S.At - A1_S_DATA);
-    }
+    SnapRecords(a);
     RjbFill(&a->B, a->Sb, A1_S_PAT1, A1_PAT * A1_PAT * 4, W64RJ_P_CHECKER, A1_PAT, A1_PAT, A1_PAT * 4,
             W64RJ_A1_SEED1);
     RjbFill(&a->B, a->Sb, A1_S_PAT2, A1_PAT * A1_PAT * 4, W64RJ_P_CHECKER, A1_PAT, A1_PAT, A1_PAT * 4,
@@ -2003,15 +2210,14 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
 Done:
     if (a != NULL) {
         for (i = 0; i < a->NPair; i++) {
-            w64gpucc_free(&a->Pair[i].V);
-            w64gpucc_free(&a->Pair[i].F);
+            if (!a->Pair[i].Cached) {
+                w64gpucc_free(&a->Pair[i].V);
+                w64gpucc_free(&a->Pair[i].F);
+            }
         }
-        RjbFree(&a->B);
-        free(a->D.P);
-        free(a->X.P);
-        free(a->S.P);
-        free(a);
+        gWs.DUsed = a->D.Bad ? A1_D_IMAGE_MOST : (a->D.At < A1_D_IMAGE_MOST ? a->D.At : A1_D_IMAGE_MOST);
+        gWs.XUsed = a->X.Bad ? A1_X_BYTES : (a->X.At < A1_X_BYTES ? a->X.At : A1_X_BYTES);
+        gWs.Open = 0;
     }
-    free(Do);
     return Bytes;
 }

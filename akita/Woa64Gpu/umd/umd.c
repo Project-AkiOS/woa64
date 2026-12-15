@@ -428,10 +428,23 @@ static void Free(void *p)
 static DWORD WINAPI WorkerMain(void *Param)
 {
     ULONG Guarantee = 64 * 1024;
+    SYSTEM_INFO Si;
 
+    /* the replay builds wait on this thread (B0: about 120 ms a frame at below normal): normal priority, and the
+       highest-numbered processor as its ideal one (the big core on akita; a hint, the scheduler may move it) */
+    GetSystemInfo(&Si);
+    (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+    if (Si.dwNumberOfProcessors > 1 && Si.dwNumberOfProcessors <= MAXIMUM_PROCESSORS) {
+        /* (found at run time: linking it adds an api set, processthreads-l1-1-3, the import list did not have) */
+        HMODULE Kb = GetModuleHandleW(L"kernelbase.dll");
+        FARPROC Fn = Kb != NULL ? GetProcAddress(Kb, "SetThreadIdealProcessor") : NULL;
+
+        if (Fn != NULL) {
+            (void)((DWORD(WINAPI *)(HANDLE, DWORD))(void *)Fn)(GetCurrentThread(), Si.dwNumberOfProcessors - 1);
+        }
+    }
     (void)Param;
     gWorkerTid = GetCurrentThreadId();
-    (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     (void)SetThreadStackGuarantee(&Guarantee);      /* room for the handler after a stack overflow */
     w64u_worker();
     gWorkerTid = 0;

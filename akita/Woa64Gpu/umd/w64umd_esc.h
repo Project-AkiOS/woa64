@@ -207,6 +207,12 @@ typedef struct W64UMD_JOB {
 #define W64UMD_CFG_REPLAY_SHOW  0x10000u    /* with LOOP and KEEP (cut 1): a replay that is complete and verified
                                                (verdict 1 or 2, every pixel compared, nothing stood in or moved) is
                                                put on the panel once, when the panel still shows its frame's flip */
+#define W64UMD_CFG_REPLAY_SNAP  0x20000u    /* with LOOP and KEEP: the surfaces of other processes copied right after
+                                               the mark (as without KEEP) and the job drawn from that copy, not from
+                                               the live pages at the job's time; with or without it the verdict is
+                                               also counted apart for the replays whose surfaces stayed the same from
+                                               the mark to the frame's scanout and were read as they were then (a
+                                               fair verdict while other processes draw) */
 /* N: bits 8..15 of UmdConfig, 0 = 30 */
 #define W64UMD_CFG_REPLAY_EVERY(c) ((((c) >> 8) & 0xFFu) != 0 ? (((c) >> 8) & 0xFFu) : 30u)
 

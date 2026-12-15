@@ -43,7 +43,24 @@
  * Cut 1 (UmdConfig W64UMD_CFG_REPLAY_SHOW, with LOOP and KEEP): a replay that is complete and verified goes to the
  * panel once, in place of its own frame's flip, if the panel has had no other write since that flip (Woa64Wddm.c,
  * W64Show: the scanout worker writes it and checks it by CRC). A fault, a timeout, verdict 0, a pixel not compared
- * or a surface not read never reaches the panel: the rasterizer's picture stays.
+ * or a surface not read never reaches the panel: the rasterizer's picture stays. A flip after the frame's that put the
+ * same picture on the panel (dwm presents still frames again) does not count as another write: the primary's CRC is
+ * checked against the reference's before showing (W64_SHOW_RESULT Checked, Same).
+ *
+ * Why a surface's draw differs (B0 r163: every difference in draw 0, the surface's, while apps drew): each surface
+ * of another process is checksummed at six points (RPL_CRC_*: the mark, the frame's present, its scanout, the copy
+ * after the mark, and right before and after the job), and the loop counts the verdicts by when the surface changed
+ * and by what the GPU read; only a replay whose surface stayed the same from the mark to the scanout and was read as
+ * it was at the mark is a fair one. UmdConfig W64UMD_CFG_REPLAY_SNAP draws the job from the copy made right after the
+ * mark (in write-combined buffers, no cache cleaning) instead of the live pages at the job's time.
+ *
+ * Pins of another process's pages end by a bound of their own: W64_PIN_MOST_MS after the last mark (the UMD stopped
+ * sending jobs), and when that process exits (a process notification of ours, called in its last thread before its
+ * address space goes; DxgkDdiDestroyProcess is not that bound: dxgkrnl may call it later, from another context).
+ *
+ * The set-up of a kept loop: buffers stay from job to job, a data record that carries its CRC (W64RJ_DATA_SAME) is
+ * not copied again into a kept buffer that still holds it, and the caches are cleaned over what the load wrote only
+ * (a new buffer whole, once).
  *
  * SPDX-License-Identifier: BSD-2-Clause-Patent
  *
@@ -116,6 +133,38 @@
 #define RPL_SHOW_NOT_ON_PANEL   5u      /* its flip never reached the panel */
 #define RPL_SHOW_WHYS           6u
 
+/*
+ * The surfaces of other processes over one cycle (the r163 follow-up: 45 of 50 replays verdict 0, every difference in
+ * the surface's draw, while apps drew). Each pinned surface's content is checked (CRC) at the mark (dwm's present,
+ * before it goes on to the rasterizer), when the frame's flip reaches us (DxgkDdiPresent), when the scanout worker
+ * reads that flip (it is on the panel: the rasterizer is done with the frame), in the copy the job draws from (SNAP),
+ * and in the live pages just before and after the GPU reads them (KEEP without SNAP). The rasterizer samples the
+ * surface somewhere between the mark and the scanout: a surface the same at all three was read as it was at the
+ * mark, whenever that happened; one that changed in that window has no single content the frame can be judged by.
+ */
+#define RPL_CRC_MARK            0
+#define RPL_CRC_PRESENT         1
+#define RPL_CRC_SCAN            2
+#define RPL_CRC_COPY            3
+#define RPL_CRC_JOB0            4
+#define RPL_CRC_JOB1            5
+#define RPL_CRCS                6
+/* a replay by how its surfaces changed (the worst of them) */
+#define RPL_SC_NONE             0       /* no surface of another process */
+#define RPL_SC_STABLE           1       /* the same at the mark, the present and the scanout */
+#define RPL_SC_LATE             2       /* the same at the mark and the present, changed before the scanout */
+#define RPL_SC_EARLY            3       /* changed between the mark and the present */
+#define RPL_SC_UNKNOWN          4       /* not every point taken (not pinned, or the lock was busy) */
+#define RPL_SCS                 5
+/* and by what the GPU read */
+#define RPL_SRC_NONE            0       /* no surface */
+#define RPL_SRC_MARK            1       /* the content of the mark */
+#define RPL_SRC_SCAN            2       /* the content of the scanout (not the mark's) */
+#define RPL_SRC_OTHER           3       /* neither */
+#define RPL_SRC_MOVING          4       /* the live pages changed while the GPU read them */
+#define RPL_SRC_UNKNOWN         5
+#define RPL_SRCS                6
+
 /* the reference's state (RPLW) */
 #define REF_NONE                0       /* no frame marked */
 #define REF_MARKED              1       /* waiting for the flip of the frame's present */
@@ -168,6 +217,10 @@ typedef struct _RPL_SURF {
     const UCHAR *PinVa;                 /* its system mapping (made with the lock) */
     ULONG       PinWidth, PinHeight, PinPitch;
     NTSTATUS    PinStatus;              /* of the lock (STATUS_PENDING: no address sent) */
+    /* its content's CRC at the points of the cycle (RPL_CRC_*; RplCrc over Width * 4 bytes a row), when each was
+       taken (us after the mark) and how long it took; bit k of CrcHave: point k taken */
+    ULONG       Crc[RPL_CRCS], CrcAt[RPL_CRCS], CrcCost[RPL_CRCS];
+    volatile LONG CrcHave;
 } RPL_SURF;
 
 static RPL_SURF         gSurf[W64UMD_MARK_SURFACES];
@@ -203,6 +256,17 @@ typedef struct _RPL_OUT {
     ULONG   Show;                       /* W64_SHOW_*, or RPL_SHOW_REFUSED + why (0: not tried) */
     ULONG   ShowWriteUs, ShowReadUs;
     BOOLEAN ShowMatch;                  /* the panel read back as written */
+    BOOLEAN ShowChecked, ShowSame;      /* later flips checked against the reference; the same picture */
+    ULONG   ShowSameUs;
+    /* the surfaces over the cycle (RPL_SC_*, RPL_SRC_*); Fair: no surface, or stable and read as at the mark */
+    BOOLEAN Snap, Judged, Fair;
+    ULONG   SurfClass, SrcClass;
+    /* AllocUs in parts: the interface and space, the surfaces mapped in place (of it: their caches cleaned), the
+       buffers made or found, the heap made or reset */
+    ULONG   OpenUs, ImportUs, ImportCleanUs, BuffersUs, HeapUs;
+    /* LoadUs in parts: the records and relocations (the rest: the cleaning); bytes copied, left as they were (the
+       same CRC in a kept buffer), filled, and cleaned */
+    ULONG   LoadedUs, CopiedBytes, SameBytes, FilledBytes, CleanBytes;
 } RPL_OUT;
 
 /* the GPU side of a run: Woa64Gpu's interface, our address space, its heap, the buffers. One run's (made and freed
@@ -215,6 +279,7 @@ typedef struct _RPL_GPU {
     W64GPU_HEAP Heap;
     BOOLEAN     HeapMade;
     W64CSF_BO   Bo[W64RJ_BUFFERS_MOST];         /* (Bytes 0: none) */
+    BOOLEAN     Fresh[W64RJ_BUFFERS_MOST];      /* made, not yet cleaned whole (its zeroes may be in the caches) */
 } RPL_GPU;
 
 static RPL_GPU          gKeep;
@@ -428,13 +493,199 @@ static BOOLEAN SurfPinRead(ULONG Km, UCHAR *Dst, ULONG Pitch, ULONG Width, ULONG
     return TRUE;
 }
 
-/* the marking process is going away (DxgkDdiDestroyProcess, its thread): none of its pages stay locked. Waits for a
-   job that reads them (at most its timeout) */
+static ULONG RplCrc(const UCHAR *P, ULONG Pitch, ULONG Width, ULONG Height);
+
+/* each pinned surface's content at point Which (RPL_CRC_*), once. Held: the caller holds gPinLock shared; else it is
+   taken shared here, waiting only if Wait (a present or the scanout worker must not wait for a job) */
+static VOID SurfCrcTake(ULONG Which, BOOLEAN Held, BOOLEAN Wait)
+{
+    ULONG i;
+    ULONG64 T0;
+
+    if (gCycleInit != 2 || gPins == 0 || Which >= RPL_CRCS) {
+        return;
+    }
+    if (!Held) {
+        KeEnterCriticalRegion();
+        if (!ExAcquireResourceSharedLite(&gPinLock, Wait)) {
+            KeLeaveCriticalRegion();
+            return;
+        }
+    }
+    for (i = 0; i < gSurfN; i++) {
+        RPL_SURF *S = &gSurf[i];
+
+        if (S->Pin != NULL && S->PinVa != NULL && !(S->CrcHave & (1L << Which))) {
+            T0 = Us();
+            S->Crc[Which] = RplCrc(S->PinVa, S->PinPitch, S->PinWidth, S->PinHeight);
+            S->CrcAt[Which] = (ULONG)(T0 - gRefMarkUs);
+            S->CrcCost[Which] = (ULONG)(Us() - T0);
+            KeMemoryBarrier();
+            (VOID)InterlockedOr(&S->CrcHave, 1L << Which);
+        }
+    }
+    if (!Held) {
+        ExReleaseResourceLite(&gPinLock);
+        KeLeaveCriticalRegion();
+    }
+}
+
+/* the copy the job draws from (the mark's copy thread): its CRC as point RPL_CRC_COPY */
+static VOID SurfCrcCopy(RPL_SURF *S, ULONG64 CopiedAt)
+{
+    ULONG64 T0 = Us();
+
+    S->Crc[RPL_CRC_COPY] = RplCrc(S->Data, S->Width * 4, S->Width, S->Height);
+    S->CrcAt[RPL_CRC_COPY] = (ULONG)(CopiedAt - gRefMarkUs);
+    S->CrcCost[RPL_CRC_COPY] = (ULONG)(Us() - T0);
+    KeMemoryBarrier();
+    (VOID)InterlockedOr(&S->CrcHave, 1L << RPL_CRC_COPY);
+}
+
+/* the replay judged by its surfaces (after the reference's wait: every point that will be taken is) */
+static VOID RplJudge(RPL_OUT *O)
+{
+    ULONG i, Cls = RPL_SC_NONE, Src = RPL_SRC_NONE, c, s;
+
+    for (i = 0; i < gSurfN; i++) {
+        const RPL_SURF *S = &gSurf[i];
+        LONG Have = S->CrcHave;
+        LONG Three = (1L << RPL_CRC_MARK) | (1L << RPL_CRC_PRESENT) | (1L << RPL_CRC_SCAN);
+        BOOLEAN SrcKnown;
+        ULONG SrcCrc = 0;
+
+        KeMemoryBarrier();
+        if ((Have & Three) != Three) {
+            c = RPL_SC_UNKNOWN;
+        } else if (S->Crc[RPL_CRC_MARK] != S->Crc[RPL_CRC_PRESENT]) {
+            c = RPL_SC_EARLY;
+        } else if (S->Crc[RPL_CRC_PRESENT] != S->Crc[RPL_CRC_SCAN]) {
+            c = RPL_SC_LATE;
+        } else {
+            c = RPL_SC_STABLE;
+        }
+        if (O->Snap) {
+            SrcKnown = (Have & (1L << RPL_CRC_COPY)) != 0;
+            SrcCrc = S->Crc[RPL_CRC_COPY];
+        } else {
+            SrcKnown = (Have & ((1L << RPL_CRC_JOB0) | (1L << RPL_CRC_JOB1))) ==
+                       ((1L << RPL_CRC_JOB0) | (1L << RPL_CRC_JOB1));
+            SrcCrc = S->Crc[RPL_CRC_JOB0];
+        }
+        if (!SrcKnown || !(Have & (1L << RPL_CRC_MARK))) {
+            s = RPL_SRC_UNKNOWN;
+        } else if (!O->Snap && S->Crc[RPL_CRC_JOB0] != S->Crc[RPL_CRC_JOB1]) {
+            s = RPL_SRC_MOVING;
+        } else if (SrcCrc == S->Crc[RPL_CRC_MARK]) {
+            s = RPL_SRC_MARK;
+        } else if ((Have & (1L << RPL_CRC_SCAN)) && SrcCrc == S->Crc[RPL_CRC_SCAN]) {
+            s = RPL_SRC_SCAN;
+        } else {
+            s = RPL_SRC_OTHER;
+        }
+        Cls = c > Cls ? c : Cls;
+        Src = s > Src ? s : Src;
+    }
+    O->SurfClass = Cls;
+    O->SrcClass = Src;
+    O->Fair = Cls == RPL_SC_NONE || (Cls == RPL_SC_STABLE && Src == RPL_SRC_MARK);
+    O->Judged = TRUE;
+}
+
+/* the marking process is going away (DxgkDdiDestroyProcess, or our own process notification, its last thread): none
+   of its pages stay locked. Waits for a job that reads them (at most its timeout) */
 VOID W64ReplayProcessGone(PEPROCESS Process)
 {
     if (gCycleInit == 2 && gPins != 0 && gSurfProcess == Process) {
         (VOID)SurfUnpin(TRUE);
     }
+}
+
+/*
+ * The pins' bounds. (1) Process exit: dxgkrnl tears a process's DXGPROCESS down from its own process-exit
+ * notification (PsSetCreateProcessNotifyRoutineEx; its exit branch takes the process's DXGPROCESS and destroys it),
+ * and the miniport's DxgkDdiDestroyProcess is reached from there only through its core interface, where its wrapper
+ * may first attach to another process, so neither the call's timing nor PsGetCurrentProcess there is something to
+ * rely on. Process-exit notifications run in the exiting process's last thread before its address space is
+ * cleaned (where pages still locked are PROCESS_HAS_LOCKED_PAGES): ours (registered at the first mark, by process
+ * id) lets the pins go there. (2) Time: pins are held at most W64_PIN_MOST_MS after the mark (a job that never
+ * comes), released by a work item the timer queues.
+ */
+#define W64_PIN_MOST_MS         2000
+static volatile LONG    gNotifySet;     /* 1: our process notification is registered */
+static HANDLE           gSurfProcessId;
+static KTIMER           gPinTimer;
+static KDPC             gPinDpc;
+static WORK_QUEUE_ITEM  gPinWork;
+static volatile LONG    gPinWorkQueued;
+static volatile LONG    gPinGeneration; /* a mark's pins; the timer's work item only ends its own mark's */
+static volatile LONG    gPinTimedOut;   /* pins the timer let go */
+
+static VOID PinExpire(PVOID Context)
+{
+    LONG Gen = (LONG)(LONG_PTR)Context;
+
+    if (gPinGeneration == Gen && gPins != 0 && Us() - gRefMarkUs >= W64_PIN_MOST_MS * 1000ull && SurfUnpin(TRUE)) {
+        InterlockedIncrement(&gPinTimedOut);
+    }
+    InterlockedExchange(&gPinWorkQueued, 0);
+}
+
+static VOID PinTimerDpc(PKDPC Dpc, PVOID Context, PVOID A1, PVOID A2)
+{
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(A1);
+    UNREFERENCED_PARAMETER(A2);
+    if (InterlockedCompareExchange(&gPinWorkQueued, 1, 0) == 0) {
+#pragma warning(suppress: 4996)     /* (ExQueueWorkItem: no device object of ours to hand IoQueueWorkItem) */
+        ExInitializeWorkItem(&gPinWork, PinExpire, (PVOID)(LONG_PTR)gPinGeneration);
+#pragma warning(suppress: 4996)
+        ExQueueWorkItem(&gPinWork, DelayedWorkQueue);
+    }
+}
+
+static VOID ProcessNotify(HANDLE ParentId, HANDLE ProcessId, BOOLEAN Create)
+{
+    UNREFERENCED_PARAMETER(ParentId);
+    if (!Create && gPins != 0 && ProcessId == gSurfProcessId) {
+        (VOID)SurfUnpin(TRUE);
+    }
+}
+
+/* the bounds armed for a mark's pins (PASSIVE_LEVEL) */
+static VOID PinBoundsArm(VOID)
+{
+    LARGE_INTEGER Due;
+
+    if (InterlockedCompareExchange(&gNotifySet, 2, 0) == 0) {
+        KeInitializeTimer(&gPinTimer);
+        KeInitializeDpc(&gPinDpc, PinTimerDpc, NULL);
+        InterlockedExchange(&gNotifySet, NT_SUCCESS(PsSetCreateProcessNotifyRoutine(ProcessNotify, FALSE)) ? 1 : 3);
+    }
+    if (gNotifySet == 1 || gNotifySet == 3) {
+        InterlockedIncrement(&gPinGeneration);
+        Due.QuadPart = -10000ll * W64_PIN_MOST_MS;
+        (VOID)KeSetTimer(&gPinTimer, Due, &gPinDpc);
+    }
+}
+
+/* the driver goes (DxgkDdiUnload): our notification and timer gone first */
+VOID W64ReplayUnload(VOID)
+{
+    if (gNotifySet == 1 || gNotifySet == 3) {
+        (VOID)KeCancelTimer(&gPinTimer);
+        KeFlushQueuedDpcs();
+        if (gNotifySet == 1) {
+            (VOID)PsSetCreateProcessNotifyRoutine(ProcessNotify, TRUE);
+        }
+        while (gPinWorkQueued != 0) {
+            LARGE_INTEGER T;
+            T.QuadPart = -10000ll * 10;
+            (VOID)KeDelayExecutionThread(KernelMode, FALSE, &T);
+        }
+    }
+    (VOID)SurfUnpin(TRUE);
 }
 
 /* the cycle's memory freed and its state back to REF_NONE; FALSE (nothing done) when a copy is under way and Wait
@@ -503,12 +754,15 @@ static VOID W64SurfThread(PVOID Context)
         W64_SURFACE_DESC D;
 
         if (S->Pin != NULL) {
+            ULONG64 T0 = Us();
+
             /* the pages the mark locked */
             S->Data = (UCHAR *)ExAllocatePoolWithTag(PagedPool, (SIZE_T)S->PinWidth * 4 * S->PinHeight, W64_RPL_TAG);
             if (S->Data != NULL && SurfPinRead(S->Km, S->Data, S->PinWidth * 4, S->PinWidth, S->PinHeight)) {
                 S->Width = S->PinWidth;
                 S->Height = S->PinHeight;
                 S->Status = STATUS_SUCCESS;
+                SurfCrcCopy(S, T0);
             } else {
                 if (S->Data != NULL) {
                     ExFreePoolWithTag(S->Data, W64_RPL_TAG);
@@ -539,7 +793,9 @@ static VOID W64SurfThread(PVOID Context)
         S->Ms = (ULONG)((Us() - gRefMarkUs) / 1000);
     }
     PinRelease();
-    (VOID)SurfUnpin(TRUE);                      /* (copied: the process's pages are let go at once) */
+    if (!(gUmdConfig & W64UMD_CFG_REPLAY_SNAP)) {
+        (VOID)SurfUnpin(TRUE);                  /* (copied: the process's pages are let go at once) */
+    }                                           /* (SNAP: kept for the present's and the scanout's checks) */
     KeMemoryBarrier();
     InterlockedExchange(&gSurfCopying, 0);
     KeSetEvent(&gSurfDone, 0, FALSE);
@@ -607,6 +863,7 @@ NTSTATUS W64ReplayMark(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULONG6
         gSurf[i].PinStatus = STATUS_PENDING;
     }
     gSurfProcess = PsGetCurrentProcess();
+    gSurfProcessId = PsGetCurrentProcessId();
     /* their pages, from the addresses the UMD's locks gave (the cycle was reset: no reader, nothing pinned) */
     KeEnterCriticalRegion();
     if (gSurfN != 0 && ExAcquireResourceExclusiveLite(&gPinLock, FALSE)) {
@@ -622,6 +879,11 @@ NTSTATUS W64ReplayMark(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULONG6
         ExReleaseResourceLite(&gPinLock);
     }
     KeLeaveCriticalRegion();
+    if (Pinned != 0) {
+        PinBoundsArm();
+        /* their content now, as the present goes on to the rasterizer (the follow-up of r163) */
+        SurfCrcTake(RPL_CRC_MARK, FALSE, TRUE);
+    }
     if (Loop) {
         for (i = 0; i < gSurfN; i++) {
             gLoop.Pinned += NT_SUCCESS(gSurf[i].PinStatus);
@@ -633,8 +895,8 @@ NTSTATUS W64ReplayMark(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULONG6
             }
         }
     }
-    if (gSurfN != 0 && (gUmdConfig & W64UMD_CFG_REPLAY_KEEP) && Loop) {
-        /* KEEP: the job maps the surfaces in place (or reads them then): nothing copied now */
+    if (gSurfN != 0 && (gUmdConfig & W64UMD_CFG_REPLAY_KEEP) && !(gUmdConfig & W64UMD_CFG_REPLAY_SNAP) && Loop) {
+        /* KEEP: the job maps the surfaces in place (or reads them then): nothing copied now (SNAP: copied now) */
     } else if (gSurfN != 0) {
         KeClearEvent(&gSurfDone);
         InterlockedExchange(&gSurfCopying, 1);
@@ -663,6 +925,7 @@ NTSTATUS W64ReplayMark(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULONG6
 VOID W64ReplayFlip(PVOID Alloc)
 {
     if (gRefState == REF_MARKED) {
+        SurfCrcTake(RPL_CRC_PRESENT, FALSE, FALSE);     /* (not if a job or a release holds the pins) */
         gRefAlloc = Alloc;
         KeMemoryBarrier();
         (VOID)InterlockedCompareExchange(&gRefState, REF_FLIP, REF_MARKED);
@@ -691,6 +954,7 @@ VOID W64ReplayScanout(const UCHAR *Va, ULONG Width, ULONG Height, ULONG Pitch, U
     if (InterlockedCompareExchange(&gRefState, REF_COPYING, REF_TIED) != REF_TIED) {
         return;
     }
+    SurfCrcTake(RPL_CRC_SCAN, FALSE, FALSE);            /* (the frame is on the panel: the rasterizer is done) */
     if (Va != NULL && Bpp == 4 && Width != 0 && Height != 0 && Width <= 8192 && Height <= 8192 && Pitch >= Width * 4) {
         B = (UCHAR *)ExAllocatePoolWithTag(PagedPool, (SIZE_T)Width * 4 * Height, W64_RPL_TAG);
         if (B != NULL) {
@@ -816,6 +1080,9 @@ static ULONG RplA1(const W64RJ_HEADER *H, const W64RJ_A1INFO *I, const UCHAR *T1
         KeMemoryBarrier();
         Ref = gRef;
     }
+    if (gCycleInit == 2 && gRefFrame == H->Frame) {
+        RplJudge(O);                                /* (every point that will be taken is, now) */
+    }
     if (!Loop) {
         RPL_TRACE("RPLW", ((ULONG64)State << 32) | gRefTie,
                   Ref != NULL ? ((ULONG64)gRefWidth << 32) | gRefHeight : 0);
@@ -878,6 +1145,26 @@ static ULONG RplA1(const W64RJ_HEADER *H, const W64RJ_A1INFO *I, const UCHAR *T1
         Say(&T, "surface %u: handle %08x, %ux%u, lock status %08x (103: no address sent), copy status %08x, %u ms "
             "after the mark (its content can be this much newer than what the frame drew)\r\n", i, gSurf[i].Km,
             gSurf[i].Width, gSurf[i].Height, (ULONG)gSurf[i].PinStatus, (ULONG)gSurf[i].Status, gSurf[i].Ms);
+    }
+    for (i = 0; i < gSurfN; i++) {
+        static const CHAR *const Pt[RPL_CRCS] = { "mark", "present", "scanout", "copy", "GPU before", "GPU after" };
+        ULONG k;
+
+        Say(&T, "surface %u content (CRC, us after the mark, us to take; - not taken):", i);
+        for (k = 0; k < RPL_CRCS; k++) {
+            if (gSurf[i].CrcHave & (1L << k)) {
+                Say(&T, " %s %08x at %u (%u)", Pt[k], gSurf[i].Crc[k], gSurf[i].CrcAt[k], gSurf[i].CrcCost[k]);
+            } else {
+                Say(&T, " %s -", Pt[k]);
+            }
+        }
+        Say(&T, "\r\n");
+    }
+    if (O->Judged) {
+        Say(&T, "surfaces over the cycle: class %u (0 none, 1 the same at mark, present and scanout, 2 changed after the "
+            "present, 3 changed before it, 4 not every point taken), the GPU read %u (1 the mark's content, 2 the "
+            "scanout's, 3 neither, 4 changing, 5 unknown), %s\r\n", O->SurfClass, O->SrcClass,
+            O->Fair ? "a fair verdict" : "left out of the fair verdicts");
     }
     Say(&T, "surface records: %u, filled from the surfaces %u (the others: the pass's pattern)\r\n", O->SurfWanted,
         O->SurfRead);
@@ -1041,18 +1328,22 @@ static VOID GpuClose(RPL_GPU *G)
     RtlZeroMemory(G, sizeof(*G));
 }
 
-/* buffer i at least Bytes (a kept one reused when big enough and alike), cached for the processors */
-static NTSTATUS GpuBuffer(RPL_GPU *G, ULONG i, ULONG Bytes, ULONG Flags)
+/* buffer i at least Bytes (a kept one reused when big enough and alike), cached for the processors or (Cached
+   FALSE: one only the GPU reads, filled once a job) write-combined, which needs no cleaning */
+static NTSTATUS GpuBuffer(RPL_GPU *G, ULONG i, ULONG Bytes, ULONG Flags, BOOLEAN Cached)
 {
     W64CSF_BO *B = &G->Bo[i];
-    ULONG Want = Flags | W64CSF_BO_CACHED;
+    ULONG Want = Flags | (Cached ? W64CSF_BO_CACHED : 0);
+    NTSTATUS Status;
 
     if (B->Bytes != 0 && (B->Bytes < Bytes || B->Flags != Want)) {
         (VOID)w64csf_bo_free(&G->If, G->Vm, B->GpuVa);
         RtlZeroMemory(B, sizeof(*B));
     }
     if (B->Bytes == 0) {
-        return w64csf_bo_create(&G->If, G->Vm, Bytes, Want, B);
+        Status = w64csf_bo_create(&G->If, G->Vm, Bytes, Want, B);
+        G->Fresh[i] = NT_SUCCESS(Status);
+        return Status;
     }
     return STATUS_SUCCESS;
 }
@@ -1097,7 +1388,7 @@ static VOID BufferUse(const W64RJ_VIEW *V, ULONG *Recs, ULONG *Rels, const W64RJ
 }
 
 /* a SURFACE record's surface mapped in place (KEEP): its pages, cleaned, imported read-only; FALSE: not possible */
-static BOOLEAN GpuImport(RPL_GPU *G, const W64RJ_RECORD *R, ULONG64 *Va, RPL_IMPORT *Imp)
+static BOOLEAN GpuImport(RPL_GPU *G, const W64RJ_RECORD *R, ULONG64 *Va, RPL_IMPORT *Imp, ULONG *CleanUs)
 {
     ULONG Most = (ULONG)(((ULONG64)R->D * R->C) >> PAGE_SHIFT) + 2, Pages = 0, Offset = 0, Pitch = 0;
     PFN_NUMBER *Pfn;
@@ -1118,7 +1409,10 @@ static BOOLEAN GpuImport(RPL_GPU *G, const W64RJ_RECORD *R, ULONG64 *Va, RPL_IMP
         if (S->PinPitch != R->D || Pages > W64CSF_IMPORT_MOST) {
             return FALSE;                           /* (the job's texture has another pitch) */
         }
+        ULONG64 Tc = Us();
+
         RplClean(&G->If, (PVOID)PinVa, MmGetMdlByteCount(S->Pin));     /* what the process wrote, to memory */
+        *CleanUs += (ULONG)(Us() - Tc);
         Status = w64csf_bo_import(&G->If, G->Vm, MmGetMdlPfnArray(S->Pin), Pages, W64CSF_BO_READONLY, &B);
         if (!NT_SUCCESS(Status)) {
             return FALSE;
@@ -1186,8 +1480,11 @@ static VOID RplShow(const W64RJ_HEADER *H, const UCHAR *Target, const W64RJ_RESU
                    ((ULONG64)O->All.Tainted << 32) | O->All.Unwritten);
         return;
     }
-    W64Show(Target, H->TargetWidth, H->TargetHeight, H->TargetStride, Panel,
+    W64Show(Target, H->TargetWidth, H->TargetHeight, H->TargetStride, Panel, O->RefCrc,
             InterlockedIncrement(&gShowCount) <= 2 ? 1 : 16, &S);
+    O->ShowChecked = S.Checked;
+    O->ShowSame = S.Same;
+    O->ShowSameUs = S.SameUs;
     O->Show = S.Outcome;
     O->ShowWriteUs = S.WriteUs;
     O->ShowReadUs = S.ReadUs;
@@ -1208,6 +1505,8 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
     RPL_IMPORT Imp[W64RJ_BUFFERS_MOST];
     BOOLEAN Alias[W64RJ_BUFFERS_MOST];
     ULONG NImp = 0;
+    BOOLEAN Wc[W64RJ_BUFFERS_MOST];
+    W64RJ_LOADED Ld;
     W64GPU_INFO Info, After;
     W64GPU_RESULT R;
     W64RJ_RESULT Res;
@@ -1216,6 +1515,8 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
     UCHAR *Target = NULL, *Target2 = NULL;
     const W64RJ_A1INFO *A1 = NULL;
     BOOLEAN Keep = Loop && (gUmdConfig & W64UMD_CFG_REPLAY_KEEP) != 0, Failed = FALSE, Pinned = FALSE;
+    BOOLEAN Snap = Keep && (gUmdConfig & W64UMD_CFG_REPLAY_SNAP) != 0;
+    ULONG64 Tq;
     RPL_READ Rd;
     ULONG i, Files = 0, TargetBytes = 0, Verdict = 0;
     LARGE_INTEGER Wait;
@@ -1229,12 +1530,15 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
     RtlZeroMemory(&Info, sizeof(Info));
     RtlZeroMemory(&After, sizeof(After));
     RtlZeroMemory(Alias, sizeof(Alias));
+    RtlZeroMemory(Wc, sizeof(Wc));
+    RtlZeroMemory(&Ld, sizeof(Ld));
     RtlZeroMemory(Cpu, sizeof(Cpu));
     RtlZeroMemory(Va, sizeof(Va));
     RtlZeroMemory(&Own, sizeof(Own));
     RtlZeroMemory(&Rd, sizeof(Rd));
     G = Keep ? &gKeep : &Own;
     O->Kept = Keep;
+    O->Snap = Snap;
     O->Passes = 2;
     Res.Magic = W64RJ_RESULT_MAGIC;
     Res.Kind = H->Kind;
@@ -1265,7 +1569,9 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
     Res.Stage = W64RJ_S_CHECKED;
 
     /* Woa64Gpu's kernel interface and our address space (kept ones as they are) */
+    Tq = Us();
     Status = GpuOpen(G, &Info, &Why);
+    O->OpenUs = (ULONG)(Us() - Tq);
     if (!NT_SUCCESS(Status)) {
         Res.Stage = -W64RJ_S_INTERFACE;
         Res.Status = Status;
@@ -1293,8 +1599,13 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
     for (i = 0; i < H->Buffers; i++) {
         /* (a kept buffer not used by this job stays for the next: B0 r161, one-pass and two-pass replays freeing
            and making each other's 18 MB buffers took much of the set-up) */
-        if (A1 != NULL && Keep && Surf[i] != NULL && i != H->TargetBuffer && i != H->StreamBuffer) {
-            if (GpuImport(G, Surf[i], &Va[i], &Imp[NImp])) {
+        if (A1 != NULL && Keep && !Snap && Surf[i] != NULL && i != H->TargetBuffer && i != H->StreamBuffer) {
+            BOOLEAN Mapped;
+
+            Tq = Us();
+            Mapped = GpuImport(G, Surf[i], &Va[i], &Imp[NImp], &O->ImportCleanUs);
+            O->ImportUs += (ULONG)(Us() - Tq);
+            if (Mapped) {
                 NImp++;
                 O->Imported++;
                 continue;
@@ -1305,7 +1616,14 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
             Alias[i] = TRUE;
             continue;
         }
-        Status = GpuBuffer(G, i, V.Buf[i].Bytes, (V.Buf[i].Flags & W64RJ_B_EXECUTE) ? W64CSF_BO_EXECUTE : 0);
+        Tq = Us();
+        /* (SNAP: a surface's buffer is filled from the mark's copy and only the GPU reads it: write-combined, no
+           cleaning of its 18 MB; B0 r163/r164: the live surface's cleaning and mapping took most of the set-up) */
+        Wc[i] = Snap && Surf[i] != NULL && i != H->TargetBuffer && i != H->StreamBuffer;
+        Ld.Kept[i] = Keep && G->Bo[i].Bytes != 0;
+        Status = GpuBuffer(G, i, V.Buf[i].Bytes, (V.Buf[i].Flags & W64RJ_B_EXECUTE) ? W64CSF_BO_EXECUTE : 0, !Wc[i]);
+        Ld.Kept[i] = Ld.Kept[i] && !G->Fresh[i];
+        O->BuffersUs += (ULONG)(Us() - Tq);
         if (!NT_SUCCESS(Status)) {
             Res.Stage = -W64RJ_S_BUFFERS;
             Res.Status = Status;
@@ -1326,6 +1644,7 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
             GpuBufferFree(G, i);                    /* (a kept buffer this job has not) */
         }
     }
+    Tq = Us();
     if (H->HeapChunks != 0) {
         if (G->HeapMade && G->Heap.ChunkBytes != H->HeapChunkBytes) {
             Status = STATUS_REVISION_MISMATCH;      /* (one heap a space: the next replay starts a new one) */
@@ -1343,6 +1662,7 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
             goto Done;
         }
     }
+    O->HeapUs = (ULONG)(Us() - Tq);
     Res.Stage = W64RJ_S_BUFFERS;
     if (!Loop) {
         RPL_TRACE("RPLB", ((ULONG64)H->Buffers << 32) | H->Relocs, G->Heap.ContextVa);
@@ -1351,26 +1671,44 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
     O->AllocUs = (ULONG)(Tp - T0);
     /* A2: the marked frame's surfaces, once their copy is done */
     Rd.Marked = gCycleInit == 2 && gRefFrame == H->Frame;
-    Rd.Direct = Keep;
+    Rd.Direct = Keep && !Snap;
     if (A1 != NULL && A1->Surfaces != 0 && Rd.Marked && gSurfCopying) {
         Wait.QuadPart = -10000ll * W64_SURF_WAIT_MS;
         (VOID)KeWaitForSingleObject(&gSurfDone, Executive, KernelMode, FALSE, &Wait);
     }
     O->WaitUs = (ULONG)(Us() - Tp);
     Tp = Us();
-    w64rj_load_ex(&V, Cpu, Va, G->Heap.ContextVa, G->Heap.FirstChunkVa, RplSurfRead, &Rd, &O->SurfRead);
-    /* what the processors wrote, in memory for the GPU (it does not snoop their caches) */
+    w64rj_load_kept(&V, Cpu, Va, G->Heap.ContextVa, G->Heap.FirstChunkVa, RplSurfRead, &Rd, &O->SurfRead, &Ld);
+    O->LoadedUs = (ULONG)(Us() - Tp);
+    /* what the processors wrote, in memory for the GPU (it does not snoop their caches): a new buffer whole (its
+       zeroes), a kept one over what this load wrote; write-combined ones not at all */
     for (i = 0; i < H->Buffers; i++) {
-        if (Cpu[i] != NULL) {
-            w64csf_cache_sync(&G->If, Cpu[i], V.Buf[i].Bytes);
+        if (Cpu[i] == NULL || Wc[i]) {
+            continue;
+        }
+        if (G->Fresh[i]) {
+            w64csf_cache_sync(&G->If, Cpu[i], G->Bo[i].Bytes);
+            O->CleanBytes += G->Bo[i].Bytes;
+            G->Fresh[i] = FALSE;
+        } else if (Ld.Hi[i] > Ld.Lo[i]) {
+            w64csf_cache_sync(&G->If, Cpu[i] + Ld.Lo[i], Ld.Hi[i] - Ld.Lo[i]);
+            O->CleanBytes += Ld.Hi[i] - Ld.Lo[i];
         }
     }
+    O->CopiedBytes = (ULONG)Ld.Copied;
+    O->SameBytes = (ULONG)Ld.Same;
+    O->FilledBytes = (ULONG)Ld.Filled;
     Res.Stage = W64RJ_S_RELOCATED;
     O->LoadUs = (ULONG)(Us() - Tp);
     Res.SetupUs = (ULONG)(Us() - T0);
     if (!Loop && A1 != NULL && A1->Surfaces != 0) {
         RPL_TRACE("RPLV", ((ULONG64)O->SurfWanted << 32) | O->SurfRead,
                   gSurfN != 0 ? ((ULONG64)gSurf[0].Km << 32) | gSurf[0].Ms : 0);
+    }
+
+    /* the surfaces the GPU reads live: their content just before and (below) just after it does */
+    if (A1 != NULL && A1->Surfaces != 0 && Rd.Marked && Keep && !Snap) {
+        SurfCrcTake(RPL_CRC_JOB0, TRUE, TRUE);
     }
 
     /* the one submission */
@@ -1395,6 +1733,9 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
     if (R.Status != 0 || R.FaultAddress != 0) {
         RPL_TRACE("RPLF", R.FaultAddress, R.Fault);
         Failed = TRUE;
+    }
+    if (A1 != NULL && A1->Surfaces != 0 && Rd.Marked && Keep && !Snap) {
+        SurfCrcTake(RPL_CRC_JOB1, TRUE, TRUE);
     }
     (VOID)w64csf_info(&G->If, &After);
     Res.Restarts = After.Restarts;
@@ -1621,7 +1962,7 @@ static VOID LoopSummary(VOID)
     RPL_TEXT T;
     ULONG i;
 
-    T.Size = 0x3000;
+    T.Size = 0x4000;
     T.At = 0;
     T.Buf = (CHAR *)ExAllocatePoolWithTag(PagedPool, T.Size, W64_RPL_TAG);
     if (T.Buf == NULL) {
@@ -1641,6 +1982,27 @@ static VOID LoopSummary(VOID)
         "sent %u\r\n", L->Pinned, L->PinFailed, (ULONG)L->PinStatus, L->PinNoAddress);
     Say(&T, "kept address space: %u replays; drawn once (nothing stood in): %u; one-pass replays without a verdict "
         "(a surface not read): %u\r\n", L->Kept, L->OnePass, L->Unverified);
+    Say(&T, "surfaces of other processes over the cycle (%s): the same at mark, present and scanout %u, changed after "
+        "the present %u, changed before it %u, not every point taken %u, no surface %u; not the marked frame's %u\r\n",
+        (gUmdConfig & W64UMD_CFG_REPLAY_SNAP) ? "SNAP: drawn from a copy made at the mark" : "drawn from the live pages",
+        L->SurfClass[RPL_SC_STABLE], L->SurfClass[RPL_SC_LATE], L->SurfClass[RPL_SC_EARLY],
+        L->SurfClass[RPL_SC_UNKNOWN], L->SurfClass[RPL_SC_NONE], L->NotJudged);
+    Say(&T, "  what the GPU read: the mark's content %u, the scanout's %u, neither %u, changing under it %u, unknown %u"
+        "\r\n", L->SrcClass[RPL_SRC_MARK], L->SrcClass[RPL_SRC_SCAN], L->SrcClass[RPL_SRC_OTHER],
+        L->SrcClass[RPL_SRC_MOVING], L->SrcClass[RPL_SRC_UNKNOWN]);
+    Say(&T, "  verdicts 2/1/0 by change: same %u/%u/%u, after the present %u/%u/%u, before it %u/%u/%u, unknown "
+        "%u/%u/%u, none %u/%u/%u\r\n",
+        L->ClassVerdict[1][2], L->ClassVerdict[1][1], L->ClassVerdict[1][0], L->ClassVerdict[2][2],
+        L->ClassVerdict[2][1], L->ClassVerdict[2][0], L->ClassVerdict[3][2], L->ClassVerdict[3][1],
+        L->ClassVerdict[3][0], L->ClassVerdict[4][2], L->ClassVerdict[4][1], L->ClassVerdict[4][0],
+        L->ClassVerdict[0][2], L->ClassVerdict[0][1], L->ClassVerdict[0][0]);
+    Say(&T, "  verdicts 2/1/0 by what the GPU read: the mark's %u/%u/%u, the scanout's %u/%u/%u, neither %u/%u/%u, "
+        "changing %u/%u/%u, unknown %u/%u/%u\r\n",
+        L->SrcVerdict[1][2], L->SrcVerdict[1][1], L->SrcVerdict[1][0], L->SrcVerdict[2][2], L->SrcVerdict[2][1],
+        L->SrcVerdict[2][0], L->SrcVerdict[3][2], L->SrcVerdict[3][1], L->SrcVerdict[3][0], L->SrcVerdict[4][2],
+        L->SrcVerdict[4][1], L->SrcVerdict[4][0], L->SrcVerdict[5][2], L->SrcVerdict[5][1], L->SrcVerdict[5][0]);
+    Say(&T, "fair verdicts (no surface, or the same throughout and read as at the mark): 2 %u, 1 %u, 0 %u; left out "
+        "%u; pins let go by the time bound %u\r\n", L->Fair[2], L->Fair[1], L->Fair[0], L->Unfair, L->PinsTimedOut);
     if (gUmdConfig & W64UMD_CFG_REPLAY_SHOW) {
         Say(&T, "on the panel (cut 1): shown %u (read back as written %u), late (the panel changed) %u, panel off %u, "
             "size %u, worker timeout %u, no adapter %u; not tried: no own reference %u, verdict 0 %u, not every pixel "
@@ -1648,6 +2010,8 @@ static VOID LoopSummary(VOID)
             L->ShowMatched, L->ShowOutcome[2], L->ShowOutcome[3], L->ShowOutcome[4], L->ShowOutcome[5],
             L->ShowOutcome[6], L->ShowRefused[1], L->ShowRefused[2], L->ShowRefused[3], L->ShowRefused[4],
             L->ShowRefused[5]);
+        Say(&T, "  later flips checked against the reference %u, the same picture (shown) %u\r\n", L->ShowChecked,
+            L->ShowSame);
     }
     Say(&T, "no job (the UMD's reasons, w64umd_esc.h):");
     for (i = 0; i < W64RJ_WHYS; i++) {
@@ -1661,17 +2025,29 @@ static VOID LoopSummary(VOID)
     SayRange(&T, "UMD job escape (previous job)", &L->SendUs);
     SayRange(&T, "buffers made, filled, relocated", &L->SetupUs);
     SayRange(&T, "  of it: space, buffers, heap", &L->AllocUs);
+    SayRange(&T, "    of that: interface and space", &L->OpenUs);
+    SayRange(&T, "    of that: surfaces mapped in place", &L->ImportUs);
+    SayRange(&T, "      of those: their caches cleaned", &L->ImportCleanUs);
+    SayRange(&T, "    of that: buffers made or found", &L->BuffersUs);
+    SayRange(&T, "    of that: heap made or reset", &L->HeapUs);
     SayRange(&T, "  of it: wait for surface copies", &L->WaitUs);
     SayRange(&T, "  of it: load, relocate, clean", &L->LoadUs);
+    SayRange(&T, "    of that: records and relocations", &L->LoadedUs);
+    SayRange(&T, "    data copied (KiB)", &L->CopiedKb);
+    SayRange(&T, "    data left as it was (KiB)", &L->SameKb);
+    SayRange(&T, "    filled (KiB)", &L->FilledKb);
+    SayRange(&T, "    caches cleaned (KiB)", &L->CleanKb);
     SayRange(&T, "GPU", &L->GpuUs);
     SayRange(&T, "read back and compared", &L->CompareUs);
     SayRange(&T, "  of it: invalidate, read back", &L->ReadUs);
     SayRange(&T, "  of it: compare (and files)", &L->CmpUs);
     SayRange(&T, "reference copied after mark (ms)", &L->RefMs);
     SayRange(&T, "surface copied after mark (ms)", &L->SurfMs);
+    SayRange(&T, "one surface's CRC at the mark", &L->CrcUs);
     if (gUmdConfig & W64UMD_CFG_REPLAY_SHOW) {
         SayRange(&T, "cut 1: target written to the panel", &L->ShowWriteUs);
         SayRange(&T, "cut 1: panel read back (CRC)", &L->ShowReadUs);
+        SayRange(&T, "cut 1: a later flip checked", &L->ShowSameUs);
     }
     if (L->Stopped != 0) {
         Say(&T, "stop: frame %u, stage %d, status %08x, job status %08x, fault %08x at %llx\r\n", L->StopFrame,
@@ -1697,6 +2073,28 @@ static VOID W64LoopThread(PVOID Context)
     Stop = w64rj_loop_replay(&gLoop, O.Frame, O.Stage, O.Status, O.JobStatus, O.Fault, O.FaultAddress,
                              O.Compared && !Unverified ? &O.All : NULL, O.HaveRef);
     gLoop.Kept += O.Kept;
+    /* the surfaces over the cycle, and the verdict by them (a verdict counted above only) */
+    if (!O.Judged) {
+        gLoop.NotJudged++;
+    } else {
+        gLoop.SurfClass[O.SurfClass < RPL_SCS ? O.SurfClass : RPL_SC_UNKNOWN]++;
+        gLoop.SrcClass[O.SrcClass < RPL_SRCS ? O.SrcClass : RPL_SRC_UNKNOWN]++;
+        if (Stop == 0 && O.Compared && !Unverified && O.Verdict < 3) {
+            gLoop.ClassVerdict[O.SurfClass < RPL_SCS ? O.SurfClass : RPL_SC_UNKNOWN][O.Verdict]++;
+            gLoop.SrcVerdict[O.SrcClass < RPL_SRCS ? O.SrcClass : RPL_SRC_UNKNOWN][O.Verdict]++;
+            if (O.Fair) {
+                gLoop.Fair[O.Verdict]++;
+            } else {
+                gLoop.Unfair++;
+            }
+        }
+    }
+    for (i = 0; i < gSurfN; i++) {
+        if (gSurf[i].CrcHave & (1L << RPL_CRC_MARK)) {
+            w64rj_range_add(&gLoop.CrcUs, gSurf[i].CrcCost[RPL_CRC_MARK]);
+        }
+    }
+    gLoop.PinsTimedOut = (ULONG)gPinTimedOut;
     gLoop.OnePass += O.Passes == 1;
     gLoop.Imported += O.Imported;
     gLoop.ImportFailed += O.ImportFailed;
@@ -1706,6 +2104,11 @@ static VOID W64LoopThread(PVOID Context)
     } else if (O.Show != 0 && O.Show < ARRAYSIZE(gLoop.ShowOutcome)) {
         gLoop.ShowOutcome[O.Show]++;
         gLoop.ShowMatched += O.ShowMatch;
+        gLoop.ShowChecked += O.ShowChecked;
+        gLoop.ShowSame += O.ShowSame;
+        if (O.ShowChecked) {
+            w64rj_range_add(&gLoop.ShowSameUs, O.ShowSameUs);
+        }
         if (O.Show == W64_SHOW_SHOWN) {
             w64rj_range_add(&gLoop.ShowWriteUs, O.ShowWriteUs);
             w64rj_range_add(&gLoop.ShowReadUs, O.ShowReadUs);
@@ -1716,6 +2119,16 @@ static VOID W64LoopThread(PVOID Context)
         w64rj_range_add(&gLoop.AllocUs, O.AllocUs);
         w64rj_range_add(&gLoop.WaitUs, O.WaitUs);
         w64rj_range_add(&gLoop.LoadUs, O.LoadUs);
+        w64rj_range_add(&gLoop.OpenUs, O.OpenUs);
+        w64rj_range_add(&gLoop.ImportUs, O.ImportUs);
+        w64rj_range_add(&gLoop.ImportCleanUs, O.ImportCleanUs);
+        w64rj_range_add(&gLoop.BuffersUs, O.BuffersUs);
+        w64rj_range_add(&gLoop.HeapUs, O.HeapUs);
+        w64rj_range_add(&gLoop.LoadedUs, O.LoadedUs);
+        w64rj_range_add(&gLoop.CopiedKb, O.CopiedBytes >> 10);
+        w64rj_range_add(&gLoop.SameKb, O.SameBytes >> 10);
+        w64rj_range_add(&gLoop.FilledKb, O.FilledBytes >> 10);
+        w64rj_range_add(&gLoop.CleanKb, O.CleanBytes >> 10);
     }
     if (O.Stage >= W64RJ_S_SUBMITTED) {
         w64rj_range_add(&gLoop.GpuUs, O.GpuUs);

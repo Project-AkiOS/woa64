@@ -199,6 +199,12 @@ ULONG  w64u_replay_a0(void *Out, ULONG Size, ULONG *Why);
    the frame presented). *Why as A0's, and 10: no draw of the frame could be replayed */
 struct W64U_CAPTURE;
 ULONG  w64u_replay_a1(const struct W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why);
+/* the replay builds' kept shader pairs (replay.c): found, compiled anew, entries replaced, compiled for one build
+   only (every entry that build's) */
+typedef struct W64U_PAIR_STATS {
+    ULONG   Hits, Misses, Replaced, Uncached;
+} W64U_PAIR_STATS;
+void   w64u_replay_pair_stats(W64U_PAIR_STATS *Out);
 
 /* observe.c: the replay's state. The first Present of the captured device at least Platform.ReplayAfterMs after the
    start arms it; the compile thread then builds the job (Platform.Build), and the next census send carries it

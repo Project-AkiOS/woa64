@@ -41,7 +41,10 @@
 #define W64RJ_TARGET_CHUNK      0xFFFF0001u     /* its first chunk */
 
 /* Records */
-#define W64RJ_R_DATA            1u      /* Bytes of data follow, copied to Buffer + Offset */
+#define W64RJ_R_DATA            1u      /* Bytes of data follow, copied to Buffer + Offset. E & W64RJ_DATA_SAME:
+                                           A is the data's w64rj_crc32, and a loader whose buffer is kept from an
+                                           earlier job may leave the bytes there when theirs have that CRC */
+#define W64RJ_DATA_SAME         1u
 #define W64RJ_R_FILL            2u      /* Buffer + Offset, Bytes: A = pattern (W64RJ_P_*), B = width, C = height,
                                            D = row bytes (32-bit pixels) */
 #define W64RJ_P_WORD            1u      /* every 32-bit word = E */

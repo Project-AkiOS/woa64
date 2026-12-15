@@ -620,6 +620,7 @@ static BOOLEAN gSysInit;
 
 /* cut 1: the started adapter whose scanout worker puts a replay on the panel (W64Show) */
 static W64_FULL *volatile gShowFull;
+static volatile LONG gShowLastWhole;           /* cut 1: PanelSeq right after the last whole flip went to the panel */
 
 /*
  * Counters for tooling, kept live (no HVC needed): magic "W64WDDM1", then Blt, Fill, Flip, Sva, Submit, Complete,
@@ -1852,6 +1853,7 @@ static VOID ScanoutFull(W64_FULL *F)
     }
     ScanoutBands(F, Va, &F->Cur.Surf);
     UnmapSeg(&M);
+    InterlockedExchange(&gShowLastWhole, F->Dev->PanelSeq);   /* (cut 1: the panel is this flip's picture) */
     if (Reference) {
         W64ReplayOnPanel(F->Dev->PanelSeq);         /* cut 1: what the panel had once the frame's flip was on it */
     }
@@ -1875,12 +1877,43 @@ static VOID ScanoutFull(W64_FULL *F)
 static struct {
     volatile LONG       State;
     const UCHAR        *Va;
-    ULONG               Width, Height, Pitch, Every;
+    ULONG               Width, Height, Pitch, Every, RefCrc;
     LONG                Panel;
     W64_SHOW_RESULT     Out;
     KEVENT              Done;
     volatile LONG       Init;
 } gShow;
+
+/*
+ * The panel changed since the replayed frame's flip: still that frame's picture when every write since was a whole
+ * flip (a still screen flips identical frames) and the last one's picture is the reference's (r164: 50 of 50 late,
+ * the target came about a second after its flip). Checked on the primary itself, as the last flip left it.
+ */
+static BOOLEAN ShowSame(W64_FULL *F, W64_SHOW_RESULT *O)
+{
+    LARGE_INTEGER Freq, T0, T1;
+    W64_MAP M;
+    PUCHAR Va;
+
+    if (gShow.RefCrc == 0 || F->Dev->PanelSeq != gShowLastWhole || !F->Cur.Valid ||
+        (F->Cur.Seg != W64_SEG_MEMORY && F->Cur.Seg != W64_SEG_APERTURE && F->Cur.Seg != W64_SEG_SYSTEM) ||
+        F->Cur.Surf.Width != gShow.Width || F->Cur.Surf.Height != gShow.Height || F->Cur.Surf.Bpp != 4 ||
+        F->Cur.Surf.Pitch < gShow.Width * 4) {
+        return FALSE;
+    }
+    T0 = KeQueryPerformanceCounter(&Freq);
+    Va = MapSeg(F, F->Cur.Seg, F->Cur.Addr, F->Cur.Surf.Size, &M);
+    if (Va == NULL) {
+        return FALSE;
+    }
+    O->ShownCrc = Woa64RowsCrc(Va, F->Cur.Surf.Pitch, gShow.Width, gShow.Height);
+    UnmapSeg(&M);
+    T1 = KeQueryPerformanceCounter(NULL);
+    O->SameUs = (ULONG)((ULONG64)(T1.QuadPart - T0.QuadPart) * 1000000ull / (ULONG64)Freq.QuadPart);
+    O->Checked = TRUE;
+    O->Same = O->ShownCrc == gShow.RefCrc;
+    return O->Same && F->Dev->PanelSeq == gShowLastWhole;
+}
 
 static VOID ShowNow(W64_FULL *F)
 {
@@ -1894,7 +1927,7 @@ static VOID ShowNow(W64_FULL *F)
         O->Outcome = W64_SHOW_HIDDEN;
     } else if (gShow.Width != Dev->DeskWidth || gShow.Height != Dev->DeskHeight || gShow.Pitch < gShow.Width * 4) {
         O->Outcome = W64_SHOW_SIZE;
-    } else if (Dev->PanelSeq != gShow.Panel) {
+    } else if (Dev->PanelSeq != gShow.Panel && !ShowSame(F, O)) {
         O->Outcome = W64_SHOW_LATE;
     } else {
         T0 = KeQueryPerformanceCounter(&Freq);
@@ -1924,7 +1957,8 @@ static VOID ShowTake(W64_FULL *F)
 }
 
 /* the replay's loop thread (PASSIVE_LEVEL): Va stays readable until this returns */
-VOID W64Show(const UCHAR *Va, ULONG Width, ULONG Height, ULONG Pitch, LONG Panel, ULONG Every, W64_SHOW_RESULT *Out)
+VOID W64Show(const UCHAR *Va, ULONG Width, ULONG Height, ULONG Pitch, LONG Panel, ULONG RefCrc, ULONG Every,
+             W64_SHOW_RESULT *Out)
 {
     W64_FULL *F = gShowFull;
     LARGE_INTEGER T;
@@ -1945,6 +1979,7 @@ VOID W64Show(const UCHAR *Va, ULONG Width, ULONG Height, ULONG Pitch, LONG Panel
     gShow.Pitch = Pitch;
     gShow.Every = Every;
     gShow.Panel = Panel;
+    gShow.RefCrc = RefCrc;
     KeClearEvent(&gShow.Done);
     KeMemoryBarrier();
     InterlockedExchange(&gShow.State, SHOW_POSTED);
@@ -4955,7 +4990,8 @@ static NTSTATUS APIENTRY W64DestroyProcess(IN_CONST_HANDLE hAdapter, IN_CONST_HA
     UNREFERENCED_PARAMETER(hAdapter);
     UNREFERENCED_PARAMETER(hKmdProcess);
     /* the replay's locks on the process's pages, if it is the one that marked (compared only; a call from another
-       process's thread does nothing) */
+       process's thread does nothing). Not the one bound: dxgkrnl may call this attached to another process, or late;
+       the replay's own process-exit notification lets the pins go in time (Woa64Replay.c, PinBoundsArm) */
     W64ReplayProcessGone(PsGetCurrentProcess());
     return STATUS_SUCCESS;
 }
