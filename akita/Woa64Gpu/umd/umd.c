@@ -206,7 +206,12 @@ SAME(W64D_RECT, D3D10_DDI_RECT);
 SAME(W64D_BOX, D3D10_DDI_BOX);
 SAME(W64D_MAPPED, D3D10DDI_MAPPED_SUBRESOURCE);
 SAME(W64D_SUBRESOURCE_UP, D3D10_DDIARG_SUBRESOURCE_UP);
-_Static_assert(sizeof(W64UMD_MARK) == 0x30 && sizeof(W64UMD_SURFACE) == 0x30 && sizeof(W64UMD_JOB) == 0x30, "A2, B0");
+_Static_assert(sizeof(W64UMD_MARK) == 0x50 && offsetof(W64UMD_MARK, Va) == W64UMD_MARK_SIZE_A2 &&
+               sizeof(W64UMD_SURFACE) == 0x30 && sizeof(W64UMD_JOB) == 0x30, "A2, B0");
+/* the lock the rasterizer itself makes of an opened shared allocation (ResourceShape::LockKmMemoryStatic): pData at
+   0x18, Flags at 0x20 */
+_Static_assert(offsetof(D3DDDICB_LOCK, pData) == 0x18 && offsetof(D3DDDICB_LOCK, Flags) == 0x20, "lock");
+_Static_assert(offsetof(D3DDDI_DEVICECALLBACKS, pfnLockCb) == 0x38, "lock callback");
 AT(W64D_OPENRESOURCE, pOpenAllocationInfo, D3D10DDIARG_OPENRESOURCE, pOpenAllocationInfo);
 AT(W64D_OPENRESOURCE, hKMResource, D3D10DDIARG_OPENRESOURCE, hKMResource);
 AT(W64D_OPENRESOURCE, PrivateDriverDataSize, D3D10DDIARG_OPENRESOURCE, PrivateDriverDataSize);
@@ -515,8 +520,44 @@ static ULONG Build(const struct W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG 
     return Bytes;
 }
 
+/*
+ * An opened shared surface's address in this process (0: none): our own lock of it, as the rasterizer makes its own
+ * (pfnLockCb, flags DonotWait | IgnoreSync: what its LockKmMemoryStatic passes for a lock it does not keep). Such a
+ * surface lives in its backing store only (r160: in no segment); the rasterizer has it locked for as long as it has
+ * it open, so ours maps the same pages and does not wait. Released by Unlock after the mark's escape.
+ */
+static ULONG64 LockSurface(const W64U_DEVREC *Dev, ULONG Km)
+{
+    const D3DDDI_DEVICECALLBACKS *Cb = (const D3DDDI_DEVICECALLBACKS *)Dev->Ctx[2];
+    D3DDDICB_LOCK L;
+
+    if (Cb == NULL || Cb->pfnLockCb == NULL || Cb->pfnUnlockCb == NULL || Km == 0) {
+        return 0;
+    }
+    ZeroMemory(&L, sizeof(L));
+    L.hAllocation = Km;
+    L.Flags.DonotWait = 1;
+    L.Flags.IgnoreSync = 1;
+    if (FAILED(Cb->pfnLockCb((HANDLE)Dev->Ctx[1], &L)) || L.pData == NULL) {
+        return 0;
+    }
+    return (ULONG64)(ULONG_PTR)L.pData;
+}
+
+static void UnlockSurface(const W64U_DEVREC *Dev, ULONG Km)
+{
+    const D3DDDI_DEVICECALLBACKS *Cb = (const D3DDDI_DEVICECALLBACKS *)Dev->Ctx[2];
+    D3DDDICB_UNLOCK U;
+    D3DKMT_HANDLE H = Km;
+
+    ZeroMemory(&U, sizeof(U));
+    U.NumAllocations = 1;
+    U.phAllocations = &H;
+    (void)Cb->pfnUnlockCb((HANDLE)Dev->Ctx[1], &U);
+}
+
 /* the captured frame is complete (under the census lock, from its present): the miniport keeps what it shows, and
-   copies the surfaces of other processes it read (step A2) */
+   copies (or, KEEP, maps) the surfaces of other processes it read (step A2), from their addresses here */
 static void Mark(void *hDevice, ULONG Frame, const ULONG *Km, ULONG Surfaces)
 {
     W64U_DEVREC Rec;
@@ -534,9 +575,18 @@ static void Mark(void *hDevice, ULONG Frame, const ULONG *Km, ULONG Surfaces)
     M.TickMs = GetTickCount64();
     for (i = 0; i < Surfaces && i < W64UMD_MARK_SURFACES; i++) {
         M.Km[i] = Km[i];
+        M.Va[i] = LockSurface(&Rec, Km[i]);
     }
     M.Surfaces = i;
-    (void)EscapeCb(&Rec, &M, sizeof(M));
+    if (EscapeCb(&Rec, &M, sizeof(M)) == E_INVALIDARG) {
+        M.Size = W64UMD_MARK_SIZE_A2;                   /* (an older miniport refuses the size) */
+        (void)EscapeCb(&Rec, &M, W64UMD_MARK_SIZE_A2);
+    }
+    for (i = 0; i < M.Surfaces; i++) {
+        if (M.Va[i] != 0) {
+            UnlockSurface(&Rec, M.Km[i]);
+        }
+    }
 }
 
 /* step A2: what the miniport knows of an allocation this process opened (from OpenResource, under the lock) */

@@ -20,6 +20,7 @@
  */
 
 #include "Woa64Display.h"
+#include <intrin.h>
 
 static BOOLEAN gTrace;
 static ULONG   gPresents;
@@ -162,6 +163,7 @@ static VOID FillFramebuffer(PWOA64_DISPLAY Dev, ULONG Value)
     if (Dev->Fb == NULL) {
         return;
     }
+    InterlockedIncrement(&Dev->PanelSeq);
     for (y = 0; y < Dev->Height; y++) {
         volatile ULONG *Row = (volatile ULONG *)(Dev->Fb + (SIZE_T)y * Dev->Pitch);
         for (x = 0; x < Dev->Width; x++) {
@@ -220,6 +222,7 @@ static VOID CopyRect(PWOA64_DISPLAY Dev, const UCHAR *Src, LONG SrcPitch, const 
     LONG Right = min(R->right, (LONG)Dev->Width), Bottom = min(R->bottom, (LONG)Dev->Height);
     LONG y;
 
+    InterlockedIncrement(&Dev->PanelSeq);
     if (Dev->Scaled) {
         ScaleRect(Dev, Src, SrcPitch, R);
         return;
@@ -245,6 +248,97 @@ VOID Woa64FbCopyRect(PWOA64_DISPLAY Dev, const UCHAR *Src, LONG SrcPitch, const 
     if (Dev->Fb != NULL) {
         CopyRect(Dev, Src, SrcPitch, R);
     }
+}
+
+/* zlib's CRC-32 (as the replay's), with the processors' CRC32 instructions */
+static ULONG FbCrc32(ULONG Crc, const UCHAR *P, SIZE_T Bytes)
+{
+    Crc = ~Crc;
+    while (Bytes != 0 && ((ULONG_PTR)P & 7) != 0) {
+        Crc = __crc32b(Crc, *P++);
+        Bytes--;
+    }
+    while (Bytes >= 8) {
+        Crc = __crc32d(Crc, *(const unsigned __int64 *)P);
+        P += 8;
+        Bytes -= 8;
+    }
+    while (Bytes != 0) {
+        Crc = __crc32b(Crc, *P++);
+        Bytes--;
+    }
+    return ~Crc;
+}
+
+/* the panel area a whole desktop picture covers: first line, lines, pixels a line */
+static VOID ShowArea(PWOA64_DISPLAY Dev, ULONG *Y0, ULONG *Rows, ULONG *Cols)
+{
+    if (Dev->Scaled) {
+        *Y0 = Dev->OffsetY;
+        *Rows = (Dev->DeskHeight + 3) / 4 * 3;
+        *Cols = (Dev->DeskWidth + 3) / 4 * 3;
+    } else {
+        *Y0 = 0;
+        *Rows = min(Dev->Height, Dev->DeskHeight);
+        *Cols = min(Dev->Width, Dev->DeskWidth);
+    }
+}
+
+/*
+ * Cut 1: a whole desktop picture (DeskWidth x DeskHeight, SrcPitch bytes a line) to the panel, as the scanout copies
+ * a primary (CopyRect: reduced when Scaled). Returns FALSE when the picture's area does not fit the panel (nothing
+ * written). *Expect: the CRC of what the panel's lines of that area must now hold, every Every-th line from its
+ * first (each line's pixels in order), worked out from Src as CopyRect writes it; Woa64FbCrc reads the same lines.
+ */
+BOOLEAN Woa64FbShow(PWOA64_DISPLAY Dev, const UCHAR *Src, LONG SrcPitch, ULONG Every, ULONG *Expect)
+{
+    ULONG Y0, Rows, Cols, r, Crc = 0;
+    RECT R;
+
+    ShowArea(Dev, &Y0, &Rows, &Cols);
+    if (Dev->Fb == NULL || Every == 0 || Rows == 0 || Cols == 0 || Y0 + Rows > Dev->Height || Cols > Dev->Width) {
+        return FALSE;
+    }
+    R.left = 0;
+    R.top = 0;
+    R.right = (LONG)Dev->DeskWidth;
+    R.bottom = (LONG)Dev->DeskHeight;
+    CopyRect(Dev, Src, SrcPitch, &R);
+    KeMemoryBarrier();
+    for (r = 0; r < Rows; r += Every) {
+        if (!Dev->Scaled) {
+            Crc = FbCrc32(Crc, Src + (SSIZE_T)r * SrcPitch, (SIZE_T)Cols * FB_BPP);
+        } else {
+            /* panel line r is line j of block row r / 3 (ScaleRect's arithmetic) */
+            ULONG j = r % 3, Bx, Va = 3 - j, Vb = j + 1, St = ~Crc;
+            const ULONG *S0 = (const ULONG *)(Src + (SSIZE_T)((r / 3) * 4 + j) * SrcPitch);
+            const ULONG *S1 = (const ULONG *)((const UCHAR *)S0 + SrcPitch);
+
+            for (Bx = 0; Bx < Cols / 3; Bx++, S0 += 4, S1 += 4) {
+                St = __crc32w(St, Mix(S0[0], S0[1], S1[0], S1[1], 3, 1, Va, Vb));
+                St = __crc32w(St, Mix(S0[1], S0[2], S1[1], S1[2], 2, 2, Va, Vb));
+                St = __crc32w(St, Mix(S0[2], S0[3], S1[2], S1[3], 1, 3, Va, Vb));
+            }
+            Crc = ~St;
+        }
+    }
+    *Expect = Crc;
+    return TRUE;
+}
+
+/* the CRC of the panel's lines Woa64FbShow names (read from the framebuffer: write-combined, slow to read) */
+ULONG Woa64FbCrc(PWOA64_DISPLAY Dev, ULONG Every)
+{
+    ULONG Y0, Rows, Cols, r, Crc = 0;
+
+    ShowArea(Dev, &Y0, &Rows, &Cols);
+    if (Dev->Fb == NULL || Every == 0 || Y0 + Rows > Dev->Height || Cols > Dev->Width) {
+        return 0;
+    }
+    for (r = 0; r < Rows; r += Every) {
+        Crc = FbCrc32(Crc, Dev->Fb + (SIZE_T)(Y0 + r) * Dev->Pitch, (SIZE_T)Cols * FB_BPP);
+    }
+    return Crc;
 }
 
 /* ---------------------------------------------------------------------------------------------------------------- */

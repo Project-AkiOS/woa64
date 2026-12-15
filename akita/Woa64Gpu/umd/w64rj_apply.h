@@ -24,9 +24,51 @@ typedef struct W64RJ_VIEW {
     ULONG               InfoBytes;
 } W64RJ_VIEW;
 
-/* zlib's CRC-32 (the miniport's file CRC is the same) */
+/* zlib's CRC-32 (the miniport's file CRC is the same). On ARM64 the processors' CRC32 instructions compute the same
+   polynomial (ARMv8.1 makes them mandatory; akita's ARMv9 cores have them), 8 bytes at a time: (B0) the byte table
+   took a good part of the read-back and of the job's check */
+#if defined(_M_ARM64) && defined(__clang__)        /* the UMD (clang, armv8-a: the extension named here) */
+#define W64RJ_CRC_ATTR      __attribute__((target("crc")))
+#define W64RJ_CRC32B(c, b)  __builtin_arm_crc32b((c), (b))
+#define W64RJ_CRC32D(c, d)  __builtin_arm_crc32d((c), (d))
+#elif defined(_M_ARM64)                             /* the miniport (MSVC) */
+#include <intrin.h>
+#define W64RJ_CRC_ATTR
+#define W64RJ_CRC32B(c, b)  __crc32b((c), (b))
+#define W64RJ_CRC32D(c, d)  __crc32d((c), (d))
+#endif
+#if defined(_M_ARM64)
+W64RJ_CRC_ATTR
+#endif
 static __inline ULONG w64rj_crc32(ULONG Crc, const void *Data, ULONG64 Bytes)
 {
+#if defined(_M_ARM64)
+    const UCHAR *P = (const UCHAR *)Data;
+
+    Crc = ~Crc;
+    while (Bytes != 0 && ((size_t)P & 7) != 0) {
+        Crc = W64RJ_CRC32B(Crc, *P++);
+        Bytes--;
+    }
+    while (Bytes >= 32) {
+        Crc = W64RJ_CRC32D(Crc, ((const unsigned __int64 *)P)[0]);
+        Crc = W64RJ_CRC32D(Crc, ((const unsigned __int64 *)P)[1]);
+        Crc = W64RJ_CRC32D(Crc, ((const unsigned __int64 *)P)[2]);
+        Crc = W64RJ_CRC32D(Crc, ((const unsigned __int64 *)P)[3]);
+        P += 32;
+        Bytes -= 32;
+    }
+    while (Bytes >= 8) {
+        Crc = W64RJ_CRC32D(Crc, *(const unsigned __int64 *)P);
+        P += 8;
+        Bytes -= 8;
+    }
+    while (Bytes != 0) {
+        Crc = W64RJ_CRC32B(Crc, *P++);
+        Bytes--;
+    }
+    return ~Crc;
+#else
     static ULONG Table[256];
     static int Made;
     const UCHAR *P = (const UCHAR *)Data;
@@ -47,6 +89,7 @@ static __inline ULONG w64rj_crc32(ULONG Crc, const void *Data, ULONG64 Bytes)
         Crc = Table[(Crc ^ *P++) & 0xFF] ^ (Crc >> 8);
     }
     return ~Crc;
+#endif
 }
 
 /* 0: the job is well formed and every record and relocation stays inside its buffer; otherwise a negative number

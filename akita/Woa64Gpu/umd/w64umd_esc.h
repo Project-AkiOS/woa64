@@ -133,7 +133,13 @@ typedef struct W64UMD_MARK {
     ULONG   Reserved;                   /* 0x1C */
     ULONG   Km[W64UMD_MARK_SURFACES];   /* 0x20 ... their allocations' kernel handles: the miniport copies them now,
                                            for the job's W64RJ_R_SURFACE records */
-} W64UMD_MARK;                          /* 0x30 */
+    /* the A2 follow-up (r160: such a surface is in no segment, only in its backing store, which the rasterizer
+       reaches through its lock): Va[i] is surface i's address in the sending process, from a lock the UMD holds
+       while the escape runs (0: no lock); the miniport locks those pages for as long as it reads them. A miniport
+       that knows only the first 0x30 bytes refuses this size: the UMD then sends those */
+    ULONG64 Va[W64UMD_MARK_SURFACES];   /* 0x30 */
+} W64UMD_MARK;                          /* 0x50 */
+#define W64UMD_MARK_SIZE_A2     0x30u   /* the mark without Va */
 
 /*
  * Step A2: what the miniport knows of an allocation the process opened (a shared surface of another process), asked
@@ -198,6 +204,9 @@ typedef struct W64UMD_JOB {
 #define W64UMD_CFG_REPLAY_KEEP  0x80u   /* with LOOP: the miniport keeps its GPU address space, buffers and heap
                                            across replays and maps shared surfaces in place; the job draws once
                                            where nothing stands in (the B1 groundwork) */
+#define W64UMD_CFG_REPLAY_SHOW  0x10000u    /* with LOOP and KEEP (cut 1): a replay that is complete and verified
+                                               (verdict 1 or 2, every pixel compared, nothing stood in or moved) is
+                                               put on the panel once, when the panel still shows its frame's flip */
 /* N: bits 8..15 of UmdConfig, 0 = 30 */
 #define W64UMD_CFG_REPLAY_EVERY(c) ((((c) >> 8) & 0xFFu) != 0 ? (((c) >> 8) & 0xFFu) : 30u)
 

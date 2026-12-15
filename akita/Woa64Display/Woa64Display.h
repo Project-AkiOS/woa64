@@ -57,6 +57,7 @@ typedef struct _WOA64_DISPLAY {
     ULONG                 OffsetY;        /* first panel line of the scaled picture */
     SIZE_T                FbSize;
     PUCHAR                Fb;
+    volatile LONG         PanelSeq;       /* counts every write to the framebuffer (cut 1: has the panel changed?) */
     BOOLEAN               Started;
     BOOLEAN               Visible;
     W64_FULL             *Full;           /* full WDDM mode only (Woa64Wddm.c), else NULL */
@@ -72,6 +73,10 @@ extern ULONG   gUmdConfig;
 /* framebuffer helpers of Woa64Display.c, for the full mode's scanout copy */
 VOID Woa64FbFill(PWOA64_DISPLAY Dev, ULONG Value);
 VOID Woa64FbCopyRect(PWOA64_DISPLAY Dev, const UCHAR *Src, LONG SrcPitch, const RECT *R);
+/* cut 1: a whole desktop picture to the panel, with the CRC the panel's lines (every Every-th) must then have; and
+   that CRC read back from the framebuffer */
+BOOLEAN Woa64FbShow(PWOA64_DISPLAY Dev, const UCHAR *Src, LONG SrcPitch, ULONG Every, ULONG *Expect);
+ULONG   Woa64FbCrc(PWOA64_DISPLAY Dev, ULONG Every);
 
 /* the full mode (Woa64Wddm.c) */
 VOID     Woa64FullFillInit(PDRIVER_INITIALIZATION_DATA Init);
@@ -92,6 +97,10 @@ NTSTATUS W64ReplayMark(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULONG6
 VOID     W64ReplayFlip(PVOID Alloc);
 BOOLEAN  W64ReplaySourceAddress(PVOID Alloc);
 VOID     W64ReplayScanout(const UCHAR *Va, ULONG Width, ULONG Height, ULONG Pitch, ULONG Bpp);
+/* cut 1: that flip is now on the panel, which has had PanelSeq writes (the scanout worker, after copying it) */
+VOID     W64ReplayOnPanel(LONG PanelSeq);
+/* the A2 follow-up: a process is going away (DxgkDdiDestroyProcess): no page of it stays locked by the replay */
+VOID     W64ReplayProcessGone(PEPROCESS Process);
 /* step B0: a job of the loop (W64UMD_ESC_JOB), copied from the sending process in the escape */
 NTSTATUS W64ReplayJob(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULONG64 Name);
 
@@ -107,3 +116,21 @@ typedef VOID (*W64_CLEAN)(PVOID Ctx, PVOID Va, SIZE_T Bytes);
 NTSTATUS W64SurfacePages(PEPROCESS Process, ULONG Km, ULONG Width, ULONG Height, PFN_NUMBER *Pfn, ULONG Most,
                          ULONG *Pages, ULONG *Offset, ULONG *Pitch, LONG *Moves, W64_CLEAN Clean, PVOID Ctx);
 BOOLEAN  W64SurfaceStill(PEPROCESS Process, ULONG Km, LONG Moves);
+
+/* cut 1 (Woa64Wddm.c): a finished replay's target (Width x Height, Pitch bytes a row) put on the panel by the
+   scanout worker, once, only if the panel has had no write since PanelSeq Panel (the frame's own flip is what it
+   still shows). Waits for the worker (about a second at most) */
+#define W64_SHOW_SHOWN          1u      /* on the panel */
+#define W64_SHOW_LATE           2u      /* the panel changed since the frame's flip */
+#define W64_SHOW_HIDDEN         3u      /* the panel is off, or there is no framebuffer */
+#define W64_SHOW_SIZE           4u      /* not the desktop's size, or its area does not fit the panel */
+#define W64_SHOW_TIMEOUT        5u      /* the worker did not take it in time */
+#define W64_SHOW_NO_ADAPTER     6u
+typedef struct _W64_SHOW_RESULT {
+    ULONG   Outcome;                    /* W64_SHOW_* */
+    ULONG   Expect;                     /* SHOWN: the CRC of the panel's lines as written (every Every-th) ... */
+    ULONG   Panel;                      /* ... and as read back from the framebuffer */
+    ULONG   Every;
+    ULONG   WriteUs, ReadUs;
+} W64_SHOW_RESULT;
+VOID W64Show(const UCHAR *Va, ULONG Width, ULONG Height, ULONG Pitch, LONG Panel, ULONG Every, W64_SHOW_RESULT *Out);

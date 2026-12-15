@@ -142,12 +142,50 @@ static __inline void w64rj_tiles_of(ULONG Width, ULONG Height, ULONG *TilesX, UL
     *TilesY = (Height + W64RJ_TILE_SIZE - 1) / W64RJ_TILE_SIZE;
 }
 
-static __inline void w64rj_compare(const W64RJ_HEADER *H, const W64RJ_A1INFO *I, const UCHAR *T1, const UCHAR *T2,
-                                   const UCHAR *Ref, ULONG RefWidth, ULONG RefHeight, ULONG RefPitch,
-                                   W64RJ_COMPARE *C, W64RJ_TILE *Tiles, ULONG *Gpu4, ULONG *Ref4, UCHAR *Mask4)
+/* pixels X0..X1 of one row into N (as w64rj_classify and w64rj_count, pixel by pixel). The common case -- both
+   passes and the reference the same word, not the sentinel -- is counted in bulk: (B0) the comparison pixel by
+   pixel, three times over, was the loop's slowest part (1.8 s a replay) */
+static __inline void w64rj_span(const ULONG *R1, const ULONG *R2, const ULONG *RR, ULONG X0, ULONG X1, ULONG Sentinel,
+                                W64RJ_COUNTS *N)
 {
-    ULONG W = H->TargetWidth, Ht = H->TargetHeight, x, y, i, k, Diff, Alpha, Kind;
-    ULONG W4, H4;
+    ULONG x, Same = 0, Diff, Alpha, Kind, P;
+
+    for (x = X0; x < X1; x++) {
+        P = R1[x];
+        if (P == R2[x] && P != Sentinel && (RR == 0 || P == RR[x])) {
+            Same++;                     /* exact (with a reference), or nothing to count (without) */
+            continue;
+        }
+        Kind = w64rj_classify(P, R2[x], RR != 0 ? &RR[x] : 0, Sentinel, &Diff, &Alpha);
+        w64rj_count(N, Kind, Diff, Alpha);
+    }
+    if (RR != 0) {
+        N->Compared += Same;
+        N->Exact += Same;
+    }
+}
+
+static __inline void w64rj_add(W64RJ_COUNTS *To, const W64RJ_COUNTS *N)
+{
+    To->Compared += N->Compared;
+    To->Exact += N->Exact;
+    To->Near += N->Near;
+    To->Different += N->Different;
+    To->Tainted += N->Tainted;
+    To->Unwritten += N->Unwritten;
+    To->AlphaDiff += N->AlphaDiff;
+    if (N->MaxDiff > To->MaxDiff) {
+        To->MaxDiff = N->MaxDiff;
+    }
+}
+
+/* the counts the verdict needs: the whole picture (the sum of its tiles) and each tile. Tiles: TilesX * TilesY
+   entries (w64rj_tiles_of); their CRCs and the draws' counts are left 0 (w64rj_compare_extras) */
+static __inline void w64rj_compare_counts(const W64RJ_HEADER *H, const UCHAR *T1, const UCHAR *T2, const UCHAR *Ref,
+                                          ULONG RefWidth, ULONG RefHeight, ULONG RefPitch, W64RJ_COMPARE *C,
+                                          W64RJ_TILE *Tiles)
+{
+    ULONG W = H->TargetWidth, Ht = H->TargetHeight, y, i, k, t;
     UCHAR *Z = (UCHAR *)C;
 
     for (i = 0; i < sizeof(*C); i++) {
@@ -167,44 +205,57 @@ static __inline void w64rj_compare(const W64RJ_HEADER *H, const W64RJ_A1INFO *I,
         }
     }
 
-    /* every pixel: the whole picture and its tile */
+    /* every pixel, tile by tile; the whole picture is their sum */
     for (y = 0; y < Ht; y++) {
         const ULONG *R1 = (const ULONG *)(T1 + (ULONG64)y * H->TargetStride);
         const ULONG *R2 = (const ULONG *)(T2 + (ULONG64)y * H->TargetStride);
         const ULONG *RR = Ref != 0 ? (const ULONG *)(Ref + (ULONG64)y * RefPitch) : 0;
         W64RJ_TILE *Row = &Tiles[(y / W64RJ_TILE_SIZE) * C->TilesX];
 
-        for (x = 0; x < W; x++) {
-            Kind = w64rj_classify(R1[x], R2[x], RR != 0 ? &RR[x] : 0, H->Sentinel, &Diff, &Alpha);
-            w64rj_count(&C->All, Kind, Diff, Alpha);
-            w64rj_count(&Row[x / W64RJ_TILE_SIZE].N, Kind, Diff, Alpha);
+        for (t = 0; t < C->TilesX; t++) {
+            ULONG X0 = t * W64RJ_TILE_SIZE, X1 = X0 + W64RJ_TILE_SIZE < W ? X0 + W64RJ_TILE_SIZE : W;
+
+            w64rj_span(R1, R2, RR, X0, X1, H->Sentinel, &Row[t].N);
         }
     }
+    for (i = 0; i < C->TilesX * C->TilesY; i++) {
+        w64rj_add(&C->All, &Tiles[i].N);
+    }
+}
+
+/* what only the files need: each drawn draw's counts (its rectangle: with N full-screen draws, N more passes over
+   the picture), the tiles' CRCs and the 4x reductions (C and Tiles from w64rj_compare_counts; Gpu4, Ref4: (Width /
+   4) * (Height / 4) words, Mask4 as many bytes, each may be NULL) */
+static __inline void w64rj_compare_extras(const W64RJ_HEADER *H, const W64RJ_A1INFO *I, const UCHAR *T1,
+                                          const UCHAR *T2, const UCHAR *Ref, ULONG RefPitch, W64RJ_COMPARE *C,
+                                          W64RJ_TILE *Tiles, ULONG *Gpu4, ULONG *Ref4, UCHAR *Mask4)
+{
+    ULONG W = C->Width, Ht = C->Height, x, y, k, i, Diff, Alpha;
+    ULONG W4, H4;
+
     /* the drawn draws' rectangles */
     for (i = 0; I != 0 && i < I->Draws && i < W64RJ_A1_DRAWS; i++) {
         const W64RJ_A1DRAW *D = &I->Draw[i];
         ULONG X1 = D->X1 < W ? D->X1 : W, Y1 = D->Y1 < Ht ? D->Y1 : Ht;
 
-        if (!(D->Flags & W64RJ_D_DRAWN)) {
+        if (!(D->Flags & W64RJ_D_DRAWN) || D->X0 >= X1) {
             continue;
         }
         for (y = D->Y0; y < Y1; y++) {
-            const ULONG *R1 = (const ULONG *)(T1 + (ULONG64)y * H->TargetStride);
-            const ULONG *R2 = (const ULONG *)(T2 + (ULONG64)y * H->TargetStride);
-            const ULONG *RR = Ref != 0 ? (const ULONG *)(Ref + (ULONG64)y * RefPitch) : 0;
-
-            for (x = D->X0; x < X1; x++) {
-                Kind = w64rj_classify(R1[x], R2[x], RR != 0 ? &RR[x] : 0, H->Sentinel, &Diff, &Alpha);
-                w64rj_count(&C->Draw[i], Kind, Diff, Alpha);
-            }
+            w64rj_span((const ULONG *)(T1 + (ULONG64)y * H->TargetStride),
+                       (const ULONG *)(T2 + (ULONG64)y * H->TargetStride),
+                       Ref != 0 ? (const ULONG *)(Ref + (ULONG64)y * RefPitch) : 0, D->X0, X1, H->Sentinel,
+                       &C->Draw[i]);
         }
     }
+
     /* the tiles' CRCs */
     for (k = 0; k < C->TilesX * C->TilesY; k++) {
         ULONG X0 = (k % C->TilesX) * W64RJ_TILE_SIZE, Y0 = (k / C->TilesX) * W64RJ_TILE_SIZE;
         ULONG Tw = W - X0 < W64RJ_TILE_SIZE ? W - X0 : W64RJ_TILE_SIZE;
         ULONG Th = Ht - Y0 < W64RJ_TILE_SIZE ? Ht - Y0 : W64RJ_TILE_SIZE;
 
+        Tiles[k].Crc1 = Tiles[k].CrcRef = 0;
         for (y = Y0; y < Y0 + Th; y++) {
             Tiles[k].Crc1 = w64rj_crc32(Tiles[k].Crc1, T1 + (ULONG64)y * H->TargetStride + X0 * 4, (ULONG64)Tw * 4);
             if (Ref != 0) {
@@ -248,6 +299,15 @@ static __inline void w64rj_compare(const W64RJ_HEADER *H, const W64RJ_A1INFO *I,
             }
         }
     }
+}
+
+/* both: the counts and what the files need */
+static __inline void w64rj_compare(const W64RJ_HEADER *H, const W64RJ_A1INFO *I, const UCHAR *T1, const UCHAR *T2,
+                                   const UCHAR *Ref, ULONG RefWidth, ULONG RefHeight, ULONG RefPitch,
+                                   W64RJ_COMPARE *C, W64RJ_TILE *Tiles, ULONG *Gpu4, ULONG *Ref4, UCHAR *Mask4)
+{
+    w64rj_compare_counts(H, T1, T2, Ref, RefWidth, RefHeight, RefPitch, C, Tiles);
+    w64rj_compare_extras(H, I, T1, T2, Ref, RefPitch, C, Tiles, Gpu4, Ref4, Mask4);
 }
 
 /* a tile's letter in the summary's map */
@@ -333,6 +393,16 @@ typedef struct W64RJ_LOOP {
     ULONG   OnePass;                    /* replays drawn once (nothing stood in) */
     ULONG   Imported, ImportFailed, ImportMoved;    /* surfaces mapped in place; not (copied instead); moved meanwhile */
     ULONG   Unverified;                 /* one-pass replays with a surface not read (or moved): no verdict counted */
+    /* cut 1 (UmdConfig SHOW): what became of putting each replay on the panel, by the miniport's outcome (1 shown,
+       2 late, 3 hidden, 4 size, 5 timeout, 6 no adapter) and its reasons for not trying (1..5); the shown ones whose
+       panel read back as written; the time to write the panel and to read it back */
+    ULONG   ShowOutcome[8], ShowRefused[8];
+    /* the A2 follow-up: surfaces the marks locked from the UMD's addresses, those they could not (and the first
+       status of such a failure), those sent without an address */
+    ULONG   Pinned, PinFailed, PinNoAddress;
+    LONG    PinStatus;
+    ULONG   ShowMatched;
+    W64RJ_RANGE ShowWriteUs, ShowReadUs;
     ULONG   Stopped;                    /* W64RJ_STOP_*, 0: running */
     LONG    StopStatus, StopJobStatus;
     ULONG   StopFault, StopFrame, StopStage;

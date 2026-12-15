@@ -618,6 +618,9 @@ static ERESOURCE gSysLock;
 static LIST_ENTRY gSysList;
 static BOOLEAN gSysInit;
 
+/* cut 1: the started adapter whose scanout worker puts a replay on the panel (W64Show) */
+static W64_FULL *volatile gShowFull;
+
 /*
  * Counters for tooling, kept live (no HVC needed): magic "W64WDDM1", then Blt, Fill, Flip, Sva, Submit, Complete,
  * Vsync, LastCompleted<<32 | LastSubmitted, carve-out size, last notify fallback count.
@@ -1849,9 +1852,114 @@ static VOID ScanoutFull(W64_FULL *F)
     }
     ScanoutBands(F, Va, &F->Cur.Surf);
     UnmapSeg(&M);
+    if (Reference) {
+        W64ReplayOnPanel(F->Dev->PanelSeq);         /* cut 1: what the panel had once the frame's flip was on it */
+    }
     T1 = KeQueryPerformanceCounter(NULL);
     TRACE_FEW("WFLT", ((ULONG64)F->Cur.Seg << 32) | F->Dev->Visible,
               (ULONG64)(T1.QuadPart - T0.QuadPart) * 1000000ull / (ULONG64)Freq.QuadPart);
+}
+
+/*
+ * Cut 1: a finished replay's target on the panel (W64Show posts it, the scanout worker takes it: one at a time, no
+ * other write to the framebuffer meanwhile). The worker writes it only while the panel has had no write since the
+ * replayed frame's flip was copied to it (PanelSeq): the target then stands in for exactly that flip. Any later
+ * flip, blt or repaint copies the primary again, as always. The CRC of the panel's lines as written is worked out
+ * from the target; read back from the framebuffer, it must be the same.
+ */
+#define SHOW_IDLE       0
+#define SHOW_POSTED     1
+#define SHOW_BUSY       2
+#define SHOW_DONE       3
+
+static struct {
+    volatile LONG       State;
+    const UCHAR        *Va;
+    ULONG               Width, Height, Pitch, Every;
+    LONG                Panel;
+    W64_SHOW_RESULT     Out;
+    KEVENT              Done;
+    volatile LONG       Init;
+} gShow;
+
+static VOID ShowNow(W64_FULL *F)
+{
+    PWOA64_DISPLAY Dev = F->Dev;
+    W64_SHOW_RESULT *O = &gShow.Out;
+    LARGE_INTEGER Freq, T0, T1, T2;
+
+    RtlZeroMemory(O, sizeof(*O));
+    O->Every = gShow.Every;
+    if (!Dev->Visible || Dev->Fb == NULL) {
+        O->Outcome = W64_SHOW_HIDDEN;
+    } else if (gShow.Width != Dev->DeskWidth || gShow.Height != Dev->DeskHeight || gShow.Pitch < gShow.Width * 4) {
+        O->Outcome = W64_SHOW_SIZE;
+    } else if (Dev->PanelSeq != gShow.Panel) {
+        O->Outcome = W64_SHOW_LATE;
+    } else {
+        T0 = KeQueryPerformanceCounter(&Freq);
+        if (!Woa64FbShow(Dev, gShow.Va, (LONG)gShow.Pitch, gShow.Every, &O->Expect)) {
+            O->Outcome = W64_SHOW_SIZE;
+            return;
+        }
+        T1 = KeQueryPerformanceCounter(NULL);
+        O->Panel = Woa64FbCrc(Dev, gShow.Every);
+        T2 = KeQueryPerformanceCounter(NULL);
+        O->WriteUs = (ULONG)((ULONG64)(T1.QuadPart - T0.QuadPart) * 1000000ull / (ULONG64)Freq.QuadPart);
+        O->ReadUs = (ULONG)((ULONG64)(T2.QuadPart - T1.QuadPart) * 1000000ull / (ULONG64)Freq.QuadPart);
+        O->Outcome = W64_SHOW_SHOWN;
+    }
+}
+
+/* the worker (any of its calls of ProcessScanout): a posted show, now */
+static VOID ShowTake(W64_FULL *F)
+{
+    if (gShow.State == SHOW_POSTED && InterlockedCompareExchange(&gShow.State, SHOW_BUSY, SHOW_POSTED) == SHOW_POSTED) {
+        KeMemoryBarrier();
+        ShowNow(F);
+        KeMemoryBarrier();
+        InterlockedExchange(&gShow.State, SHOW_DONE);
+        KeSetEvent(&gShow.Done, 0, FALSE);
+    }
+}
+
+/* the replay's loop thread (PASSIVE_LEVEL): Va stays readable until this returns */
+VOID W64Show(const UCHAR *Va, ULONG Width, ULONG Height, ULONG Pitch, LONG Panel, ULONG Every, W64_SHOW_RESULT *Out)
+{
+    W64_FULL *F = gShowFull;
+    LARGE_INTEGER T;
+
+    RtlZeroMemory(Out, sizeof(*Out));
+    Out->Every = Every;
+    if (InterlockedCompareExchange(&gShow.Init, 1, 0) == 0) {
+        KeInitializeEvent(&gShow.Done, NotificationEvent, FALSE);
+        InterlockedExchange(&gShow.Init, 2);
+    }
+    if (F == NULL || gShow.Init != 2 || gShow.State != SHOW_IDLE) {
+        Out->Outcome = F == NULL ? W64_SHOW_NO_ADAPTER : W64_SHOW_TIMEOUT;
+        return;
+    }
+    gShow.Va = Va;
+    gShow.Width = Width;
+    gShow.Height = Height;
+    gShow.Pitch = Pitch;
+    gShow.Every = Every;
+    gShow.Panel = Panel;
+    KeClearEvent(&gShow.Done);
+    KeMemoryBarrier();
+    InterlockedExchange(&gShow.State, SHOW_POSTED);
+    KeSetEvent(&F->WorkEvent, 0, FALSE);
+    T.QuadPart = -10000ll * 1000;
+    if (KeWaitForSingleObject(&gShow.Done, Executive, KernelMode, FALSE, &T) != STATUS_SUCCESS) {
+        if (InterlockedCompareExchange(&gShow.State, SHOW_IDLE, SHOW_POSTED) == SHOW_POSTED) {
+            Out->Outcome = W64_SHOW_TIMEOUT;        /* (not taken: the worker never sees it) */
+            return;
+        }
+        (VOID)KeWaitForSingleObject(&gShow.Done, Executive, KernelMode, FALSE, NULL);  /* (taken: let it finish) */
+    }
+    KeMemoryBarrier();
+    *Out = gShow.Out;
+    InterlockedExchange(&gShow.State, SHOW_IDLE);
 }
 
 /* a new primary from SetVidPnSourceAddress, or a repaint request: copy it, then let the vsync report it */
@@ -1884,6 +1992,7 @@ static VOID ProcessScanout(W64_FULL *F)
     } else if (InterlockedExchange(&F->Repaint, 0) != 0 && F->Cur.Seg != 0) {
         ScanoutFull(F);
     }
+    ShowTake(F);                    /* cut 1: after any flip or repaint (which make it late) */
 }
 
 /* ---------------------------------------------------------------------------------------------------------------- */
@@ -2568,6 +2677,7 @@ NTSTATUS Woa64FullStart(PWOA64_DISPLAY Dev, PDXGK_START_INFO StartInfo)
         }
     }
     InterlockedExchange(&F->Started, 1);
+    InterlockedExchangePointer((PVOID volatile *)&gShowFull, F);
     return STATUS_SUCCESS;
 }
 
@@ -2580,6 +2690,7 @@ VOID Woa64FullStop(PWOA64_DISPLAY Dev)
         return;
     }
     TRACE("FSTP", F->LastSubmitted, F->LastCompleted);
+    (VOID)InterlockedCompareExchangePointer((PVOID volatile *)&gShowFull, NULL, F);
     InterlockedExchange(&F->Started, 0);
     InterlockedExchange(&F->VsyncOn, 0);
     if (F->Timer != NULL) {
@@ -4843,6 +4954,9 @@ static NTSTATUS APIENTRY W64DestroyProcess(IN_CONST_HANDLE hAdapter, IN_CONST_HA
 {
     UNREFERENCED_PARAMETER(hAdapter);
     UNREFERENCED_PARAMETER(hKmdProcess);
+    /* the replay's locks on the process's pages, if it is the one that marked (compared only; a call from another
+       process's thread does nothing) */
+    W64ReplayProcessGone(PsGetCurrentProcess());
     return STATUS_SUCCESS;
 }
 
