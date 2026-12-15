@@ -1,7 +1,8 @@
 #!/bin/bash
 # Woa64Arm32: ARM32 programs on akita (Tensor G3 has no AArch32): a software CPU backend for WoW64 and the 32-bit
 # pieces the image lacks. Run in WSL (clang/lld/llvm-dlltool 19):
-#   bash build.sh OUT [FORWARDERS64]   wowarmsw.dll (ARM64), forwarders/*.dll and a32hello.exe (ARM32) into OUT
+#   bash build.sh OUT [FORWARDERS64]   wowarmsw.dll (ARM64), forwarders/*.dll, a32hello.exe and a32bench.exe (ARM32)
+#                                      into OUT
 #   bash build.sh test [NTDLL32]       host tests of the interpreter (x86-64), optionally against a 32-bit ntdll: the
 #                                      plain interpreter (built with ARM32_NO_BLOCKS) and the predecoded block cache
 # ARM32_NO_BLOCKS=1 bash build.sh OUT: a backend without the block cache (the plain interpreter only)
@@ -67,4 +68,8 @@ clang $F32 -c "$ROOT/guest/a32hello.c" -o "$B/a32hello.obj"
 clang $F32 -c "$ROOT/guest/rtdiv.c" -o "$B/rtdiv.obj"
 lld-link /nodefaultlib /machine:arm /subsystem:windows /entry:a32_main /dynamicbase /out:"$OUT/a32hello.exe" \
     "$B/a32hello.obj" "$B/rtdiv.obj" "$B/ntdll32.lib"
+# a32bench.exe: speed measurement, pushed by hand (not in the package)
+clang $F32 -c "$ROOT/guest/a32bench.c" -o "$B/a32bench.obj"
+lld-link /nodefaultlib /machine:arm /subsystem:windows /entry:a32_main /dynamicbase /out:"$OUT/a32bench.exe" \
+    "$B/a32bench.obj" "$B/rtdiv.obj" "$B/ntdll32.lib"
 ls -la "$OUT" "$OUT/forwarders"

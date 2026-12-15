@@ -66,6 +66,14 @@ __declspec(dllimport) NTSTATUS NtDelayExecution(BOOLEAN Alertable, long long *In
 __declspec(dllimport) NTSTATUS NtAllocateVirtualMemory(HANDLE, void **Base, ULONG64 ZeroBits, SIZE_T *Size, ULONG Type, ULONG Protect);
 __declspec(dllimport) NTSTATUS NtFreeVirtualMemory(HANDLE, void **Base, SIZE_T *Size, ULONG Type);
 __declspec(dllimport) NTSTATUS NtQueryVirtualMemory(HANDLE, void *Base, ULONG Class, void *Info, SIZE_T Len, SIZE_T *Ret);
+__declspec(dllimport) NTSTATUS NtOpenKey(HANDLE *, ULONG Access, void *ObjectAttributes);
+__declspec(dllimport) NTSTATUS NtQueryValueKey(HANDLE, void *Name, ULONG Class, void *Info, ULONG Len, ULONG *Ret);
+__declspec(dllimport) NTSTATUS NtCreateFile(HANDLE *, ULONG Access, void *ObjectAttributes, void *Iosb, void *AllocSize,
+                                            ULONG Attributes, ULONG Share, ULONG Disposition, ULONG Options, void *Ea,
+                                            ULONG EaLength);
+__declspec(dllimport) NTSTATUS NtWriteFile(HANDLE, HANDLE Event, void *Apc, void *ApcContext, void *Iosb, void *Buffer,
+                                           ULONG Length, void *Offset, ULONG *Key);
+__declspec(dllimport) NTSTATUS NtClose(HANDLE);
 /* wow64 */
 __declspec(dllimport) NTSTATUS Wow64SystemServiceEx(ULONG Service, ULONG *Args);
 __declspec(dllimport) void Wow64PassExceptionToGuest(EXCEPTION_POINTERS *);
@@ -148,6 +156,118 @@ static struct arm32_cache *thread_cache(void)
     return *slot;
 }
 
+/* ---- settings and statistics ----
+ * HKLM\SOFTWARE\AkiWP\Woa64Arm32 (optional, read once per process at start):
+ *   Blocks REG_DWORD 0: no block cache in programs started from now on (the plain interpreter; for A/B timing)
+ *   Stats  REG_DWORD 1: each program leaves C:\Data\a32stats-<exe>-<pid>.txt when it ends itself (BTCpuProcessTerm) */
+typedef struct { unsigned short Length, MaximumLength; WCHAR *Buffer; } UNICODE_STRING;
+typedef struct { ULONG Length; HANDLE RootDirectory; UNICODE_STRING *ObjectName; ULONG Attributes;
+                 void *SecurityDescriptor, *SecurityQualityOfService; } OBJECT_ATTRIBUTES;
+typedef struct { union { NTSTATUS Status; void *Pointer; }; ULONG64 Information; } IO_STATUS_BLOCK;
+
+static int opt_noblocks, opt_stats;
+static WCHAR exe_name[48];
+static ULONG64 n_flush[4], n_unload, n_threadterm;
+
+static unsigned wlen(const WCHAR *s) { unsigned n = 0; while (s[n]) n++; return n; }
+
+static void ustr(UNICODE_STRING *u, WCHAR *s)
+{
+    u->Length = (unsigned short)(wlen(s) * 2);
+    u->MaximumLength = u->Length + 2;
+    u->Buffer = s;
+}
+
+static int reg_dword(HANDLE key, WCHAR *name, ULONG *val)
+{
+    UNICODE_STRING u;
+    struct { ULONG TitleIndex, Type, DataLength; ULONG Data[4]; } kv;     /* KEY_VALUE_PARTIAL_INFORMATION */
+    ULONG got;
+    ustr(&u, name);
+    if (NtQueryValueKey(key, &u, 2 /* KeyValuePartialInformation */, &kv, sizeof kv, &got) < 0 || kv.Type != 4 ||
+        kv.DataLength != 4)
+        return 0;
+    *val = kv.Data[0];
+    return 1;
+}
+
+static void read_settings(const WCHAR *image)
+{
+    /* the program's file name, for the statistics file's name */
+    unsigned n = 0, i = 0;
+    if (image) {
+        for (const WCHAR *q = image; *q; q++) if (*q == '\\' || *q == '/') image = q + 1;
+        for (; image[i] && n < sizeof exe_name / 2 - 1; i++)
+            exe_name[n++] = image[i];
+    }
+    exe_name[n] = 0;
+    WCHAR path[] = L"\\Registry\\Machine\\SOFTWARE\\AkiWP\\Woa64Arm32";
+    UNICODE_STRING u;
+    ustr(&u, path);
+    OBJECT_ATTRIBUTES oa = { sizeof oa, 0, &u, 0x40 /* OBJ_CASE_INSENSITIVE */, 0, 0 };
+    HANDLE key;
+    if (NtOpenKey(&key, 1 /* KEY_QUERY_VALUE */, &oa) < 0) return;
+    ULONG v;
+    WCHAR blocks[] = L"Blocks", stats[] = L"Stats";
+    if (reg_dword(key, blocks, &v) && v == 0) opt_noblocks = 1;
+    if (reg_dword(key, stats, &v) && v != 0) opt_stats = 1;
+    NtClose(key);
+}
+
+static char *put_s(char *p, const char *s) { while (*s) *p++ = *s++; return p; }
+static char *put_u(char *p, ULONG64 v)
+{
+    char d[24]; int n = 0;
+    do { d[n++] = (char)('0' + v % 10); v /= 10; } while (v);
+    while (n) *p++ = d[--n];
+    return p;
+}
+static char *put_kv(char *p, const char *k, ULONG64 v) { p = put_s(p, k); p = put_u(p, v); return put_s(p, "\r\n"); }
+
+static void write_stats(void)
+{
+    struct arm32_blocks_stats st;
+    arm32_blocks_stats(&st);
+    ULONG64 pid = *(ULONG64 *)(teb64() + 0x40);     /* TEB.ClientId.UniqueProcess */
+    char text[1024], *t = text;
+    t = put_s(t, "wowarmsw statistics at process end: ");
+    for (unsigned i = 0; exe_name[i]; i++) *t++ = exe_name[i] < 128 ? (char)exe_name[i] : '?';
+    t = put_s(t, "\r\n");
+    t = put_kv(t, "pid                 ", pid);
+    t = put_kv(t, "block cache         ", !opt_noblocks && st.caches);
+    t = put_kv(t, "thread caches made  ", st.caches);
+    t = put_kv(t, "thread caches freed ", st.freed);
+    t = put_kv(t, "blocks decoded      ", st.builds);
+    t = put_kv(t, "insns decoded       ", st.insns);
+    t = put_kv(t, "cache resets (full) ", st.resets);
+    t = put_kv(t, "block bytes now     ", st.bytes);
+    t = put_kv(t, "block bytes peak    ", st.peak_bytes);
+    t = put_kv(t, "invalidate calls    ", st.inval_calls);
+    t = put_kv(t, "invalidated pages   ", st.inval_pages);
+    t = put_kv(t, "flush: icache       ", n_flush[0]);
+    t = put_kv(t, "flush: free         ", n_flush[1]);
+    t = put_kv(t, "flush: alloc        ", n_flush[2]);
+    t = put_kv(t, "flush: protect      ", n_flush[3]);
+    t = put_kv(t, "dll unloads         ", n_unload);
+    t = put_kv(t, "thread ends         ", n_threadterm);
+
+    WCHAR name[128] = L"\\??\\C:\\Data\\a32stats-", *w = name + wlen(name);
+    for (unsigned i = 0; exe_name[i] && w < name + 96; i++) *w++ = exe_name[i];
+    *w++ = '-';
+    { char d[24], *e = put_u(d, pid); for (char *q = d; q < e; q++) *w++ = (WCHAR)*q; }
+    *w++ = '.'; *w++ = 't'; *w++ = 'x'; *w++ = 't'; *w = 0;
+    UNICODE_STRING u;
+    ustr(&u, name);
+    OBJECT_ATTRIBUTES oa = { sizeof oa, 0, &u, 0x40, 0, 0 };
+    IO_STATUS_BLOCK io;
+    HANDLE h;
+    if (NtCreateFile(&h, 0x120116 | 0x100000 /* FILE_GENERIC_WRITE | SYNCHRONIZE */, &oa, &io, 0, 0x80, 0,
+                     5 /* FILE_OVERWRITE_IF */, 0x20 | 0x40 /* SYNCHRONOUS_IO_NONALERT, NON_DIRECTORY_FILE */, 0, 0) < 0)
+        return;
+    NtWriteFile(h, 0, 0, 0, &io, text, (ULONG)(t - text), 0, 0);
+    NtClose(h);
+}
+
 /* ---- exports ---- */
 
 NTSTATUS BTCpuProcessInit(const WCHAR *ImageName, SIZE_T *CpuReservedSize)
@@ -175,10 +295,19 @@ NTSTATUS BTCpuProcessInit(const WCHAR *ImageName, SIZE_T *CpuReservedSize)
     /* per thread: flags (ULONG at 0) and the block cache (pointer at 8); wow64 zeroes it. The rest of the interpreter
      * state lives in BTCpuSimulate. */
     *CpuReservedSize = 16;
+    read_settings(ImageName);
     arm32_host_alloc = host_alloc;
     arm32_host_free = host_free;
-    arm32_blocks_init();        /* if it fails, every thread runs the plain interpreter */
+    if (!opt_noblocks)
+        arm32_blocks_init();    /* if it fails, every thread runs the plain interpreter */
     return STATUS_SUCCESS;
+}
+
+/* wow64's NtTerminateProcess thunk: with 0 first (the other threads are about to go), then, when the process ends
+ * itself, with its handle before the call. Only the statistics need it. */
+void BTCpuProcessTerm(HANDLE Process)
+{
+    if (opt_stats && Process) write_stats();
 }
 
 /* wow64's NtTerminateThread thunk calls this first. For this thread the cache goes now (nothing runs from it: we are in
@@ -189,6 +318,7 @@ void BTCpuThreadTerm(HANDLE Thread, NTSTATUS ExitStatus)
 {
     (void)ExitStatus;
     if (Thread != (HANDLE)(long long)-2 && Thread != 0) return;
+    __atomic_fetch_add(&n_threadterm, 1, __ATOMIC_RELAXED);
     ULONG *reserved;
     cpu_area(&reserved);
     struct arm32_cache **slot = (struct arm32_cache **)((unsigned char *)reserved + 8);
@@ -238,7 +368,8 @@ NTSTATUS BTCpuSuspendLocalThread(HANDLE Thread, void *Context, void *CpuPrivate,
 NTSTATUS BTCpuFlushInstructionCache(HANDLE Process, void *Base, ULONG Length, ULONG Reason)
 {
     ULONG64 b = (ULONG64)Base;
-    (void)Process; (void)Reason;
+    (void)Process;
+    __atomic_fetch_add(&n_flush[Reason & 3], 1, __ATOMIC_RELAXED);
     if (!b && !Length) arm32_invalidate_all();
     else if (b < 0x100000000ull) arm32_invalidate((uint32_t)b, (uint32_t)(Length < 0x100000000ull - b ? Length : 0x100000000ull - b));
     return STATUS_SUCCESS;
@@ -252,6 +383,7 @@ void BTCpuNotifyDllUnload(void *Base)
              ULONG State, Protect, Type, pad; } mbi;
     ULONG64 a = (ULONG64)Base, end = a;
     SIZE_T got;
+    __atomic_fetch_add(&n_unload, 1, __ATOMIC_RELAXED);
     if (a >= 0x100000000ull) return;
     while (end < 0x100000000ull &&
            NtQueryVirtualMemory((HANDLE)(long long)-1, (void *)end, 0 /* MemoryBasicInformation */, &mbi, sizeof mbi, &got) >= 0 &&

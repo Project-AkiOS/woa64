@@ -16,3 +16,8 @@ EXPORTS
   NtAllocateVirtualMemory
   NtFreeVirtualMemory
   NtQueryVirtualMemory
+  NtOpenKey
+  NtQueryValueKey
+  NtCreateFile
+  NtWriteFile
+  NtClose

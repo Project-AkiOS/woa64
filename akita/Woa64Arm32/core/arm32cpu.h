@@ -114,6 +114,14 @@ void arm32_cache_free(struct arm32_cache *cache);
 void arm32_invalidate(uint32_t addr, uint32_t len);
 void arm32_invalidate_all(void);
 void arm32_cache_stats(struct arm32_cache *cache, uint64_t *builds, uint64_t *resets, uint32_t *bytes);
+/* process-wide totals since arm32_blocks_init (all uint64_t; the plain build reports zeros) */
+struct arm32_blocks_stats {
+    uint64_t caches, freed;             /* thread caches made / freed */
+    uint64_t builds, insns, resets;     /* blocks decoded, instructions in them, caches started over when full */
+    uint64_t bytes, peak_bytes;         /* block memory held now / at most (thread cache headers not counted) */
+    uint64_t inval_calls, inval_pages;  /* arm32_invalidate calls, pages whose blocks they dropped */
+};
+void arm32_blocks_stats(struct arm32_blocks_stats *st);
 
 /* Execute exactly one instruction (ARM32_EV_NONE if it retired normally). Callers of arm32_step bracket it with
  * arm32_fp_enter / arm32_fp_leave (arm32_run does): the host FPU runs in the guest's FPSCR mode in between, and its

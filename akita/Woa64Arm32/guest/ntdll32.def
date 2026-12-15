@@ -20,3 +20,5 @@ EXPORTS
   NtSetContextThread
   NtTerminateThread
   NtDelayExecution
+  RtlQueryPerformanceFrequency
+  NtGetCurrentProcessorNumber

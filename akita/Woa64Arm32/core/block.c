@@ -39,6 +39,7 @@ void arm32_cache_stats(struct arm32_cache *k, uint64_t *builds, uint64_t *resets
 {
     (void)k; *builds = *resets = 0; *bytes = 0;
 }
+void arm32_blocks_stats(struct arm32_blocks_stats *st) { __builtin_memset(st, 0, sizeof *st); }
 arm32_event arm32_run_blocks(arm32_cpu *cpu, uint64_t max_insns) { (void)cpu; (void)max_insns; return ARM32_EV_LIMIT; }
 #else
 
@@ -91,6 +92,8 @@ struct arm32_cache {
 
 static uint32_t *pgen;      /* NPAGES generations */
 static uint64_t *cmap;      /* NPAGES bits: the page had a block */
+static struct arm32_blocks_stats gst;  /* process-wide counters (relaxed atomics: none is on a per-instruction path) */
+#define GST_ADD(f, v) __atomic_fetch_add(&gst.f, (v), __ATOMIC_RELAXED)
 
 #define HASH(key) (((uint32_t)(key) * 0x9e3779b1u) >> (32 - TBITS))
 #define RG(n) (c->R[(n)])
@@ -929,6 +932,7 @@ static void cache_reset(struct arm32_cache *k)
     k->cur = 0;
     k->used = 0;
     k->resets++;
+    GST_ADD(resets, 1);
 }
 
 /* room for one more block of the largest size in the arena, starting over when the cap is reached */
@@ -940,6 +944,8 @@ static blk *arena_room(struct arm32_cache *k, arm32_cpu *cpu)
     if (k->nchunk < NCHUNKS) {
         uint8_t *m = arm32_host_alloc ? arm32_host_alloc(CHUNK) : 0;
         if (m) {
+            uint64_t now = GST_ADD(bytes, CHUNK) + CHUNK, peak = __atomic_load_n(&gst.peak_bytes, __ATOMIC_RELAXED);
+            while (now > peak && !__atomic_compare_exchange_n(&gst.peak_bytes, &peak, now, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) ;
             k->chunk[k->nchunk] = m;
             k->cur = k->nchunk++;
             k->used = 0;
@@ -989,6 +995,8 @@ arm32_event arm32_run_blocks(arm32_cpu *cpu, uint64_t max_insns)
                     b->hnext = k->tab[HASH(key)];
                     k->tab[HASH(key)] = b;
                     k->builds++;
+                    GST_ADD(builds, 1);
+                    GST_ADD(insns, b->n);
                 }
             }
         }
@@ -1031,13 +1039,17 @@ int arm32_blocks_init(void)
 struct arm32_cache *arm32_cache_new(void)
 {
     if (!pgen || !arm32_host_alloc) return 0;
-    return arm32_host_alloc(sizeof(struct arm32_cache));
+    struct arm32_cache *k = arm32_host_alloc(sizeof(struct arm32_cache));
+    if (k) GST_ADD(caches, 1);
+    return k;
 }
 
 void arm32_cache_free(struct arm32_cache *k)
 {
     if (!k || !arm32_host_free) return;
     for (unsigned i = 0; i < k->nchunk; i++) arm32_host_free(k->chunk[i], CHUNK);
+    GST_ADD(bytes, -(uint64_t)k->nchunk * CHUNK);
+    GST_ADD(freed, 1);
     arm32_host_free(k, sizeof *k);
 }
 
@@ -1049,6 +1061,7 @@ void arm32_cache_free(struct arm32_cache *k)
 void arm32_invalidate(uint32_t addr, uint32_t len)
 {
     if (!pgen || !len) return;
+    GST_ADD(inval_calls, 1);
     uint32_t first = addr >> 12;
     uint64_t last = ((uint64_t)addr + len - 1) >> 12;
     if (last >= NPAGES) last = NPAGES - 1;
@@ -1056,7 +1069,7 @@ void arm32_invalidate(uint32_t addr, uint32_t len)
     for (uint64_t pg = first; pg <= last; ) {
         uint64_t w = __atomic_load_n(&cmap[pg >> 6], __ATOMIC_SEQ_CST) >> (pg & 63);
         if (!w) { pg = (pg | 63) + 1; continue; }
-        if (w & 1) __atomic_fetch_add(&pgen[pg], 1, __ATOMIC_SEQ_CST);
+        if (w & 1) { __atomic_fetch_add(&pgen[pg], 1, __ATOMIC_SEQ_CST); GST_ADD(inval_pages, 1); }
         pg++;
     }
 }
@@ -1068,5 +1081,11 @@ void arm32_cache_stats(struct arm32_cache *k, uint64_t *builds, uint64_t *resets
     *builds = k ? k->builds : 0;
     *resets = k ? k->resets : 0;
     *bytes = k ? k->nchunk * CHUNK + (uint32_t)sizeof *k : 0;
+}
+
+void arm32_blocks_stats(struct arm32_blocks_stats *st)
+{
+    uint64_t *d = (uint64_t *)st, *g = (uint64_t *)&gst;
+    for (unsigned i = 0; i < sizeof *st / 8; i++) d[i] = __atomic_load_n(&g[i], __ATOMIC_RELAXED);
 }
 #endif
