@@ -637,8 +637,39 @@ static ULONG Info(const REPORT *r, ULONG Id)
     return o != NULL ? o->Info : 0;
 }
 
+/* A2: the surfaces of other processes as the miniport would read them (a pixel of handle Km), or not (gSurfFail) */
+static int gSurfFail;
+static ULONG gSurfReads;
+
+static ULONG SurfPixel(ULONG Km, ULONG x, ULONG y)
+{
+    return 0xFF000000u | ((x * 3 + Km) & 0xFF) << 16 | ((y * 5) & 0xFF) << 8 | ((x ^ y) & 0xFF);
+}
+
+static int SurfRead(void *Ctx, ULONG Km, UCHAR *Dst, ULONG Pitch, ULONG W, ULONG H)
+{
+    ULONG x, y;
+
+    (void)Ctx;
+    if (gSurfFail) {
+        return 0;
+    }
+    for (y = 0; y < H; y++) {
+        for (x = 0; x < W; x++) {
+            ((ULONG *)(Dst + (size_t)y * Pitch))[x] = SurfPixel(Km, x, y);
+        }
+    }
+    gSurfReads++;
+    return 1;
+}
+
+#define SURF_KM(Id)     (0x40000000u | (Id))
+#define SURF_W          1440u
+#define SURF_H          3200u
+
 /* the snapshot of resource Id (one per resource: the r152 frame writes none between its draws); Content: made-up
-   bytes for what the UMD would shadow (buffers, textures of a known size and format) */
+   bytes for what the UMD would shadow (buffers, textures of a known size and format); 2: opened resources too, as
+   surfaces the miniport reads (step A2) */
 static ULONG SnapOfRes(W64U_CAPTURE *c, const REPORT *r, ULONG Id, ULONG ViewFormat, int Content, ULONG Stride,
                        ULONG Verts)
 {
@@ -653,6 +684,12 @@ static ULONG SnapOfRes(W64U_CAPTURE *c, const REPORT *r, ULONG Id, ULONG ViewFor
     }
     if (c->Snaps == W64C_SNAPS) {
         return W64C_NONE;
+    }
+    if (Content == 2 && o != NULL && o->Kind == 1 && o->Dim == 0xFF) {
+        s = NewSnap(c, Id, W64C_S_UNKNOWN, 0xFF, (USHORT)ViewFormat, SURF_W, SURF_H, 0, 0);
+        s->Status = W64C_S_SURFACE;
+        s->Km = SURF_KM(Id);
+        return c->Snaps - 1;
     }
     if (o == NULL || o->Kind != 1 || (o->Dim != 1 && o->Dim != 3) ||
         (o->Dim == 3 && (o->W == 0 || w64c_format_bytes(o->Format) == 0))) {
@@ -819,7 +856,7 @@ static int Load(const UCHAR *Job, ULONG Bytes, LOADED *L)
     }
     L->HeapVa = At;
     L->ChunkVa = At + 0x200000;
-    w64rj_load(&L->V, L->Cpu, L->Va, L->HeapVa, L->ChunkVa);
+    w64rj_load_ex(&L->V, L->Cpu, L->Va, L->HeapVa, L->ChunkVa, SurfRead, NULL, NULL);
     return 0;
 }
 
@@ -849,7 +886,7 @@ static const UCHAR *At(const LOADED *L, ULONG64 Va, ULONG64 Bytes, ULONG *Buf)
 }
 
 typedef struct WALK {
-    ULONG Idvs, Fragments, Checked, AttrBytes, UboBytes, IbBytes, TexRows, PatternTex, Zeroed;
+    ULONG Idvs, Fragments, Checked, AttrBytes, UboBytes, IbBytes, TexRows, PatternTex, SurfTex, Zeroed;
 } WALK;
 
 static ULONG64 Reg64(const ULONG *R, ULONG r)
@@ -1021,7 +1058,20 @@ static void CheckDraw(const W64U_CAPTURE *Cap, const W64RJ_A1INFO *Info, const L
                 continue;
             }
             pan_unpack((const struct mali_generic_plane_packed *)Pl, GENERIC_PLANE, v);
-            if (s != NULL && s->Data != NULL) {
+            if (s != NULL && s->Status == W64C_S_SURFACE) {
+                /* the miniport's copy of the surface (or the pass's pattern where it could not read it) */
+                ULONG x = 300 % s->W, yy = 300 / s->W + 7, Want = gSurfFail ?
+                          w64rj_pattern(x, yy, s->W, s->H, Pass ? W64RJ_A1_SEED2 : W64RJ_A1_SEED1) :
+                          SurfPixel(s->Km, x, yy);
+                Px = At(L, v.pointer + (ULONG64)yy * v.row_stride, 4 * s->W, NULL);
+                CHECK(u.width == s->W && u.height == s->H && v.row_stride >= s->W * 4 && v.row_stride % 64 == 0 &&
+                      u.format == w64u_a1_texture_format(d->Srv[1][k].Format, &Bytes) && Px != NULL &&
+                      ((const ULONG *)Px)[x] == Want, "draw %u: surface texture %u (pass %u): %ux%u, %08x want %08x",
+                      Di, k, Pass, (unsigned)u.width, (unsigned)u.height, Px ? ((const ULONG *)Px)[x] : 0, Want);
+                CHECK((e->Flags & W64RJ_D_SURFACE) && !(e->Flags & W64RJ_D_PATTERN), "draw %u: surface flags %x", Di,
+                      e->Flags);
+                w->SurfTex++;
+            } else if (s != NULL && s->Data != NULL) {
                 CHECK(u.width == s->W && u.height == s->H && u.format == w64u_a1_texture_format(d->Srv[1][k].Format,
                       &Bytes) && v.row_stride % 64 == 0 && v.pointer % 256 == 0, "draw %u: texture %u", Di, k);
                 for (y = 0; y < s->H; y++) {
@@ -1179,8 +1229,8 @@ static ULONG RunCapture(const char *Name, const W64U_CAPTURE *Cap, W64RJ_A1INFO 
         printf(" %x/%u", Info->Draw[i].Flags & 0xff, W64RJ_D_WHY(Info->Draw[i].Flags));
     }
     printf(");\n  walked: %u draws checked, %u attribute bytes, %u constant bytes, %u index bytes, %u texture rows "
-           "matched, %u pattern textures, %u unknown vertex streams\n", w.Checked, w.AttrBytes, w.UboBytes, w.IbBytes,
-           w.TexRows, w.PatternTex, w.Zeroed);
+           "matched, %u pattern textures, %u surface textures, %u unknown vertex streams\n", w.Checked, w.AttrBytes,
+           w.UboBytes, w.IbBytes, w.TexRows, w.PatternTex, w.SurfTex, w.Zeroed);
     /* the checker refuses a second INFO, an INFO in another buffer */
     {
         UCHAR *Copy = (UCHAR *)malloc(Bytes);
@@ -1600,6 +1650,88 @@ int main(int argc, char **argv)
         }
     }
     FreeCapture(c);
+
+    /* A2: the opened surface read by the miniport, then not readable (each pass's pattern) */
+    c = CaptureOfReport(&r, 2, &Found, &Unique);
+    gSurfReads = 0;
+    Why = RunCapture("r152 with the surface", c, &Info, &Bytes);
+    if (Why == 0) {
+        CHECK(Info.Drawn == r.Frame->Draws && Info.Surfaces == 1 && gSurfReads == 2, "surface: %u drawn, %u surfaces, "
+              "%u reads", Info.Drawn, Info.Surfaces, gSurfReads);
+        CHECK(Info.Draw[0].Flags == (W64RJ_D_DRAWN | W64RJ_D_SURFACE), "r152 draw 0 with the surface: %x",
+              Info.Draw[0].Flags);
+        for (i = 1; i < Info.Draws; i++) {
+            CHECK(Info.Draw[i].Flags == W64RJ_D_DRAWN, "r152 draw %u: %x", i, Info.Draw[i].Flags);
+        }
+        /* the checker refuses a surface record of rows shorter than its width */
+        {
+            static UCHAR Job[W64U_REPLAY_BUF];
+            ULONG W2, n = w64u_replay_a1(c, Job, sizeof(Job), &W2), Found2 = 0;
+            W64RJ_VIEW V;
+            CHECK(n != 0 && w64rj_check(Job, n, &V) == 0, "surface job");
+            if (n != 0 && w64rj_check(Job, n, &V) == 0) {
+                const UCHAR *p = V.Rec;
+                for (i = 0; i < V.H->Records; i++) {
+                    W64RJ_RECORD *Rr = (W64RJ_RECORD *)p;
+                    if (Rr->Type == W64RJ_R_SURFACE) {
+                        Found2++;
+                        CHECK(Rr->A == SURF_KM(Rr->A & 0xFFFF) && Rr->B == SURF_W && Rr->C == SURF_H &&
+                              Rr->D >= SURF_W * 4 && (Rr->E == W64RJ_A1_SEED1 || Rr->E == W64RJ_A1_SEED2),
+                              "surface record %u", i);
+                        Rr->D = Rr->B * 4 - 4;
+                        ((W64RJ_HEADER *)Job)->Crc32 = w64rj_crc32(0, Job + sizeof(W64RJ_HEADER),
+                                                                   n - sizeof(W64RJ_HEADER));
+                        CHECK(w64rj_check(Job, n, &V) == W64RJ_E_RECORD, "a short surface row accepted");
+                        break;
+                    }
+                    p += sizeof(*Rr) + (Rr->Type == W64RJ_R_DATA || Rr->Type == W64RJ_R_INFO ? ((Rr->Bytes + 7) & ~7u)
+                                                                                              : 0);
+                }
+                CHECK(Found2 == 1, "no surface record");
+            }
+        }
+    }
+    gSurfFail = 1;
+    Why = RunCapture("r152, the surface not readable", c, &Info, &Bytes);
+    gSurfFail = 0;
+    CHECK(Why == 0 && Info.Draw[0].Flags == (W64RJ_D_DRAWN | W64RJ_D_SURFACE), "surface fallback");
+    FreeCapture(c);
+
+    /* B0's statistics: verdicts, the worst replay, the ranges, the stops */
+    {
+        static W64RJ_LOOP L;
+        W64RJ_COUNTS Good, Bad;
+        ULONG Stop1, Stop2, Stop3;
+
+        memset(&Good, 0, sizeof(Good));
+        Good.Compared = Good.Exact = 691200;
+        Bad = Good;
+        Bad.Exact = 600000;
+        Bad.Different = 91200;
+        w64rj_range_add(&L.GpuUs, 12000);
+        w64rj_range_add(&L.GpuUs, 14000);
+        w64rj_range_add(&L.GpuUs, 10000);
+        Stop1 = w64rj_loop_replay(&L, 10, W64RJ_S_DONE, 0, 0, 0, 0, &Good, 1);
+        Stop2 = w64rj_loop_replay(&L, 14, W64RJ_S_DONE, 0, 0, 0, 0, &Bad, 1);
+        w64rj_loop_replay(&L, 18, W64RJ_S_DONE, 0, 0, 0, 0, &Good, 0);
+        w64rj_loop_refused(&L, 3);
+        w64rj_loop_refused(&L, 99);
+        Stop3 = w64rj_loop_replay(&L, 22, W64RJ_S_DONE, 0, (LONG)0xC00000B5, 0, 0, &Good, 1);
+        w64rj_loop_replay(&L, 26, -W64RJ_S_SUBMITTED, (LONG)0xC0000001, 0, 0, 0, NULL, 0);
+        CHECK(Stop1 == 0 && Stop2 == 0 && Stop3 == W64RJ_STOP_TIMEOUT && L.Stopped == W64RJ_STOP_TIMEOUT &&
+              L.StopFrame == 22, "loop stops: %u %u %u, stopped %u at %u", Stop1, Stop2, Stop3, L.Stopped,
+              L.StopFrame);
+        CHECK(L.Replays == 5 && L.Verdict[2] == 2 && L.Verdict[0] == 1 && L.Verdict[1] == 0 && L.NoReference == 1 &&
+              L.WorstDifferent == 91200 && L.WorstFrame == 14 && L.Compared == 3 * 691200ull,
+              "loop: %u replays, verdicts %u/%u/%u, worst %u at %u", L.Replays, L.Verdict[0], L.Verdict[1],
+              L.Verdict[2], L.WorstDifferent, L.WorstFrame);
+        CHECK(L.Refused[3] == 1 && L.Refused[W64RJ_WHYS - 1] == 1, "loop: refusals");
+        CHECK(L.GpuUs.N == 3 && L.GpuUs.Min == 10000 && L.GpuUs.Max == 14000 && w64rj_range_avg(&L.GpuUs) == 12000,
+              "loop: range %u %u %u", L.GpuUs.Min, w64rj_range_avg(&L.GpuUs), L.GpuUs.Max);
+        CHECK(w64rj_loop_replay(&L, 30, W64RJ_S_DONE, 0, (LONG)0xC0000005, 0x41, 0x1000, NULL, 1) ==
+              W64RJ_STOP_FAULT && L.Stopped == W64RJ_STOP_TIMEOUT, "loop: a fault after the stop keeps the first");
+        printf("loop statistics: verdict histogram, worst replay, ranges, first stop kept\n");
+    }
 
     /* nothing to replay */
     c = (W64U_CAPTURE *)calloc(1, sizeof(*c));

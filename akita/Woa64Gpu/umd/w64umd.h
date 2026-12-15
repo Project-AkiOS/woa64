@@ -137,8 +137,16 @@ typedef struct W64U_OBS_PLATFORM {
     ULONG   (*Build)(const struct W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why);
     ULONG64 ReplayAfterMs;          /* the first captured frame this long after boot arms the replay */
     /* step A1, optional: the captured frame is complete; called under the lock from its present, before the present
-       goes on to the rasterizer (the miniport keeps the image the next flip shows) */
-    void    (*Mark)(void *hDevice, ULONG Frame);
+       goes on to the rasterizer (the miniport keeps the image the next flip shows, and copies the surfaces of other
+       processes the frame read: Km[0..Surfaces), step A2) */
+    void    (*Mark)(void *hDevice, ULONG Frame, const ULONG *Km, ULONG Surfaces);
+    /* step A2, optional: what the miniport knows of an allocation the process opened (OpenResource, under the
+       lock); 0: described (Format: DXGI_FORMAT, 32-bit pixels only) */
+    int     (*Describe)(void *hDevice, ULONG Km, ULONG *Width, ULONG *Height, ULONG *Format);
+    /* step B0, optional (Config W64UMD_CFG_REPLAY_LOOP): a job (or Bytes 0 and Why) to the miniport, from a present
+       under the lock; returns its W64UMD_JOB_* answer */
+    LONG    (*SendJob)(void *hDevice, const void *Job, ULONG Bytes, ULONG Why, ULONG Frame, ULONG CaptureUs,
+                       ULONG BuildUs, ULONG SendUs);
 } W64U_OBS_PLATFORM;
 
 void   w64u_observe_init(const W64U_OBS_PLATFORM *Platform);
@@ -201,6 +209,8 @@ ULONG  w64u_replay_a1(const struct W64U_CAPTURE *Cap, void *Out, ULONG Size, ULO
 #define W64U_RP_SENT        3u
 #define W64U_RP_FAILED      4u
 #define W64U_RP_CAPTURING   5u      /* A1: the frame after the arming one is being recorded */
+/* B0 (W64UMD_CFG_REPLAY_LOOP): after each job is sent from a present, back to OFF until N more frames passed; a
+   miniport answer other than ACCEPTED or BUSY ends it (SENT, shadows off) */
 #define W64U_REPLAY_BUF     0x400000u   /* bytes the job may take (W64RJ_MOST) */
 ULONG  w64u_replay_state(void);
 /* under the census lock, at a census send: the job to send (READY: *Bytes of it), or NULL; *Why: the build's failure

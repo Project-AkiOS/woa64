@@ -121,6 +121,7 @@ typedef struct W64UMD_CHUNK {
  * result is compared with. Once per boot.
  */
 #define W64UMD_ESC_MARK         4u
+#define W64UMD_MARK_SURFACES    4u
 
 typedef struct W64UMD_MARK {
     ULONG   Code;                       /* 0x00 W64UMD_ESC_CODE */
@@ -128,8 +129,56 @@ typedef struct W64UMD_MARK {
     ULONG   Size;                       /* 0x08 sizeof(W64UMD_MARK) */
     ULONG   Frame;                      /* 0x0C the captured frame's number (W64RJ_HEADER.Frame) */
     ULONG64 TickMs;                     /* 0x10 */
-    ULONG64 Reserved;                   /* 0x18 */
-} W64UMD_MARK;                          /* 0x20 */
+    ULONG   Surfaces;                   /* 0x18 step A2: surfaces of other processes the frame read ... */
+    ULONG   Reserved;                   /* 0x1C */
+    ULONG   Km[W64UMD_MARK_SURFACES];   /* 0x20 ... their allocations' kernel handles: the miniport copies them now,
+                                           for the job's W64RJ_R_SURFACE records */
+} W64UMD_MARK;                          /* 0x30 */
+
+/*
+ * Step A2: what the miniport knows of an allocation the process opened (a shared surface of another process), asked
+ * by dwm.exe's UMD from its OpenResource; the miniport writes the answer into the escape's data.
+ */
+#define W64UMD_ESC_SURFACE      5u
+
+typedef struct W64UMD_SURFACE {
+    ULONG   Code;                       /* 0x00 W64UMD_ESC_CODE */
+    ULONG   Version;                    /* 0x04 W64UMD_ESC_SURFACE */
+    ULONG   Size;                       /* 0x08 sizeof(W64UMD_SURFACE) */
+    ULONG   Km;                         /* 0x0C in: the allocation's kernel handle, as the process opened it */
+    LONG    Status;                     /* 0x10 out: NTSTATUS, 0 described (left as sent: an older miniport) */
+    ULONG   Width, Height, Pitch;       /* 0x14 */
+    ULONG   Bpp;                        /* 0x20 bytes a pixel */
+    ULONG   Format;                     /* 0x24 DXGI_FORMAT */
+    ULONG   Segment;                    /* 0x28 where the miniport reads it: 1 aperture, 0x100 system memory */
+    ULONG   Reserved;                   /* 0x2C */
+} W64UMD_SURFACE;                       /* 0x30 */
+
+/*
+ * Step B0 (UmdConfig W64UMD_CFG_REPLAY_LOOP): every Nth frame of dwm captured and replayed for the whole boot. Each
+ * job is sent from the present that follows its build in one escape that names it in the sending process (the
+ * miniport copies it in the escape); Bytes 0: the UMD could not build it, Why says why. The miniport answers in
+ * Answer; anything but ACCEPTED or BUSY ends the loop.
+ */
+#define W64UMD_ESC_JOB          6u
+#define W64UMD_JOB_ACCEPTED     1
+#define W64UMD_JOB_BUSY         2       /* the previous job still runs: this one dropped */
+#define W64UMD_JOB_STOPPED      3       /* the loop stopped (a fault, a timeout, switched off): no more */
+#define W64UMD_JOB_REFUSED      4       /* malformed */
+
+typedef struct W64UMD_JOB {
+    ULONG   Code;                       /* 0x00 W64UMD_ESC_CODE */
+    ULONG   Version;                    /* 0x04 W64UMD_ESC_JOB */
+    ULONG   Size;                       /* 0x08 sizeof(W64UMD_JOB) */
+    ULONG   Why;                        /* 0x0C Bytes 0: why not built (as W64UMD_ESC_REPLAY's) */
+    ULONG64 Data;                       /* 0x10 the job's address in the sending process */
+    ULONG   Bytes;                      /* 0x18 at most W64UMD_REPLAY_LIMIT */
+    ULONG   Frame;                      /* 0x1C */
+    ULONG   CaptureUs;                  /* 0x20 the capture's own time on the present path (draws and present) */
+    ULONG   BuildUs;                    /* 0x24 the build on the compile thread */
+    ULONG   SendUs;                     /* 0x28 the previous job's escape, as the UMD timed it */
+    LONG    Answer;                     /* 0x2C out: W64UMD_JOB_* (0: not answered) */
+} W64UMD_JOB;                           /* 0x30 */
 
 /*
  * Configuration the miniport gives the UMD: QueryAdapterInfo(UMDRIVERPRIVATE) with an output of at least
@@ -145,6 +194,9 @@ typedef struct W64UMD_MARK {
 #define W64UMD_CFG_NO_REPLAY    0x08u   /* no replay job (stage 3): neither built by the UMD nor run by the miniport */
 #define W64UMD_CFG_REPLAY_SOON  0x10u   /* the replay armed 30 s after boot instead of 120 s (tests) */
 #define W64UMD_CFG_REPLAY_FILES 0x20u   /* the miniport writes the full-size images of A1 too (2 x 18 MB) */
+#define W64UMD_CFG_REPLAY_LOOP  0x40u   /* step B0: every Nth frame replayed, the whole boot (no single A1 job) */
+/* N: bits 8..15 of UmdConfig, 0 = 30 */
+#define W64UMD_CFG_REPLAY_EVERY(c) ((((c) >> 8) & 0xFFu) != 0 ? (((c) >> 8) & 0xFFu) : 30u)
 
 /*
  * What the miniport writes at each census dump (W64_UMD_DUMP1_S, W64_UMD_DUMP2_S): \??\C:\Data\Woa64Umd-<n>.bin

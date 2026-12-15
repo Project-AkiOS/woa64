@@ -13,27 +13,44 @@
  * and .mask4 (compared pixels per 4x4 block, times 16); the full-size images (.bgra, .pass2.bgra, .ref.bgra) only
  * with UmdConfig W64UMD_CFG_REPLAY_FILES.
  *
+ * Step A2: the mark names the surfaces of other processes the frame read (their allocations' kernel handles in dwm);
+ * a thread started by the mark copies each (Woa64Wddm.c: W64SurfaceCopy) right away, and the job's W64RJ_R_SURFACE
+ * records are filled from those copies when it is loaded (the pass's pattern for one that could not be read).
+ *
+ * Step B0 (UmdConfig W64UMD_CFG_REPLAY_LOOP): every Nth frame of dwm marked and replayed, the whole boot, one at a
+ * time (a job that comes while one runs, or whose frame was not marked, is dropped: BUSY). Each job's address space,
+ * buffers and heap are made for it and destroyed after it (the kernel interface frees only whole spaces, and a heap
+ * reused across jobs is untried); nothing is kept between replays but the statistics. No file per replay: the
+ * statistics go to C:\Data\Woa64Replay-B0.txt after the first replay, every 10th and when the loop stops, and the
+ * first replay whose verdict is 0 is written as A1's files with the name B0-bad. The loop stops for good at the first
+ * fault, timeout or failure to run a job (the UMD hears it in its next job's answer).
+ *
  * SPDX-License-Identifier: BSD-2-Clause-Patent
  *
- * Nothing here touches the display path: the escape only copies (PASSIVE_LEVEL, the sender's thread) and the work is
- * done on our thread, which waits for the GPU at most the job's timeout (Woa64Gpu restarts the GPU after a job that
+ * Nothing here touches the display path: the escapes only copy (PASSIVE_LEVEL, the sender's thread) and the work is
+ * done on our threads, which wait for the GPU at most the job's timeout (Woa64Gpu restarts the GPU after a job that
  * did not finish). Parameters\UmdConfig W64UMD_CFG_NO_REPLAY refuses every job.
  *
- * Trace tags (each once per boot, at most W64_RPL_TRACES lines in all):
+ * Trace tags of A0 and A1 (each once per boot, at most W64_RPL_TRACES lines in all):
  *   RPLR  job received: Kind<<32 | Bytes, Crc32<<32 | Flags
  *   RPLU  the UMD could not build one: reason (w64umd_esc.h), 0
- *   RPLX  refused or failed: reason<<32 | line, status       (reasons below)
+ *   RPLX  refused or failed: reason<<32 | line, status       (reasons below; B0 too)
  *   RPLB  buffers made: Buffers<<32 | Relocs, heap context VA
  *   RPLS  submitted: JobStatus<<32 | Microseconds, Fault<<32 | Extract
  *   RPLF  the job faulted: FaultAddress, Fault
  *   RPLC  the target: TargetCrc<<32 | Expected, Clear<<32 | Other
- *   RPLP  verdict: Pass<<32 | Sentinels, Stage<<32 | files written (bit 0 .bgra, 1 .res, 2 .job)
+ *   RPLP  verdict: Pass<<32 | Sentinels, Stage<<32 | files written (bit 0 .bgra, 1 .res, 2 .job, 3.. A1's)
  *   RPLT  time: setup us<<32 | GPU jobs before, Restarts<<32 | HeapGrows
- *   RPLM  A1: the captured frame marked: Frame<<32 | the UMD's tick (ms, low 32 bits), 0
+ *   RPLM  A1: the captured frame marked: Frame<<32 | the UMD's tick (ms, low 32 bits), surfaces named
  *   RPLW  A1: the reference: State<<32 | Tie, Width<<32 | Height       (REF_* and the tie below; Width 0: none)
+ *   RPLV  A2: the surfaces: Wanted<<32 | Read, Km of the first<<32 | its copy's ms after the mark
  *   RPLQ  A1: Verdict<<32 | Compared, Exact<<32 | Near                  (w64rj_a1_verdict)
  *   RPLD  A1: Different<<32 | MaxDiff, Tainted<<32 | Unwritten
  * RPLP's Pass for A1: 0, or the verdict when the job itself passed (it ran, statuses 0, no sentinel left in pass 1).
+ * Trace tags of B0 (at most W64_LOOP_TRACES lines):
+ *   RPLO  the loop's first job: N<<32 | Frame, 0
+ *   RPLL  after every 10th replay: Replays<<32 | verdicts 2, (verdicts 1 + verdicts 0)<<32 | worst Different
+ *   RPLZ  the loop stopped: W64RJ_STOP_*<<32 | Replays, JobStatus<<32 | Fault
  */
 #include "Woa64Display.h"
 #include "../Woa64Gpu/umd/w64umd_esc.h"
@@ -44,6 +61,7 @@
 #include <ntstrsafe.h>
 
 #define W64_RPL_TRACES          24
+#define W64_LOOP_TRACES         60
 #define W64_RPL_TAG             'R46W'
 #define W64_DWM_NAME            0x006578652E6D7764ull   /* "dwm.exe" */
 
@@ -74,29 +92,73 @@
 /* the tie: 1 the flip shows the allocation the frame's present named; 2 the first flip after that present (its
    allocation was not known) */
 #define W64_REF_WAIT_MS         3000
+#define W64_SURF_WAIT_MS        3000
+#define W64_MARK_STALE_US       5000000ull      /* B0: a mark whose job did not come this long after is dropped */
 
 static volatile LONG    gRplTraces = W64_RPL_TRACES;
+static volatile LONG    gLoopTraces = W64_LOOP_TRACES;
 static KSPIN_LOCK       gRplLock;
 static LONG             gRplState;      /* 0 waiting, 1 receiving, 2 running or done (the boot's one job) */
 static UCHAR           *gRplBuf;
 static ULONG            gRplTotal, gRplAt;
 
-static volatile LONG    gRefOnce;       /* the boot's one mark */
+/* one marked frame (a cycle): its reference and its surfaces.
+ * Who owns what: a cycle is set up (Mark) and torn down (CycleReset) only by the holder of gCycleLock, which the
+ * escapes from dwm only try to take (busy otherwise: dwm never waits on it). From REF_MARKED to REF_TIED the state
+ * moves by compare-exchange only (Flip, SourceAddress); at REF_COPYING the scanout worker owns gRef until it sets
+ * DONE or FAILED; then the job's thread reads it. gSurf and gSurfN are written by Mark before the copy thread
+ * starts, owned by that thread while gSurfCopying is 1, and read (the job's load, B0's statistics) or freed
+ * (CycleReset) only after it is 0. B0: a cycle cannot be torn down by a mark while its job runs (gLoopBusy, set
+ * under gCycleLock) */
+static volatile LONG    gCycleInit;
+static FAST_MUTEX       gCycleLock;
+static volatile LONG    gRefOnce;       /* A1: the boot's one mark */
 static volatile LONG    gRefState;
-static KEVENT           gRefDone;       /* set at REF_DONE or REF_FAILED (initialised by the mark) */
+static KEVENT           gRefDone;       /* set at REF_DONE or REF_FAILED */
 static PVOID            gRefAlloc;      /* the present's allocation (NULL: not known) */
 static ULONG            gRefFrame, gRefTie, gRefMs;
 static ULONG64          gRefMarkUs;
 static UCHAR           *gRef;           /* Width * 4 bytes a row, PagedPool */
 static ULONG            gRefWidth, gRefHeight;
 
-static VOID RplTrace(ULONG Tag, ULONG64 A, ULONG64 B)
+typedef struct _RPL_SURF {
+    ULONG       Km, Width, Height, Ms;  /* Ms: copied this long after the mark */
+    NTSTATUS    Status;                 /* of the copy (STATUS_PENDING: not tried yet) */
+    UCHAR      *Data;                   /* Width * 4 bytes a row, PagedPool */
+} RPL_SURF;
+
+static RPL_SURF         gSurf[W64UMD_MARK_SURFACES];
+static ULONG            gSurfN;
+static PEPROCESS        gSurfProcess;   /* the marking process (a key for the lookup only) */
+static volatile LONG    gSurfCopying;
+static KEVENT           gSurfDone;      /* set when no copy is under way */
+
+/* B0 */
+static W64RJ_LOOP       gLoop;
+static volatile LONG    gLoopBusy;      /* a job of the loop is running */
+static volatile LONG    gLoopStop;      /* W64RJ_STOP_*: the loop ended */
+static volatile LONG    gLoopStarted, gLoopBadWritten;
+
+/* what one run gave (B0's statistics, A1's files) */
+typedef struct _RPL_OUT {
+    LONG    Stage, Status, JobStatus;
+    ULONG   Fault, Frame, Verdict, Pass;
+    ULONG64 FaultAddress;
+    ULONG   SetupUs, GpuUs, CompareUs;
+    BOOLEAN Compared, HaveRef;
+    ULONG   RefMs;
+    ULONG   SurfWanted, SurfRead;
+    W64RJ_COUNTS All;
+} RPL_OUT;
+
+static VOID RplTraceOn(volatile LONG *Budget, ULONG Tag, ULONG64 A, ULONG64 B)
 {
-    if (InterlockedDecrement(&gRplTraces) >= 0) {
+    if (InterlockedDecrement(Budget) >= 0) {
         Woa64Trace(Tag, A, B);
     }
 }
-#define RPL_TRACE(t, a, b) RplTrace(TAG4(t[0], t[1], t[2], t[3]), (ULONG64)(a), (ULONG64)(b))
+#define RPL_TRACE(t, a, b) RplTraceOn(&gRplTraces, TAG4(t[0], t[1], t[2], t[3]), (ULONG64)(a), (ULONG64)(b))
+#define LOOP_TRACE(t, a, b) RplTraceOn(&gLoopTraces, TAG4(t[0], t[1], t[2], t[3]), (ULONG64)(a), (ULONG64)(b))
 #define RPL_FAIL(why, st) RPL_TRACE("RPLX", ((ULONG64)(why) << 32) | __LINE__, (ULONG)(st))
 
 static ULONG64 Us(VOID)
@@ -104,11 +166,11 @@ static ULONG64 Us(VOID)
     return (ULONG64)KeQueryInterruptTime() / 10;
 }
 
-/* \??\C:\Data\Woa64Replay-A<kind - 1>.<ext> (a kind the job checker refused: A9) */
-static NTSTATUS RplWrite(ULONG Kind, const WCHAR *Ext, const VOID *Data, ULONG Size)
+/* \??\C:\Data\Woa64Replay-<Name>.<Ext> */
+static NTSTATUS RplWrite(const WCHAR *Name, const WCHAR *Ext, const VOID *Data, ULONG Size)
 {
-    static const WCHAR Prefix[] = L"\\??\\C:\\Data\\Woa64Replay-A";
-    WCHAR Path[64];
+    static const WCHAR Prefix[] = L"\\??\\C:\\Data\\Woa64Replay-";
+    WCHAR Path[80];
     UNICODE_STRING U;
     OBJECT_ATTRIBUTES Oa;
     IO_STATUS_BLOCK Io;
@@ -117,7 +179,9 @@ static NTSTATUS RplWrite(ULONG Kind, const WCHAR *Ext, const VOID *Data, ULONG S
     ULONG n = ARRAYSIZE(Prefix) - 1, i;
 
     RtlCopyMemory(Path, Prefix, n * sizeof(WCHAR));
-    Path[n++] = (WCHAR)(L'0' + (Kind == W64RJ_KIND_A0 || Kind == W64RJ_KIND_A1 ? Kind - 1 : 9));
+    for (i = 0; Name[i] != 0 && n < ARRAYSIZE(Path) - 24; i++) {
+        Path[n++] = Name[i];
+    }
     Path[n++] = L'.';
     for (i = 0; Ext[i] != 0 && n < ARRAYSIZE(Path) - 1; i++) {
         Path[n++] = Ext[i];
@@ -138,13 +202,117 @@ static NTSTATUS RplWrite(ULONG Kind, const WCHAR *Ext, const VOID *Data, ULONG S
     return Status;
 }
 
+static const WCHAR *KindName(ULONG Kind)
+{
+    return Kind == W64RJ_KIND_A0 ? L"A0" : Kind == W64RJ_KIND_A1 ? L"A1" : L"A9";
+}
+
 /* ---------------------------------------------------------------------------------------------------------------- */
-/* step A1's reference                                                                                              */
+/* a marked frame: its reference (step A1) and the surfaces of other processes it read (step A2)                    */
+
+/* FALSE: another thread is initialising right now (the caller says busy) */
+static BOOLEAN CycleInit(VOID)
+{
+    if (InterlockedCompareExchange(&gCycleInit, 1, 0) == 0) {
+        KeInitializeEvent(&gRefDone, NotificationEvent, FALSE);
+        KeInitializeEvent(&gSurfDone, NotificationEvent, TRUE);
+        ExInitializeFastMutex(&gCycleLock);
+        InterlockedExchange(&gCycleInit, 2);
+    }
+    return gCycleInit == 2;
+}
+
+/* the cycle's memory freed and its state back to REF_NONE; FALSE (nothing done) when a copy is under way and Wait
+   is FALSE, or it did not end in time. The caller holds gCycleLock */
+static BOOLEAN CycleReset(BOOLEAN Wait)
+{
+    LARGE_INTEGER T;
+    LONG s;
+    ULONG i;
+
+    if (gCycleInit != 2) {
+        return TRUE;
+    }
+    T.QuadPart = -10000ll * 5000;
+    if (gSurfCopying) {
+        if (!Wait || KeWaitForSingleObject(&gSurfDone, Executive, KernelMode, FALSE, &T) != STATUS_SUCCESS ||
+            gSurfCopying) {
+            return FALSE;
+        }
+    }
+    for (;;) {
+        s = gRefState;
+        if (s == REF_NONE) {
+            break;
+        }
+        if (s == REF_COPYING) {
+            if (!Wait || KeWaitForSingleObject(&gRefDone, Executive, KernelMode, FALSE, &T) != STATUS_SUCCESS) {
+                return FALSE;
+            }
+            continue;
+        }
+        if (InterlockedCompareExchange(&gRefState, REF_NONE, s) == s) {
+            break;
+        }
+    }
+    KeMemoryBarrier();
+    if (gRef != NULL) {
+        ExFreePoolWithTag(gRef, W64_RPL_TAG);
+        gRef = NULL;
+    }
+    for (i = 0; i < gSurfN; i++) {
+        if (gSurf[i].Data != NULL) {
+            ExFreePoolWithTag(gSurf[i].Data, W64_RPL_TAG);
+        }
+        RtlZeroMemory(&gSurf[i], sizeof(gSurf[i]));
+    }
+    gSurfN = 0;
+    return TRUE;
+}
+
+/* the mark's thread: each surface described and copied now, as close to the frame as can be */
+static VOID W64SurfThread(PVOID Context)
+{
+    ULONG i;
+
+    UNREFERENCED_PARAMETER(Context);
+    for (i = 0; i < gSurfN; i++) {
+        RPL_SURF *S = &gSurf[i];
+        W64_SURFACE_DESC D;
+
+        S->Status = W64SurfaceDescribe(gSurfProcess, S->Km, &D);
+        if (NT_SUCCESS(S->Status) && (D.Bpp != 4 || D.Width == 0 || D.Height == 0 || D.Width > 8192 ||
+                                      D.Height > 8192)) {
+            S->Status = STATUS_NOT_SUPPORTED;
+        }
+        if (NT_SUCCESS(S->Status)) {
+            S->Data = (UCHAR *)ExAllocatePoolWithTag(PagedPool, (SIZE_T)D.Width * 4 * D.Height, W64_RPL_TAG);
+            S->Status = S->Data != NULL ? W64SurfaceCopy(gSurfProcess, S->Km, S->Data, D.Width * 4, D.Width, D.Height)
+                                        : STATUS_NO_MEMORY;
+            if (NT_SUCCESS(S->Status)) {
+                S->Width = D.Width;
+                S->Height = D.Height;
+            } else if (S->Data != NULL) {
+                ExFreePoolWithTag(S->Data, W64_RPL_TAG);
+                S->Data = NULL;
+            }
+        }
+        S->Ms = (ULONG)((Us() - gRefMarkUs) / 1000);
+    }
+    KeMemoryBarrier();
+    InterlockedExchange(&gSurfCopying, 0);
+    KeSetEvent(&gSurfDone, 0, FALSE);
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
 
 /* escape W64UMD_ESC_MARK (PASSIVE_LEVEL, the sender's thread): the captured frame's present is about to go on */
 NTSTATUS W64ReplayMark(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULONG64 Name)
 {
     W64UMD_MARK M;
+    BOOLEAN Loop = (gUmdConfig & W64UMD_CFG_REPLAY_LOOP) != 0;
+    OBJECT_ATTRIBUTES Oa;
+    HANDLE Thread;
+    ULONG i;
 
     if (Size != sizeof(M) || Name != W64_DWM_NAME || (gUmdConfig & W64UMD_CFG_NO_REPLAY)) {
         return STATUS_INVALID_PARAMETER;
@@ -157,14 +325,59 @@ NTSTATUS W64ReplayMark(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULONG6
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (M.Size != sizeof(M) || InterlockedCompareExchange(&gRefOnce, 1, 0) != 0) {
-        return STATUS_NOT_SUPPORTED;
+    if (M.Size != sizeof(M)) {
+        return STATUS_INVALID_PARAMETER;
     }
-    KeInitializeEvent(&gRefDone, NotificationEvent, FALSE);
+    if (!CycleInit() || !ExTryToAcquireFastMutex(&gCycleLock)) {
+        return STATUS_DEVICE_BUSY;
+    }
+    if (!Loop) {
+        if (InterlockedCompareExchange(&gRefOnce, 1, 0) != 0) {
+            ExReleaseFastMutex(&gCycleLock);
+            return STATUS_NOT_SUPPORTED;
+        }
+    } else {
+        /* B0: one cycle at a time; a mark whose job never came is given up after a while */
+        if (gLoopStop != 0 || gLoopBusy != 0 || gSurfCopying != 0 ||
+            (gRefState != REF_NONE && (Us() - gRefMarkUs < W64_MARK_STALE_US || !CycleReset(FALSE)))) {
+            ExReleaseFastMutex(&gCycleLock);
+            return STATUS_DEVICE_BUSY;
+        }
+    }
+    KeClearEvent(&gRefDone);
     gRefFrame = M.Frame;
     gRefMarkUs = Us();
+    gRefAlloc = NULL;
+    gRefTie = 0;
+    gRefMs = 0;
+    gRefWidth = gRefHeight = 0;
+    /* the surfaces: copied on a thread of their own, now */
+    gSurfN = M.Surfaces < W64UMD_MARK_SURFACES ? M.Surfaces : W64UMD_MARK_SURFACES;
+    for (i = 0; i < gSurfN; i++) {
+        RtlZeroMemory(&gSurf[i], sizeof(gSurf[i]));
+        gSurf[i].Km = M.Km[i];
+        gSurf[i].Status = STATUS_PENDING;
+    }
+    gSurfProcess = PsGetCurrentProcess();
+    if (gSurfN != 0) {
+        KeClearEvent(&gSurfDone);
+        InterlockedExchange(&gSurfCopying, 1);
+        InitializeObjectAttributes(&Oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+        if (NT_SUCCESS(PsCreateSystemThread(&Thread, THREAD_ALL_ACCESS, &Oa, NULL, NULL, W64SurfThread, NULL))) {
+            ZwClose(Thread);
+        } else {
+            for (i = 0; i < gSurfN; i++) {
+                gSurf[i].Status = STATUS_INSUFFICIENT_RESOURCES;
+            }
+            InterlockedExchange(&gSurfCopying, 0);
+            KeSetEvent(&gSurfDone, 0, FALSE);
+        }
+    }
     InterlockedExchange(&gRefState, REF_MARKED);
-    RPL_TRACE("RPLM", ((ULONG64)M.Frame << 32) | (ULONG)M.TickMs, 0);
+    ExReleaseFastMutex(&gCycleLock);
+    if (!Loop) {
+        RPL_TRACE("RPLM", ((ULONG64)M.Frame << 32) | (ULONG)M.TickMs, M.Surfaces);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -217,6 +430,27 @@ VOID W64ReplayScanout(const UCHAR *Va, ULONG Width, ULONG Height, ULONG Pitch, U
     KeSetEvent(&gRefDone, 0, FALSE);
 }
 
+/* a W64RJ_R_SURFACE record's content: the mark's copy of the surface (Ctx: the job's frame was the one marked) */
+static int RplSurfRead(void *Ctx, ULONG Km, UCHAR *Dst, ULONG Pitch, ULONG Width, ULONG Height)
+{
+    ULONG i, y;
+
+    if (Ctx == NULL || gSurfCopying) {
+        return 0;
+    }
+    for (i = 0; i < gSurfN; i++) {
+        const RPL_SURF *S = &gSurf[i];
+
+        if (S->Km == Km && S->Data != NULL && NT_SUCCESS(S->Status) && S->Width == Width && S->Height == Height) {
+            for (y = 0; y < Height; y++) {
+                RtlCopyMemory(Dst + (SIZE_T)y * Pitch, S->Data + (SIZE_T)y * Width * 4, (SIZE_T)Width * 4);
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* ---------------------------------------------------------------------------------------------------------------- */
 /* step A1's verdict                                                                                                */
 
@@ -248,9 +482,10 @@ static VOID SayCounts(RPL_TEXT *T, const W64RJ_COUNTS *N)
 }
 
 /* T1, T2: the passes' targets as read back (H's stride). Returns the verdict; *Files gets bits 3.. of what it wrote
-   (3 .txt, 4 .tiles, 5 .gpu4.bgra, 6 .ref4.bgra, 7 .mask4, 8 .pass2.bgra, 9 .ref.bgra) */
+   (3 .txt, 4 .tiles, 5 .gpu4.bgra, 6 .ref4.bgra, 7 .mask4, 8 .pass2.bgra, 9 .ref.bgra). Loop (B0): no traces, and
+   files only for the loop's first replay of verdict 0 (named B0-bad) */
 static ULONG RplA1(const W64RJ_HEADER *H, const W64RJ_A1INFO *I, const UCHAR *T1, const UCHAR *T2,
-                   const W64RJ_RESULT *Res, ULONG *Files)
+                   const W64RJ_RESULT *Res, ULONG *Files, BOOLEAN Loop, RPL_OUT *O)
 {
     LARGE_INTEGER Wait;
     W64RJ_COMPARE *C;
@@ -259,21 +494,24 @@ static ULONG RplA1(const W64RJ_HEADER *H, const W64RJ_A1INFO *I, const UCHAR *T1
     ULONG *Gpu4 = NULL, *Ref4 = NULL, Tx, Ty, W4, H4, State, Verdict = 0, i, x, y;
     UCHAR *Mask4 = NULL;
     const UCHAR *Ref = NULL;
+    const WCHAR *Name = L"A1";
     RPL_TEXT T;
 
-    /* the reference, as far as it got */
+    /* the reference, as far as it got (only the marked frame's) */
     State = (ULONG)gRefState;
-    if (gRefOnce != 0 && State != REF_DONE && State != REF_FAILED) {
+    if (gCycleInit == 2 && gRefFrame == H->Frame && State != REF_NONE && State != REF_DONE && State != REF_FAILED) {
         Wait.QuadPart = -10000ll * W64_REF_WAIT_MS;
         (VOID)KeWaitForSingleObject(&gRefDone, Executive, KernelMode, FALSE, &Wait);
         State = (ULONG)gRefState;
     }
-    if (State == REF_DONE) {
+    if (State == REF_DONE && gRefFrame == H->Frame) {
         KeMemoryBarrier();
         Ref = gRef;
     }
-    RPL_TRACE("RPLW", ((ULONG64)State << 32) | gRefTie,
-              Ref != NULL ? ((ULONG64)gRefWidth << 32) | gRefHeight : 0);
+    if (!Loop) {
+        RPL_TRACE("RPLW", ((ULONG64)State << 32) | gRefTie,
+                  Ref != NULL ? ((ULONG64)gRefWidth << 32) | gRefHeight : 0);
+    }
 
     w64rj_tiles_of(H->TargetWidth, H->TargetHeight, &Tx, &Ty);
     W4 = H->TargetWidth / W64RJ_REDUCE;
@@ -295,28 +533,47 @@ static ULONG RplA1(const W64RJ_HEADER *H, const W64RJ_A1INFO *I, const UCHAR *T1
     Tiles = (W64RJ_TILE *)(Th + 1);
     w64rj_compare(H, I, T1, T2, Ref, gRefWidth, gRefHeight, gRefWidth * 4, C, Tiles, Gpu4, Ref4, Mask4);
     Verdict = w64rj_a1_verdict(&C->All);
-    RPL_TRACE("RPLQ", ((ULONG64)Verdict << 32) | C->All.Compared, ((ULONG64)C->All.Exact << 32) | C->All.Near);
-    RPL_TRACE("RPLD", ((ULONG64)C->All.Different << 32) | C->All.MaxDiff,
-              ((ULONG64)C->All.Tainted << 32) | C->All.Unwritten);
+    O->Compared = TRUE;
+    O->HaveRef = Ref != NULL;
+    O->RefMs = gRefMs;
+    O->All = C->All;
+    O->Verdict = Verdict;
+    if (Loop) {
+        if (Verdict != 0 || InterlockedCompareExchange(&gLoopBadWritten, 1, 0) != 0) {
+            goto Out;                               /* B0: no files but the first bad replay's */
+        }
+        Name = L"B0-bad";
+    } else {
+        RPL_TRACE("RPLQ", ((ULONG64)Verdict << 32) | C->All.Compared, ((ULONG64)C->All.Exact << 32) | C->All.Near);
+        RPL_TRACE("RPLD", ((ULONG64)C->All.Different << 32) | C->All.MaxDiff,
+                  ((ULONG64)C->All.Tainted << 32) | C->All.Unwritten);
+    }
 
     /* the summary */
-    Say(&T, "Woa64Replay A1: frame %u (marked %u), %u draws in the stream of %u listed (the frame had %u), target "
-        "%ux%u format %u, job crc %08x flags %x\r\n", H->Frame, gRefFrame, I->Drawn, I->Draws, I->FrameDraws,
-        H->TargetWidth, H->TargetHeight, I->Format, H->Crc32, H->Flags);
-    Say(&T, "capture: %u snapshots (%u bytes), %u unknown, %u shadows\r\n", I->Snaps, I->SnapBytes, I->SnapsUnknown,
-        I->Shadows);
+    Say(&T, "Woa64Replay %s: frame %u (marked %u), %u draws in the stream of %u listed (the frame had %u), target "
+        "%ux%u format %u, job crc %08x flags %x\r\n", Loop ? "B0 (a replay of the loop)" : "A1", H->Frame, gRefFrame,
+        I->Drawn, I->Draws, I->FrameDraws, H->TargetWidth, H->TargetHeight, I->Format, H->Crc32, H->Flags);
+    Say(&T, "capture: %u snapshots (%u bytes), %u unknown, %u shadows, %u surfaces of other processes\r\n", I->Snaps,
+        I->SnapBytes, I->SnapsUnknown, I->Shadows, I->Surfaces);
     Say(&T, "job: stage %d status %08x job status %d, %u us on the GPU, fault %x at %llx, extract %x; pass 1: crc %08x "
         "sentinels %u; job pass %u\r\n", Res->Stage, (ULONG)Res->Status, Res->JobStatus, Res->Microseconds, Res->Fault,
         Res->FaultAddress, Res->Extract, Res->TargetCrc, Res->Sentinels, w64rj_passed(H, Res));
     Say(&T, "reference: state %u (5 copied), tie %u (1 the flip of the present's own allocation, 2 the first flip "
         "after it), %ux%u, copied %u ms after the mark\r\n", State, gRefTie, Ref != NULL ? gRefWidth : 0,
         Ref != NULL ? gRefHeight : 0, gRefMs);
+    for (i = 0; i < gSurfN; i++) {
+        Say(&T, "surface %u: handle %08x, %ux%u, copy status %08x, %u ms after the mark (its content can be this much "
+            "newer than what the frame drew)\r\n", i, gSurf[i].Km, gSurf[i].Width, gSurf[i].Height,
+            (ULONG)gSurf[i].Status, gSurf[i].Ms);
+    }
+    Say(&T, "surface records: %u, filled from the surfaces %u (the others: the pass's pattern)\r\n", O->SurfWanted,
+        O->SurfRead);
     Say(&T, "verdict %u (2: every compared pixel within 1; 1: at most 1 in 1000 more than 1 apart; 0: fail or fewer "
         "than 4096 compared)\r\n", Verdict);
     Say(&T, "all (%ux%u): ", C->Width, C->Height);
     SayCounts(&T, &C->All);
-    Say(&T, "draws (flags: 1 drawn, 2 pattern, 4 missing, 8 zeroed, 0x10 approximate, 0x20 clear; why: w64rj.h "
-        "W64RJ_W_*):\r\n");
+    Say(&T, "draws (flags: 1 drawn, 2 pattern, 4 missing, 8 zeroed, 0x10 approximate, 0x20 clear, 0x40 surface; why: "
+        "w64rj.h W64RJ_W_*):\r\n");
     for (i = 0; i < I->Draws && i < W64RJ_A1_DRAWS; i++) {
         const W64RJ_A1DRAW *D = &I->Draw[i];
 
@@ -342,7 +599,7 @@ static ULONG RplA1(const W64RJ_HEADER *H, const W64RJ_A1INFO *I, const UCHAR *T1
     }
 
     /* the files */
-    if (NT_SUCCESS(RplWrite(H->Kind, L"txt", T.Buf, (ULONG)T.At))) {
+    if (NT_SUCCESS(RplWrite(Name, L"txt", T.Buf, (ULONG)T.At))) {
         *Files |= 1u << 3;
     }
     RtlZeroMemory(Th, sizeof(*Th));
@@ -354,25 +611,25 @@ static ULONG RplA1(const W64RJ_HEADER *H, const W64RJ_A1INFO *I, const UCHAR *T1
     Th->Frame = H->Frame;
     Th->HaveReference = Ref != NULL;
     Th->All = C->All;
-    if (NT_SUCCESS(RplWrite(H->Kind, L"tiles", Th, sizeof(*Th) + C->TilesX * C->TilesY * sizeof(W64RJ_TILE)))) {
+    if (NT_SUCCESS(RplWrite(Name, L"tiles", Th, sizeof(*Th) + C->TilesX * C->TilesY * sizeof(W64RJ_TILE)))) {
         *Files |= 1u << 4;
     }
     W4 = C->Width / W64RJ_REDUCE;
     H4 = C->Height / W64RJ_REDUCE;
-    if (NT_SUCCESS(RplWrite(H->Kind, L"gpu4.bgra", Gpu4, W4 * H4 * 4))) {
+    if (NT_SUCCESS(RplWrite(Name, L"gpu4.bgra", Gpu4, W4 * H4 * 4))) {
         *Files |= 1u << 5;
     }
-    if (Ref != NULL && NT_SUCCESS(RplWrite(H->Kind, L"ref4.bgra", Ref4, W4 * H4 * 4))) {
+    if (Ref != NULL && NT_SUCCESS(RplWrite(Name, L"ref4.bgra", Ref4, W4 * H4 * 4))) {
         *Files |= 1u << 6;
     }
-    if (NT_SUCCESS(RplWrite(H->Kind, L"mask4", Mask4, W4 * H4))) {
+    if (NT_SUCCESS(RplWrite(Name, L"mask4", Mask4, W4 * H4))) {
         *Files |= 1u << 7;
     }
-    if (gUmdConfig & W64UMD_CFG_REPLAY_FILES) {
-        if (NT_SUCCESS(RplWrite(H->Kind, L"pass2.bgra", T2, H->TargetStride * H->TargetHeight))) {
+    if (!Loop && (gUmdConfig & W64UMD_CFG_REPLAY_FILES)) {
+        if (NT_SUCCESS(RplWrite(Name, L"pass2.bgra", T2, H->TargetStride * H->TargetHeight))) {
             *Files |= 1u << 8;
         }
-        if (Ref != NULL && NT_SUCCESS(RplWrite(H->Kind, L"ref.bgra", Ref, gRefWidth * 4 * gRefHeight))) {
+        if (Ref != NULL && NT_SUCCESS(RplWrite(Name, L"ref.bgra", Ref, gRefWidth * 4 * gRefHeight))) {
             *Files |= 1u << 9;
         }
     }
@@ -399,14 +656,16 @@ Out:
     return Verdict;
 }
 
-/* the job, start to end (our thread, PASSIVE_LEVEL) */
-static VOID RplRun(UCHAR *Job, ULONG Bytes)
+/* ---------------------------------------------------------------------------------------------------------------- */
+/* a job, start to end (our thread, PASSIVE_LEVEL). Loop (B0): no traces but failures, no files but a bad one's      */
+
+static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
 {
     W64CSF_INTERFACE If;
     W64CSF_VM *Vm = NULL;
     W64CSF_BO Bo[W64RJ_BUFFERS_MOST];
     UCHAR *Cpu[W64RJ_BUFFERS_MOST];
-    ULONG64 Va[W64RJ_BUFFERS_MOST], T0 = Us();
+    ULONG64 Va[W64RJ_BUFFERS_MOST], T0 = Us(), T1 = 0;
     W64GPU_INFO Info, After;
     W64GPU_HEAP Heap;
     W64GPU_RESULT R;
@@ -420,9 +679,11 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes)
     UCHAR *Target = NULL, *Target2 = NULL;
     const W64RJ_A1INFO *A1 = NULL;
     ULONG i, Files = 0, TargetBytes = 0, Verdict = 0;
+    LARGE_INTEGER Wait;
     NTSTATUS Status;
     int Check;
 
+    RtlZeroMemory(O, sizeof(*O));
     RtlZeroMemory(&Res, sizeof(Res));
     RtlZeroMemory(&Heap, sizeof(Heap));
     RtlZeroMemory(&R, sizeof(R));
@@ -431,7 +692,10 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes)
     Res.Magic = W64RJ_RESULT_MAGIC;
     Res.Kind = H->Kind;
     Res.Stage = W64RJ_S_RECEIVED;
-    RPL_TRACE("RPLR", ((ULONG64)H->Kind << 32) | Bytes, ((ULONG64)H->Crc32 << 32) | H->Flags);
+    O->Frame = Bytes >= sizeof(*H) ? H->Frame : 0;
+    if (!Loop) {
+        RPL_TRACE("RPLR", ((ULONG64)H->Kind << 32) | Bytes, ((ULONG64)H->Crc32 << 32) | H->Flags);
+    }
 
     Check = w64rj_check(Job, Bytes, &V);
     if (Check != 0) {
@@ -448,6 +712,7 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes)
             RPL_FAIL(RPLX_INFO, V.InfoBytes);
             goto Done;
         }
+        O->SurfWanted = 2 * A1->Surfaces;
     }
     Res.Stage = W64RJ_S_CHECKED;
 
@@ -517,14 +782,27 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes)
         }
     }
     Res.Stage = W64RJ_S_BUFFERS;
-    RPL_TRACE("RPLB", ((ULONG64)H->Buffers << 32) | H->Relocs, Heap.ContextVa);
-    w64rj_load(&V, Cpu, Va, Heap.ContextVa, Heap.FirstChunkVa);
+    if (!Loop) {
+        RPL_TRACE("RPLB", ((ULONG64)H->Buffers << 32) | H->Relocs, Heap.ContextVa);
+    }
+    /* A2: the marked frame's surfaces, once their copy is done */
+    if (A1 != NULL && A1->Surfaces != 0 && gCycleInit == 2 && gRefFrame == H->Frame && gSurfCopying) {
+        Wait.QuadPart = -10000ll * W64_SURF_WAIT_MS;
+        (VOID)KeWaitForSingleObject(&gSurfDone, Executive, KernelMode, FALSE, &Wait);
+    }
+    w64rj_load_ex(&V, Cpu, Va, Heap.ContextVa, Heap.FirstChunkVa, RplSurfRead,
+                  (gCycleInit == 2 && gRefFrame == H->Frame) ? (PVOID)1 : NULL, &O->SurfRead);
     KeMemoryBarrier();
     Res.Stage = W64RJ_S_RELOCATED;
     Res.SetupUs = (ULONG)(Us() - T0);
+    if (!Loop && A1 != NULL && A1->Surfaces != 0) {
+        RPL_TRACE("RPLV", ((ULONG64)O->SurfWanted << 32) | O->SurfRead,
+                  gSurfN != 0 ? ((ULONG64)gSurf[0].Km << 32) | gSurf[0].Ms : 0);
+    }
 
     /* the one submission */
     Status = w64csf_submit(&If, Vm, Va[H->StreamBuffer] + H->StreamOffset, H->StreamBytes, H->TimeoutMs, &R);
+    T1 = Us();
     Res.Status = Status;
     Res.JobStatus = R.Status;
     Res.Microseconds = R.Microseconds;
@@ -537,14 +815,16 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes)
         goto Done;
     }
     Res.Stage = W64RJ_S_SUBMITTED;
-    RPL_TRACE("RPLS", ((ULONG64)(ULONG)R.Status << 32) | R.Microseconds, ((ULONG64)R.Fault << 32) | R.Extract);
+    if (!Loop) {
+        RPL_TRACE("RPLS", ((ULONG64)(ULONG)R.Status << 32) | R.Microseconds, ((ULONG64)R.Fault << 32) | R.Extract);
+    }
     if (R.Status != 0 || R.FaultAddress != 0) {
         RPL_TRACE("RPLF", R.FaultAddress, R.Fault);
     }
     (VOID)w64csf_info(&If, &After);
     Res.Restarts = After.Restarts;
 
-    /* the target, read back whatever the job's status (what it wrote so far is the evidence) */
+    /* the target(s), read back whatever the job's status (what it wrote so far is the evidence) */
     TargetBytes = H->TargetStride * H->TargetHeight;
     Target = (UCHAR *)ExAllocatePoolWithTag(PagedPool, TargetBytes, W64_RPL_TAG);
     if (A1 != NULL) {
@@ -558,7 +838,9 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes)
     if (Target != NULL) {
         RtlCopyMemory(Target, Cpu[H->TargetBuffer], TargetBytes);
         w64rj_stats(H, Target, &Res);
-        RPL_TRACE("RPLC", ((ULONG64)Res.TargetCrc << 32) | Res.Expected, ((ULONG64)Res.Clear << 32) | Res.Other);
+        if (!Loop) {
+            RPL_TRACE("RPLC", ((ULONG64)Res.TargetCrc << 32) | Res.Expected, ((ULONG64)Res.Clear << 32) | Res.Other);
+        }
     } else {
         RPL_FAIL(RPLX_MEMORY, TargetBytes);
     }
@@ -573,25 +855,37 @@ Done:
     }
     Res.Pass = Target != NULL ? w64rj_passed(H, &Res) : 0;
     if (A1 != NULL && Target != NULL && Target2 != NULL) {
-        Verdict = RplA1(H, A1, Target, Target2, &Res, &Files);
+        Verdict = RplA1(H, A1, Target, Target2, &Res, &Files, Loop, O);
         Res.Pass = Res.Pass ? Verdict : 0;
         Res.Reserved[0] = Verdict;
         Res.Reserved[1] = (ULONG)gRefState;
     } else if (A1 != NULL) {
         Res.Pass = 0;
     }
-    if (Target != NULL && (A1 == NULL || (gUmdConfig & W64UMD_CFG_REPLAY_FILES)) &&
-        NT_SUCCESS(RplWrite(H->Kind, L"bgra", Target, TargetBytes))) {
-        Files |= 1;
+    O->Stage = Res.Stage;
+    O->Status = Res.Status;
+    O->JobStatus = Res.JobStatus;
+    O->Fault = Res.Fault;
+    O->FaultAddress = Res.FaultAddress;
+    O->Pass = Res.Pass;
+    O->SetupUs = Res.SetupUs;
+    O->GpuUs = Res.Microseconds;
+    O->CompareUs = T1 != 0 ? (ULONG)(Us() - T1) : 0;
+    if (!Loop) {
+        if (Target != NULL && (A1 == NULL || (gUmdConfig & W64UMD_CFG_REPLAY_FILES)) &&
+            NT_SUCCESS(RplWrite(KindName(H->Kind), L"bgra", Target, TargetBytes))) {
+            Files |= 1;
+        }
+        if (NT_SUCCESS(RplWrite(KindName(H->Kind), L"res", &Res, sizeof(Res)))) {
+            Files |= 2;
+        }
+        if (NT_SUCCESS(RplWrite(KindName(H->Kind), L"job", Job, Bytes))) {
+            Files |= 4;
+        }
+        RPL_TRACE("RPLP", ((ULONG64)Res.Pass << 32) | Res.Sentinels, ((ULONG64)(ULONG)Res.Stage << 32) | Files);
+        RPL_TRACE("RPLT", ((ULONG64)Res.SetupUs << 32) | Res.GpuJobsBefore,
+                  ((ULONG64)After.Restarts << 32) | After.HeapGrows);
     }
-    if (NT_SUCCESS(RplWrite(H->Kind, L"res", &Res, sizeof(Res)))) {
-        Files |= 2;
-    }
-    if (NT_SUCCESS(RplWrite(H->Kind, L"job", Job, Bytes))) {
-        Files |= 4;
-    }
-    RPL_TRACE("RPLP", ((ULONG64)Res.Pass << 32) | Res.Sentinels, ((ULONG64)(ULONG)Res.Stage << 32) | Files);
-    RPL_TRACE("RPLT", ((ULONG64)Res.SetupUs << 32) | Res.GpuJobsBefore, ((ULONG64)After.Restarts << 32) | After.HeapGrows);
     if (Target != NULL) {
         ExFreePoolWithTag(Target, W64_RPL_TAG);
     }
@@ -602,10 +896,17 @@ Done:
 
 static VOID W64ReplayThread(PVOID Context)
 {
+    RPL_OUT O;
+
     UNREFERENCED_PARAMETER(Context);
-    RplRun(gRplBuf, gRplTotal);
+    RplRun(gRplBuf, gRplTotal, FALSE, &O);
     ExFreePoolWithTag(gRplBuf, W64_RPL_TAG);
     gRplBuf = NULL;
+    if (gCycleInit == 2) {
+        ExAcquireFastMutex(&gCycleLock);
+        (VOID)CycleReset(TRUE);                         /* the reference and the surfaces: not needed any more */
+        ExReleaseFastMutex(&gCycleLock);
+    }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
@@ -710,4 +1011,226 @@ NTSTATUS W64ReplayEscape(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULON
         }
     }
     return Status;
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+/* step B0: the loop                                                                                                */
+
+typedef struct _RPL_LOOPJOB {
+    UCHAR  *Job;
+    ULONG   Bytes;
+} RPL_LOOPJOB;
+
+static VOID SayRange(RPL_TEXT *T, const CHAR *What, const W64RJ_RANGE *R)
+{
+    Say(T, "  %-34s n %5u  min %8u  avg %8u  max %8u\r\n", What, R->N, R->N != 0 ? R->Min : 0, w64rj_range_avg(R),
+        R->Max);
+}
+
+/* C:\Data\Woa64Replay-B0.txt from the statistics (the loop's thread) */
+static VOID LoopSummary(VOID)
+{
+    static const CHAR *const Stops[] = { "running", "stopped: a job faulted", "stopped: a job timed out",
+                                         "stopped: a job could not be run", "stopped: switched off" };
+    const W64RJ_LOOP *L = &gLoop;
+    RPL_TEXT T;
+    ULONG i;
+
+    T.Size = 0x2000;
+    T.At = 0;
+    T.Buf = (CHAR *)ExAllocatePoolWithTag(PagedPool, T.Size, W64_RPL_TAG);
+    if (T.Buf == NULL) {
+        return;
+    }
+    T.Buf[0] = 0;
+    Say(&T, "Woa64Replay B0: every %u frames of dwm; %s\r\n", L->Every, Stops[L->Stopped <= 4 ? L->Stopped : 0]);
+    Say(&T, "jobs %u, replays run %u, dropped %u (busy, or their frame not marked), last frame %u\r\n", L->Jobs,
+        L->Replays, L->Busy, L->LastFrame);
+    Say(&T, "verdicts: 2 (all within 1) %u, 1 (at most 1/1000 off) %u, 0 %u; without a reference %u\r\n",
+        L->Verdict[2], L->Verdict[1], L->Verdict[0], L->NoReference);
+    Say(&T, "pixels over all replays: compared %llu, different %llu, tainted %llu; worst replay: %u different "
+        "(frame %u)\r\n", L->Compared, L->Different, L->Tainted, L->WorstDifferent, L->WorstFrame);
+    Say(&T, "surface records %u, filled from the surface %u\r\n", L->SurfacesWanted, L->SurfacesRead);
+    Say(&T, "no job (the UMD's reasons, w64umd_esc.h):");
+    for (i = 0; i < W64RJ_WHYS; i++) {
+        if (L->Refused[i] != 0) {
+            Say(&T, " why %u: %u", i, L->Refused[i]);
+        }
+    }
+    Say(&T, "\r\ntimes (us; ms where said):\r\n");
+    SayRange(&T, "UMD capture on the present path", &L->CaptureUs);
+    SayRange(&T, "UMD build (compile thread)", &L->BuildUs);
+    SayRange(&T, "UMD job escape (previous job)", &L->SendUs);
+    SayRange(&T, "buffers made, filled, relocated", &L->SetupUs);
+    SayRange(&T, "GPU", &L->GpuUs);
+    SayRange(&T, "read back and compared", &L->CompareUs);
+    SayRange(&T, "reference copied after mark (ms)", &L->RefMs);
+    SayRange(&T, "surface copied after mark (ms)", &L->SurfMs);
+    if (L->Stopped != 0) {
+        Say(&T, "stop: frame %u, stage %d, status %08x, job status %08x, fault %08x at %llx\r\n", L->StopFrame,
+            (LONG)L->StopStage, (ULONG)L->StopStatus, (ULONG)L->StopJobStatus, L->StopFault, L->StopFaultAddress);
+    }
+    (VOID)RplWrite(L"B0", L"txt", T.Buf, (ULONG)T.At);
+    ExFreePoolWithTag(T.Buf, W64_RPL_TAG);
+}
+
+static VOID W64LoopThread(PVOID Context)
+{
+    RPL_LOOPJOB *J = (RPL_LOOPJOB *)Context;
+    RPL_OUT O;
+    ULONG Stop, i;
+
+    RplRun(J->Job, J->Bytes, TRUE, &O);
+    Stop = w64rj_loop_replay(&gLoop, O.Frame, O.Stage, O.Status, O.JobStatus, O.Fault, O.FaultAddress,
+                             O.Compared ? &O.All : NULL, O.HaveRef);
+    if (O.Stage >= W64RJ_S_RELOCATED || O.Stage <= -W64RJ_S_SUBMITTED) {
+        w64rj_range_add(&gLoop.SetupUs, O.SetupUs);
+    }
+    if (O.Stage >= W64RJ_S_SUBMITTED) {
+        w64rj_range_add(&gLoop.GpuUs, O.GpuUs);
+        w64rj_range_add(&gLoop.CompareUs, O.CompareUs);
+    }
+    if (O.HaveRef) {
+        w64rj_range_add(&gLoop.RefMs, O.RefMs);
+    }
+    gLoop.SurfacesWanted += O.SurfWanted;
+    gLoop.SurfacesRead += O.SurfRead;
+    ExAcquireFastMutex(&gCycleLock);                    /* (a mark only tries it: it says busy meanwhile) */
+    if (!gSurfCopying) {
+        for (i = 0; i < gSurfN; i++) {
+            if (NT_SUCCESS(gSurf[i].Status) && gSurf[i].Data != NULL) {
+                w64rj_range_add(&gLoop.SurfMs, gSurf[i].Ms);
+            }
+        }
+    }
+    (VOID)CycleReset(TRUE);
+    ExReleaseFastMutex(&gCycleLock);
+    if (Stop != 0) {
+        InterlockedExchange(&gLoopStop, (LONG)Stop);
+        LOOP_TRACE("RPLZ", ((ULONG64)Stop << 32) | gLoop.Replays, ((ULONG64)(ULONG)O.JobStatus << 32) | O.Fault);
+        LoopSummary();
+    } else if (gLoop.Replays == 1 || gLoop.Replays % 10 == 0) {
+        if (gLoop.Replays % 10 == 0) {
+            LOOP_TRACE("RPLL", ((ULONG64)gLoop.Replays << 32) | gLoop.Verdict[2],
+                       ((ULONG64)(gLoop.Verdict[1] + gLoop.Verdict[0]) << 32) | gLoop.WorstDifferent);
+        }
+        LoopSummary();
+    }
+    ExFreePoolWithTag(J->Job, W64_RPL_TAG);
+    ExFreePoolWithTag(J, W64_RPL_TAG);
+    InterlockedExchange(&gLoopBusy, 0);
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+/* escape W64UMD_ESC_JOB (PASSIVE_LEVEL, dwm's thread): the job is copied from dwm here, run on a thread of its own */
+NTSTATUS W64ReplayJob(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULONG64 Name)
+{
+    W64UMD_JOB J;
+    RPL_LOOPJOB *Lj = NULL;
+    UCHAR *Buf = NULL;
+    OBJECT_ATTRIBUTES Oa;
+    HANDLE Thread;
+    LONG Answer;
+    NTSTATUS Status;
+
+    if (Size != sizeof(J) || Name != W64_DWM_NAME) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    __try {
+        if (User) {
+            ProbeForWrite(p->pPrivateDriverData, Size, sizeof(UCHAR));
+        }
+        RtlCopyMemory(&J, p->pPrivateDriverData, sizeof(J));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (J.Size != sizeof(J)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (!CycleInit() || !ExTryToAcquireFastMutex(&gCycleLock)) {
+        Answer = W64UMD_JOB_BUSY;                       /* (the loop's thread is ending its job) */
+        goto Reply;
+    }
+    if (!(gUmdConfig & W64UMD_CFG_REPLAY_LOOP) || (gUmdConfig & W64UMD_CFG_NO_REPLAY)) {
+        if (gLoop.Stopped == 0) {
+            gLoop.Stopped = W64RJ_STOP_OFF;
+        }
+        Answer = W64UMD_JOB_STOPPED;
+    } else if (gLoopStop != 0) {
+        Answer = W64UMD_JOB_STOPPED;
+    } else if (J.Bytes == 0) {
+        w64rj_loop_refused(&gLoop, J.Why);
+        if (gLoopBusy == 0 && gRefFrame == J.Frame) {
+            (VOID)CycleReset(FALSE);                    /* its mark is done with */
+        }
+        Answer = W64UMD_JOB_ACCEPTED;
+    } else if (J.Bytes < sizeof(W64RJ_HEADER) || J.Bytes > W64UMD_REPLAY_LIMIT || J.Data == 0) {
+        Answer = W64UMD_JOB_REFUSED;
+    } else {
+        gLoop.Jobs++;
+        gLoop.Every = W64UMD_CFG_REPLAY_EVERY(gUmdConfig);
+        w64rj_range_add(&gLoop.CaptureUs, J.CaptureUs);
+        w64rj_range_add(&gLoop.BuildUs, J.BuildUs);
+        if (J.SendUs != 0) {
+            w64rj_range_add(&gLoop.SendUs, J.SendUs);
+        }
+        if (InterlockedCompareExchange(&gLoopBusy, 1, 0) != 0) {
+            gLoop.Busy++;
+            Answer = W64UMD_JOB_BUSY;
+        } else if (gRefState == REF_NONE || gRefFrame != J.Frame) {
+            gLoop.Busy++;                               /* its frame was not marked (a job ran then): dropped */
+            InterlockedExchange(&gLoopBusy, 0);
+            Answer = W64UMD_JOB_BUSY;
+        } else {
+            Answer = W64UMD_JOB_ACCEPTED;
+            Buf = (UCHAR *)ExAllocatePoolWithTag(PagedPool, J.Bytes, W64_RPL_TAG);
+            Lj = (RPL_LOOPJOB *)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*Lj), W64_RPL_TAG);
+            Status = Buf != NULL && Lj != NULL ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+            if (NT_SUCCESS(Status)) {
+                __try {
+                    ProbeForRead((PVOID)(ULONG_PTR)J.Data, J.Bytes, sizeof(UCHAR));
+                    RtlCopyMemory(Buf, (const VOID *)(ULONG_PTR)J.Data, J.Bytes);
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                    Status = STATUS_INVALID_PARAMETER;
+                    Answer = W64UMD_JOB_REFUSED;
+                }
+            }
+            if (NT_SUCCESS(Status)) {
+                Lj->Job = Buf;
+                Lj->Bytes = J.Bytes;
+                InitializeObjectAttributes(&Oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+                Status = PsCreateSystemThread(&Thread, THREAD_ALL_ACCESS, &Oa, NULL, NULL, W64LoopThread, Lj);
+                if (NT_SUCCESS(Status)) {
+                    ZwClose(Thread);
+                    if (InterlockedCompareExchange(&gLoopStarted, 1, 0) == 0) {
+                        LOOP_TRACE("RPLO", ((ULONG64)gLoop.Every << 32) | J.Frame, 0);
+                    }
+                } else {
+                    RPL_FAIL(RPLX_THREAD, Status);
+                    Answer = W64UMD_JOB_BUSY;
+                }
+            } else if (Answer == W64UMD_JOB_ACCEPTED) {
+                Answer = W64UMD_JOB_BUSY;               /* no memory now: dropped */
+            }
+            if (!NT_SUCCESS(Status)) {
+                if (Buf != NULL) {
+                    ExFreePoolWithTag(Buf, W64_RPL_TAG);
+                }
+                if (Lj != NULL) {
+                    ExFreePoolWithTag(Lj, W64_RPL_TAG);
+                }
+                (VOID)CycleReset(FALSE);
+                InterlockedExchange(&gLoopBusy, 0);
+            }
+        }
+    }
+    ExReleaseFastMutex(&gCycleLock);
+Reply:
+    J.Answer = Answer;
+    __try {
+        RtlCopyMemory(p->pPrivateDriverData, &J, sizeof(J));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_SUCCESS;
 }

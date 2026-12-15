@@ -31,6 +31,8 @@
 #define W64C_S_EXACT        1u          /* every byte as the process gave it to the rasterizer */
 #define W64C_S_ZEROED       2u          /* created without data and not written whole since: unwritten bytes taken as 0 */
 #define W64C_S_UNKNOWN      3u          /* no content (no shadow, or written by something not shadowed) */
+#define W64C_S_SURFACE      4u          /* a surface of another process (opened) the miniport reads at the replay: Km,
+                                           W, H and Format as the miniport described it, no Data */
 
 typedef struct W64C_SNAP {
     ULONG   Id, Version;                /* the resource and its write count when the snapshot was taken */
@@ -40,6 +42,7 @@ typedef struct W64C_SNAP {
     ULONG   Pitch;                      /* bytes a row of Data */
     ULONG   Bytes;                      /* of Data, 0: none */
     ULONG   Bind;                       /* D3D10_DDI_RESOURCE_BIND_FLAG */
+    ULONG   Km;                         /* W64C_S_SURFACE: the allocation's kernel handle in this process */
     UCHAR  *Data;
 } W64C_SNAP;
 
@@ -81,6 +84,7 @@ typedef struct W64U_CAPTURE {
     ULONG   Draws, Cut;                 /* Cut: draws past W64C_DRAWS */
     ULONG   Snaps, SnapBytes, SnapsDropped; /* SnapsDropped: no room (their draws read W64C_S_UNKNOWN) */
     ULONG   Shadows, ShadowBytes, ShadowsRefused;   /* the shadows when it was taken */
+    ULONG   CaptureUs;                  /* its own time on the present path (draws, clears, the present) */
     W64C_DRAW Draw[W64C_DRAWS];
     W64C_SNAP Snap[W64C_SNAPS];
     W64UMD_BLEND   Blend[W64C_BLENDS];

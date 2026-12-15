@@ -830,8 +830,15 @@ static void kernel_vm_bos_are_kernel_mapped_and_freed_with_it(void)
     CHECK(w64csf_bo_create(&I, Vm, W64CSF_BO_MOST + 1, 0, &B) == STATUS_INVALID_PARAMETER && B.Cpu == NULL);
     CHECK(w64csf_bo_create(&I, Vm, 0, 0, &B) == STATUS_INVALID_PARAMETER);
     CHECK(w64csf_bo_create(&I, Vm, 4096, BO_KERNEL, &B) == STATUS_INVALID_PARAMETER);
-    CHECK(w64csf_bo_create(&I, Vm, W64CSF_BO_MOST, 0, &B) == STATUS_SUCCESS);
-    CHECK(w64csf_bo_create(&I, Vm, W64CSF_BO_MOST, 0, &B) == STATUS_QUOTA_EXCEEDED);
+    {
+        /* as many whole objects as the space's bytes (W64GPU_CLIENT_MOST) allow, then the quota */
+        ULONG n = 0;
+        NTSTATUS St;
+        while ((St = w64csf_bo_create(&I, Vm, W64CSF_BO_MOST, 0, &B)) == STATUS_SUCCESS && n < 64) {
+            n++;
+        }
+        CHECK(St == STATUS_QUOTA_EXCEEDED && n >= 1 && n == W64GPU_CLIENT_MOST / W64CSF_BO_MOST - 1);
+    }
     kshim.FailKernelMap = 1;
     CHECK(w64csf_bo_create(&I, Vm, 4096, 0, &B) == STATUS_INSUFFICIENT_RESOURCES);
     CHECK(w64csf_heap_create(&I, Vm, 0x20000, 2, &H) == STATUS_SUCCESS && H.Chunks == 2);

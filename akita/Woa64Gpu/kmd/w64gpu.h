@@ -48,7 +48,8 @@
 #define W64GPU_CLIENT_VA        0x100000000ULL  /* a client's buffer objects are at and above this GPU address */
 #define W64GPU_BO_MOST          0x1000000u      /* bytes of one buffer object */
 #define W64GPU_BOS_MOST         64u             /* buffer objects of a client */
-#define W64GPU_CLIENT_MOST      0x4000000u      /* bytes of all of a client's buffer objects */
+#define W64GPU_CLIENT_MOST      0x8000000u      /* bytes of all of a client's buffer objects (a replay job of
+                                                   the display driver: two targets and two copies of a surface) */
 #define W64GPU_BO_EXECUTE       1u              /* shader code: the GPU executes it and cannot write it */
 #define W64GPU_STREAM_MOST      0x10000u        /* bytes of a submitted command stream */
 #define W64GPU_SHADER_MOST      0x4000u         /* bytes of code */

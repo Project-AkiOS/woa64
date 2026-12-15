@@ -155,6 +155,11 @@ static __inline int w64rj_check(const void *Job, ULONG Bytes, W64RJ_VIEW *V)
             Data = ((ULONG64)R->Bytes + 7) & ~7ull;
         } else if (R->Type == W64RJ_R_DATA) {
             Data = ((ULONG64)R->Bytes + 7) & ~7ull;
+        } else if (R->Type == W64RJ_R_SURFACE) {
+            if ((R->Offset & 3) != 0 || R->A == 0 || R->B == 0 || R->C == 0 || R->B > 8192 || R->C > 8192 ||
+                (ULONG64)R->D < (ULONG64)R->B * 4 || (R->D & 3) != 0 || (ULONG64)R->D * R->C > R->Bytes) {
+                return W64RJ_E_RECORD;
+            }
         } else if (R->Type == W64RJ_R_FILL) {
             if ((R->Offset & 3) != 0 || (R->A != W64RJ_P_WORD && R->A != W64RJ_P_CHECKER) ||
                 (R->A == W64RJ_P_WORD && (R->Bytes & 3) != 0) ||
@@ -176,12 +181,22 @@ static __inline int w64rj_check(const void *Job, ULONG Bytes, W64RJ_VIEW *V)
     return 0;
 }
 
+/* A surface record's content (W64RJ_R_SURFACE): Read copies the surface Handle, Width x Height 32-bit pixels, into
+ * Dst (rows of Pitch bytes) and returns 1, or 0 when it cannot (the record's pattern then) */
+typedef int (*W64RJ_SURFACE_READ)(void *Ctx, ULONG Handle, UCHAR *Dst, ULONG Pitch, ULONG Width, ULONG Height);
+
 /* Fills the buffers (Cpu[i]: buffer i's memory, zeroed, at least its Bytes) from the records, then writes the
- * relocations with the buffers' GPU addresses Va[i] (and the heap's). The job must have passed w64rj_check. */
-static __inline void w64rj_load(const W64RJ_VIEW *V, UCHAR *const *Cpu, const ULONG64 *Va, ULONG64 HeapVa, ULONG64 ChunkVa)
+ * relocations with the buffers' GPU addresses Va[i] (and the heap's). The job must have passed w64rj_check. Surface
+ * records through Read (NULL: their patterns); *Surfaces (may be NULL) counts the records Read filled. */
+static __inline void w64rj_load_ex(const W64RJ_VIEW *V, UCHAR *const *Cpu, const ULONG64 *Va, ULONG64 HeapVa,
+                                   ULONG64 ChunkVa, W64RJ_SURFACE_READ Read, void *Ctx, ULONG *Surfaces)
 {
     const UCHAR *P = V->Rec;
     ULONG i, x, y;
+
+    if (Surfaces != 0) {
+        *Surfaces = 0;
+    }
 
     for (i = 0; i < V->H->Records; i++) {
         const W64RJ_RECORD *R = (const W64RJ_RECORD *)P;
@@ -196,7 +211,11 @@ static __inline void w64rj_load(const W64RJ_VIEW *V, UCHAR *const *Cpu, const UL
             P += sizeof(*R) + (((ULONG64)R->Bytes + 7) & ~7ull);
             continue;
         }
-        if (R->A == W64RJ_P_WORD) {
+        if (R->Type == W64RJ_R_SURFACE && Read != 0 && Read(Ctx, R->A, Dst, R->D, R->B, R->C)) {
+            if (Surfaces != 0) {
+                (*Surfaces)++;
+            }
+        } else if (R->Type == W64RJ_R_FILL && R->A == W64RJ_P_WORD) {
             for (x = 0; x < R->Bytes / 4; x++) {
                 ((volatile ULONG *)Dst)[x] = R->E;
             }
@@ -220,6 +239,11 @@ static __inline void w64rj_load(const W64RJ_VIEW *V, UCHAR *const *Cpu, const UL
 
         *W = (*W & ~(Mask << R->Bit)) | Field << R->Bit;
     }
+}
+
+static __inline void w64rj_load(const W64RJ_VIEW *V, UCHAR *const *Cpu, const ULONG64 *Va, ULONG64 HeapVa, ULONG64 ChunkVa)
+{
+    w64rj_load_ex(V, Cpu, Va, HeapVa, ChunkVa, 0, 0, 0);
 }
 
 /* the target as read back (rows of TargetStride bytes, the first TargetWidth pixels of each counted): its CRC and

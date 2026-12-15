@@ -326,11 +326,160 @@ static ULONG Build(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
     return Size >= 5000 ? 5000 : 0;
 }
 
-static void Mark(void *hDevice, ULONG Frame)
+static ULONG gMarkSurfaces;
+
+static void Mark(void *hDevice, ULONG Frame, const ULONG *Km, ULONG Surfaces)
+{
+    (void)hDevice;
+    (void)Km;
+    gMarkFrame = Frame;
+    gMarkSurfaces = Surfaces;
+    gMarks++;
+}
+
+/* -------------------------------------------------------------------------------------------------------------- */
+/* 6: steps A2 and B0 (run as "observe_test loop", its own process: the observers are set up once): a shared surface
+   of another process opened and drawn from, described by the miniport and captured as a surface; every 2nd frame
+   captured, built and sent from the present, until the miniport says it stopped                                  */
+
+#define LOOP_KM         0x40000123u
+static ULONG gDescribes, gJobs, gJobFrame[16], gJobBytes[16], gStopAfter = 4, gMarkKm, gSurfSnaps;
+
+static int Describe(void *hDevice, ULONG Km, ULONG *W, ULONG *H, ULONG *Format)
+{
+    (void)hDevice;
+    gDescribes++;
+    if (Km != LOOP_KM) {
+        return -1;
+    }
+    *W = 1440;
+    *H = 3200;
+    *Format = 87;
+    return 0;
+}
+
+static LONG SendJob(void *hDevice, const void *Job, ULONG Bytes, ULONG Why, ULONG Frame, ULONG CaptureUs,
+                    ULONG BuildUs, ULONG SendUs)
+{
+    (void)hDevice; (void)Why; (void)CaptureUs; (void)BuildUs; (void)SendUs;
+    CHECK(Bytes == 0 || (Job != NULL && ((const UCHAR *)Job)[0] == 0xA5), "job content");
+    if (gJobs < 16) {
+        gJobFrame[gJobs] = Frame;
+        gJobBytes[gJobs] = Bytes;
+    }
+    gJobs++;
+    return gJobs >= gStopAfter ? W64UMD_JOB_STOPPED : (gJobs == 2 ? W64UMD_JOB_BUSY : W64UMD_JOB_ACCEPTED);
+}
+
+static void LoopMark(void *hDevice, ULONG Frame, const ULONG *Km, ULONG Surfaces)
 {
     (void)hDevice;
     gMarkFrame = Frame;
+    gMarkKm = Surfaces == 1 ? Km[0] : 0;
     gMarks++;
+}
+
+static ULONG LoopBuild(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
+{
+    ULONG i;
+
+    __atomic_add_fetch(&gBuilds, 1, __ATOMIC_RELAXED);
+    for (i = 0; i < Cap->Snaps; i++) {
+        if (Cap->Snap[i].Status == W64C_S_SURFACE && Cap->Snap[i].Km == LOOP_KM && Cap->Snap[i].W == 1440 &&
+            Cap->Snap[i].H == 3200 && Cap->Snap[i].Data == NULL) {
+            gSurfSnaps++;
+        }
+    }
+    *Why = 0;
+    memset(Out, 0xA5, 64);
+    return Size >= 64 ? 64 : 0;
+}
+
+static int LoopMain(void)
+{
+    W64U_OBS_PLATFORM O;
+    W64D_MIPINFO RtMip = { 1440, 3200, 1, 0, 0, 0 };
+    W64D_CREATERESOURCE Rt;
+    W64D_CREATEVIEW RtvA, SrvA;
+    W64D_OPENRESOURCE Or;
+    ULONG Info[4] = { LOOP_KM, 0, 0, 0 }, i, f, Presents = 0;
+    char hRt[8], hRtv[8], hSh[8], hSrv[8];
+    void *Rtvs[1] = { hRtv }, *Srvs[1] = { hSrv };
+    struct { void *hDevice; } Present = { gDevA };
+
+    memset(&O, 0, sizeof(O));
+    O.Micros = Micros;
+    O.Alloc = Alloc;
+    O.Free = Free;
+    O.StartWorker = StartWorker;
+    O.Wake = Wake;
+    O.Wait = Wait;
+    O.Compile = Compile;
+    O.ModuleOf = ModuleOf;
+    O.FrameOk = FrameOk;
+    O.UptimeMs = UptimeMs;
+    O.Build = LoopBuild;
+    O.ReplayAfterMs = 1000;
+    O.Mark = LoopMark;
+    O.Describe = Describe;
+    O.SendJob = SendJob;
+    O.Config = W64UMD_CFG_REPLAY_LOOP | (2u << 8);
+    w64u_observe_init(&O);
+    for (i = 0; i < DEV_SLOTS; i++) {
+        gTable[i] = (void *)Fake;
+    }
+    for (i = 0; i < W64U_DXGI_WRAP; i++) {
+        gDxgi[i] = (void *)Fake;
+    }
+    CHECK(w64u_wrap_device(IFACE, gTable, DEV_SLOTS, 99) == 0, "wrap");
+    CHECK(w64u_wrap_dxgi(gDxgi, W64U_DXGI_WRAP) == 0, "wrap dxgi");
+    CHECK(w64u_device_add(gDevA, (void *)1, (void *)2, (void *)3), "device A");
+
+    memset(&Rt, 0, sizeof(Rt));
+    Rt.pMipInfoList = &RtMip; Rt.ResourceDimension = 3; Rt.BindFlags = 0x28; Rt.Format = 87;
+    Rt.SampleCount = 1; Rt.MipLevels = 1; Rt.ArraySize = 1;
+    memset(&RtvA, 0, sizeof(RtvA)); RtvA.hDrvResource = hRt; RtvA.Format = 87; RtvA.ResourceDimension = 3;
+    memset(&SrvA, 0, sizeof(SrvA)); SrvA.hDrvResource = hSh; SrvA.Format = 87; SrvA.ResourceDimension = 3;
+    memset(&Or, 0, sizeof(Or));
+    Or.NumAllocations = 1;
+    Or.pOpenAllocationInfo = Info;
+    C(W64D_CREATE_RESOURCE, gDevA, &Rt, hRt, 0);
+    C(W64D_CREATE_RTV, gDevA, &RtvA, hRtv, 0);
+    C(W64D_OPEN_RESOURCE, gDevA, &Or, hSh, 0);
+    CHECK(gDescribes == 1, "the opened surface described: %u", gDescribes);
+    C(W64D_CREATE_SRV, gDevA, &SrvA, hSrv, 0);
+    CALL8(W64D_SET_RENDER_TARGETS, gDevA, Rtvs, 1, 0, 0, 0, 0, 0);
+    C(W64D_PS_SET_SRV, gDevA, 0, 1, Srvs);
+    gUptime = 5000;
+    /* 40 frames, each one draw; a frame built is waited for, as the compile thread would be long done at 60 Hz */
+    for (f = 0; f < 40 && gJobs < 16; f++) {
+        C(W64D_DRAW, gDevA, 3, 0, 0);
+        ((FN)gDxgi[W64D_DXGI_PRESENT])((ULONG64)(uintptr_t)&Present, 0, 0, 0, 0, 0, 0, 0);
+        Presents++;
+        for (i = 0; i < 2000 && w64u_replay_state() == W64U_RP_ARMED; i++) {
+            usleep(1000);
+        }
+    }
+    printf("loop: %u presents, %u marks (last frame %u, surface %08x), %u builds, %u jobs (frames", Presents, gMarks,
+           gMarkFrame, gMarkKm, gBuilds, gJobs);
+    for (i = 0; i < gJobs && i < 16; i++) {
+        printf(" %u", gJobFrame[i]);
+    }
+    printf("), %u surface snapshots\n", gSurfSnaps);
+    /* captured, built and sent 4 times (the 4th answered STOPPED); the next cycle 2 frames after a job's present */
+    CHECK(gJobs == gStopAfter && gMarks == (int)gStopAfter && gBuilds == (int)gStopAfter, "loop: %u jobs, %d marks, "
+          "%d builds", gJobs, gMarks, gBuilds);
+    CHECK(gMarkKm == LOOP_KM && gSurfSnaps == gStopAfter, "loop: surface %08x in the mark, %u snapshots", gMarkKm,
+          gSurfSnaps);
+    for (i = 0; i < gJobs && i < 16; i++) {
+        CHECK(gJobBytes[i] == 64, "job %u: %u bytes", i, gJobBytes[i]);
+        CHECK(i == 0 || gJobFrame[i] >= gJobFrame[i - 1] + 2, "job %u: frame %u after %u", i, gJobFrame[i],
+              gJobFrame[i - 1]);
+    }
+    CHECK(w64u_replay_state() == W64U_RP_SENT && !w64u_wants_after(W64D_DYN_IA_MAP_DISCARD),
+          "stopped: state %u, shadows off", w64u_replay_state());
+    printf("observe loop test %s\n", gFail ? "FAILED" : "passed");
+    return gFail != 0;
 }
 
 int main(int argc, char **argv)
@@ -343,6 +492,9 @@ int main(int argc, char **argv)
 
     sem_init(&gWake, 0, 0);
     w64u_init(&gPlatform);
+    if (argc > 1 && strcmp(argv[1], "loop") == 0) {
+        return LoopMain();
+    }
     memset(&O, 0, sizeof(O));
     O.Micros = Micros;
     O.Alloc = Alloc;
@@ -597,7 +749,8 @@ int main(int argc, char **argv)
             C(W64D_DRAW_INDEXED, gDevA, 3, 3, 0);
             CHECK(w64u_replay_state() == W64U_RP_CAPTURING, "still capturing before the present");
             ((FN)gDxgi[W64D_DXGI_PRESENT])((ULONG64)(uintptr_t)&Present, 0, 0, 0, 0, 0, 0, 0);
-            CHECK(gMarks == 1 && gMarkFrame == 4, "mark: %d, frame %u", gMarks, gMarkFrame);
+            CHECK(gMarks == 1 && gMarkFrame == 4 && gMarkSurfaces == 0, "mark: %d, frame %u, %u surfaces", gMarks,
+                  gMarkFrame, gMarkSurfaces);
             CHECK(!w64u_wants_after(W64D_DYN_IA_MAP_DISCARD), "shadows off after the capture");
         }
         for (i = 0; i < 2000 && w64u_replay_state() != W64U_RP_READY; i++) {

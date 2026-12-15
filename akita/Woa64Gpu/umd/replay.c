@@ -526,6 +526,7 @@ Done:
 #define A1_SENTINEL     0x55555555u
 #define A1_DRAW_ROOM    0x3000u         /* D bytes a draw may need at most */
 #define A1_RELOC_ROOM   160u
+#define A1_SURFS        2u              /* surfaces of other processes a job reads (A2), each a buffer per pass */
 
 /* D3D10_DDI_BLEND / D3D10_DDI_BLEND_OP numbering */
 enum { BL_ZERO = 1, BL_ONE, BL_SRC_COLOR, BL_INV_SRC_COLOR, BL_SRC_ALPHA, BL_INV_SRC_ALPHA, BL_DEST_ALPHA,
@@ -829,6 +830,9 @@ typedef struct A1 {
     W64RJ_A1INFO Info;
     ULONG   W, H, Rt;
     ULONG   Missing, Patterns;
+    /* A2: the surfaces of other processes, read by the miniport into a buffer of each pass (W64RJ_R_SURFACE) */
+    struct { ULONG Km, W, H, Pitch, Buf[2]; } Surf[A1_SURFS];
+    ULONG   NSurf;
 } A1;
 
 static int CompileDxbc(const W64U_JOB *J, const struct w64gpucc_dxbc_options *O, struct w64gpucc_result *R)
@@ -912,6 +916,40 @@ static ULONG PairOf(A1 *a, USHORT Vs, USHORT Ps)
 static const W64C_SNAP *SnapOf(const A1 *a, ULONG s)
 {
     return s < a->Cap->Snaps ? &a->Cap->Snap[s] : NULL;
+}
+
+/* the surface slot of a W64C_S_SURFACE snapshot (made at its first read: a buffer per pass), -1: none (no room) */
+static int SurfOf(A1 *a, const W64C_SNAP *s)
+{
+    ULONG64 All = 0, Pitch, Bytes;
+    ULONG i;
+
+    if (s == NULL || s->Status != W64C_S_SURFACE || s->Km == 0 || s->W == 0 || s->H == 0 || s->W > 4096 ||
+        s->H > 4096) {
+        return -1;
+    }
+    for (i = 0; i < a->NSurf; i++) {
+        if (a->Surf[i].Km == s->Km) {
+            return a->Surf[i].W == s->W && a->Surf[i].H == s->H ? (int)i : -1;
+        }
+    }
+    Pitch = ((ULONG64)s->W * 4 + 63) & ~63ull;
+    Bytes = Pitch * s->H;
+    for (i = 0; i < a->B.NBuf; i++) {
+        All += (a->B.Buf[i].Bytes + 0x1FFFFFull) & ~0x1FFFFFull;
+    }
+    if (a->NSurf == A1_SURFS || Bytes > W64RJ_BUFFER_MOST || a->B.NBuf + 2 > W64RJ_BUFFERS_MOST ||
+        All + 2 * ((Bytes + 0x1FFFFF) & ~0x1FFFFFull) + A1_CHUNKS * A1_CHUNK_BYTES > W64RJ_ALL_MOST) {
+        return -1;
+    }
+    i = a->NSurf++;
+    a->Surf[i].Km = s->Km;
+    a->Surf[i].W = s->W;
+    a->Surf[i].H = s->H;
+    a->Surf[i].Pitch = (ULONG)Pitch;
+    a->Surf[i].Buf[0] = RjbBuffer(&a->B, (ULONG)Bytes, 0);
+    a->Surf[i].Buf[1] = RjbBuffer(&a->B, (ULONG)Bytes, 0);
+    return (int)i;
 }
 
 static int Known(const W64C_SNAP *s)
@@ -1171,6 +1209,15 @@ static ULONG Plan(A1 *a, ULONG i, ULONG *Flags)
         }
         v = &d->Srv[1][k];
         s = SnapOf(a, v->Snap);
+        if (s != NULL && s->Status == W64C_S_SURFACE) {
+            /* another process's surface: the miniport reads it (A2), else a pattern */
+            if (w64u_a1_texture_format(v->Format, &Bytes) != 0 && Bytes == 4 && SurfOf(a, s) >= 0) {
+                *Flags |= W64RJ_D_SURFACE;
+            } else {
+                *Flags |= W64RJ_D_PATTERN;
+            }
+            continue;
+        }
         if (!Known(s) || s->Dim != 3 || w64u_a1_texture_format(v->Format, &Bytes) == 0 ||
             Bytes * s->W != s->Pitch || s->Pitch * s->H != s->Bytes) {
             *Flags |= W64RJ_D_PATTERN;
@@ -1439,11 +1486,20 @@ static void Emit(A1 *a, ULONG i, ULONG *Flags, DRAWOUT *o)
             const W64C_SNAP *s = SnapOf(a, v->Snap);
             ULONG Bytes = 0, Fmt = s != NULL ? w64u_a1_texture_format(v->Format, &Bytes) : 0, Tw, Th, Pitch, Clump;
             int Real = Known(s) && Fmt != 0 && s->Dim == 3 && Where(a, v->Snap, 0, 1, &At);
+            int Sf = Fmt != 0 && Bytes == 4 ? SurfOf(a, s) : -1;
+            ULONG Target = a->Sb;
             if (!((p->F.info.textures_used[0] >> k) & 1)) {
                 continue;
             }
             for (Pass = 0; Pass < 2; Pass++) {
-                if (Real) {
+                Target = a->Sb;
+                if (Sf >= 0) {
+                    Tw = a->Surf[Sf].W;
+                    Th = a->Surf[Sf].H;
+                    Pitch = a->Surf[Sf].Pitch;
+                    Target = a->Surf[Sf].Buf[Pass];
+                    At = 0;
+                } else if (Real) {
                     Tw = s->W;
                     Th = s->H;
                     Pitch = a->Need[v->Snap].Pitch;
@@ -1475,9 +1531,9 @@ static void Emit(A1 *a, ULONG i, ULONG *Flags, DRAWOUT *o)
                     cfg.width = Tw;
                     cfg.height = Th;
                 }
-                RjbAddress(&a->B, a->Db, Plane[Pass] + 32 * k + 8, a->Sb, At);
+                RjbAddress(&a->B, a->Db, Plane[Pass] + 32 * k + 8, Target, At);
             }
-            if (!Real) {
+            if (!Real && Sf < 0) {
                 a->Patterns++;
             }
         }
@@ -1877,6 +1933,7 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
         a->Info.SnapsUnknown += Cap->Snap[i].Status == W64C_S_UNKNOWN;
     }
     a->Info.Shadows = Cap->Shadows;
+    a->Info.Surfaces = a->NSurf;
     {
         W64RJ_RECORD *R = RjbRecord(&a->B, W64RJ_R_INFO, 0, 0, sizeof(a->Info), sizeof(a->Info));
         if (R != NULL) {
@@ -1892,6 +1949,21 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
             W64RJ_A1_SEED1);
     RjbFill(&a->B, a->Sb, A1_S_PAT2, A1_PAT * A1_PAT * 4, W64RJ_P_CHECKER, A1_PAT, A1_PAT, A1_PAT * 4,
             W64RJ_A1_SEED2);
+    for (i = 0; i < a->NSurf; i++) {
+        /* A2: the miniport's copy of each surface, in both passes (each pass's pattern where it has none) */
+        ULONG Pass;
+        for (Pass = 0; Pass < 2; Pass++) {
+            W64RJ_RECORD *R = RjbRecord(&a->B, W64RJ_R_SURFACE, a->Surf[i].Buf[Pass], 0,
+                                        a->Surf[i].Pitch * a->Surf[i].H, 0);
+            if (R != NULL) {
+                R->A = a->Surf[i].Km;
+                R->B = a->Surf[i].W;
+                R->C = a->Surf[i].H;
+                R->D = a->Surf[i].Pitch;
+                R->E = Pass == 0 ? W64RJ_A1_SEED1 : W64RJ_A1_SEED2;
+            }
+        }
+    }
     RjbFill(&a->B, a->T1, 0, a->W * a->H * 4, W64RJ_P_WORD, 0, 0, 0, A1_SENTINEL);
     RjbFill(&a->B, a->T2, 0, a->W * a->H * 4, W64RJ_P_WORD, 0, 0, 0, A1_SENTINEL);
 

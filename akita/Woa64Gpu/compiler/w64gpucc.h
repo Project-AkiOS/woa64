@@ -24,7 +24,7 @@ struct nir_shader;
 
 /* One 32-bit FAU (fast access uniform) word the driver must fill in after its own reserved range. */
 struct w64gpucc_fau_word {
-   uint8_t is_const;  /* 1: value is an immediate; 0: copy UBO ubo, byte offset 4*offset */
+   uint8_t is_const;  /* 1: value is an immediate; 0: copy UBO ubo from byte offset offset */
    uint16_t ubo, offset;
    uint32_t value;
 };

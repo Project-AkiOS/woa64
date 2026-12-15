@@ -278,4 +278,103 @@ static __inline ULONG w64rj_a1_verdict(const W64RJ_COUNTS *All)
     return (ULONG64)All->Different * 1000 <= All->Compared ? 1 : 0;
 }
 
+/* ---------------------------------------------------------------------------------------------------------------- */
+/* step B0: the running statistics of the loop (every Nth frame replayed)                                           */
+
+typedef struct W64RJ_RANGE {
+    ULONG   N, Min, Max;
+    ULONG64 Sum;
+} W64RJ_RANGE;
+
+static __inline void w64rj_range_add(W64RJ_RANGE *R, ULONG V)
+{
+    if (R->N == 0 || V < R->Min) {
+        R->Min = V;
+    }
+    if (V > R->Max) {
+        R->Max = V;
+    }
+    R->N++;
+    R->Sum += V;
+}
+
+static __inline ULONG w64rj_range_avg(const W64RJ_RANGE *R)
+{
+    return R->N != 0 ? (ULONG)(R->Sum / R->N) : 0;
+}
+
+/* why the loop stopped */
+#define W64RJ_STOP_FAULT        1u      /* the job faulted (an address, a fatal stream error) */
+#define W64RJ_STOP_TIMEOUT      2u      /* the job did not finish within its timeout */
+#define W64RJ_STOP_FAILED       3u      /* it could not be run (the job refused, no memory, the GPU not ready) */
+#define W64RJ_STOP_OFF          4u      /* switched off */
+
+#define W64RJ_WHYS              16u
+
+typedef struct W64RJ_LOOP {
+    ULONG   Every;                      /* N */
+    ULONG   Jobs;                       /* escapes with a job */
+    ULONG   Replays;                    /* jobs run */
+    ULONG   Busy;                       /* jobs dropped: the previous one still ran */
+    ULONG   Refused[W64RJ_WHYS];        /* the UMD's reasons for no job (Why; the last entry: any larger) */
+    ULONG   Verdict[3];                 /* w64rj_a1_verdict's of the replays run */
+    ULONG   NoReference;                /* replays without the presented image (compared with nothing) */
+    ULONG   SurfacesWanted, SurfacesRead;   /* surface records, and those filled from the surface */
+    ULONG   WorstDifferent, WorstFrame, LastFrame;
+    ULONG64 Compared, Different, Tainted;   /* over all replays */
+    W64RJ_RANGE CaptureUs, BuildUs, SendUs; /* the UMD's: capture on the present path, build, the job's escape */
+    W64RJ_RANGE SetupUs, GpuUs, CompareUs;  /* the miniport's: buffers made and loaded, the GPU, read back and compared */
+    W64RJ_RANGE RefMs, SurfMs;          /* the reference and the surfaces copied, after the mark */
+    ULONG   Stopped;                    /* W64RJ_STOP_*, 0: running */
+    LONG    StopStatus, StopJobStatus;
+    ULONG   StopFault, StopFrame, StopStage;
+    ULONG64 StopFaultAddress;
+} W64RJ_LOOP;
+
+/* one replay's outcome, into the loop's statistics; returns W64RJ_STOP_* when the loop must stop (0: go on).
+   Stage: W64RJ_S_* reached; Status, JobStatus, Fault, FaultAddress as W64RJ_RESULT; All: the comparison's counts
+   (NULL: none made); HaveRef: compared with the presented image */
+static __inline ULONG w64rj_loop_replay(W64RJ_LOOP *L, ULONG Frame, LONG Stage, LONG Status, LONG JobStatus,
+                                        ULONG Fault, ULONG64 FaultAddress, const W64RJ_COUNTS *All, int HaveRef)
+{
+    ULONG Stop = 0, V;
+
+    L->Replays++;
+    L->LastFrame = Frame;
+    if (JobStatus == (LONG)0xC00000B5 /* STATUS_IO_TIMEOUT */) {
+        Stop = W64RJ_STOP_TIMEOUT;
+    } else if (JobStatus != 0 || FaultAddress != 0) {
+        Stop = W64RJ_STOP_FAULT;
+    } else if (Stage != W64RJ_S_DONE || Status != 0) {
+        Stop = W64RJ_STOP_FAILED;
+    }
+    if (All != 0 && Stop == 0) {
+        V = w64rj_a1_verdict(All);
+        L->Verdict[V]++;
+        L->Compared += All->Compared;
+        L->Different += All->Different;
+        L->Tainted += All->Tainted;
+        if (All->Different >= L->WorstDifferent) {
+            L->WorstDifferent = All->Different;
+            L->WorstFrame = Frame;
+        }
+        L->NoReference += !HaveRef;
+    }
+    if (Stop != 0 && L->Stopped == 0) {
+        L->Stopped = Stop;
+        L->StopStatus = Status;
+        L->StopJobStatus = JobStatus;
+        L->StopFault = Fault;
+        L->StopFaultAddress = FaultAddress;
+        L->StopFrame = Frame;
+        L->StopStage = (ULONG)Stage;
+    }
+    return Stop;
+}
+
+static __inline void w64rj_loop_refused(W64RJ_LOOP *L, ULONG Why)
+{
+    L->Refused[Why < W64RJ_WHYS ? Why : W64RJ_WHYS - 1]++;
+}
+
 #endif

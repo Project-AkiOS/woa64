@@ -76,6 +76,7 @@ if [ "$OUT" = test ]; then
     aarch64-linux-gnu-gcc -std=gnu11 -O2 -fno-omit-frame-pointer -Wall -Werror -I"$ROOT" -o "$B/observe_test" \
         "$ROOT/tests/observe_test.c" "$ROOT/observe.c" "$ROOT/census.c" "$ROOT/thunks.S" -static -lpthread
     qemu-aarch64 "$B/observe_test" "$B/report.bin"
+    qemu-aarch64 "$B/observe_test" loop
     python3 "$ROOT/census.py" --report "$B/report.bin" > "$B/report.txt" || { cat "$B/report.txt"; exit 1; }
     grep -E "^(draws|shaders:|captured)|shader 1 |pipeline 1:" "$B/report.txt"
     grep -q "^captured frame after 5 presents: 1 events, 1 draws" "$B/report.txt" || { echo "FAIL report decode"; exit 1; }

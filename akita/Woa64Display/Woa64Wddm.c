@@ -347,7 +347,14 @@ typedef struct _W64_OPENALLOC {     /* DXGK_OPENALLOCATIONINFO.hDeviceSpecificAl
     ULONG           Magic;
     D3DKMT_HANDLE   hKmAllocation;
     W64_ALLOC      *Alloc;
+    /* step A2: every open allocation in gOpenList, found by (process, kernel handle) */
+    LIST_ENTRY      Link;
+    PEPROCESS       Process;        /* the opening device's (a key only: never dereferenced) */
+    struct _W64_FULL *Full;
 } W64_OPENALLOC;
+
+static LIST_ENTRY gOpenList = { &gOpenList, &gOpenList };
+static KSPIN_LOCK gOpenLock;        /* all zero: a released spin lock */
 
 typedef struct _W64_CONTEXT W64_CONTEXT;
 struct _W64_CONTEXT {
@@ -818,6 +825,8 @@ static NTSTATUS EscUmdChunk(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User)
     return Status;          /* a process without a census yet: dropped silently (the census comes first) */
 }
 
+static NTSTATUS EscUmdSurface(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User);     /* step A2, below */
+
 /* escape W64UMD_ESC_CODE (PASSIVE_LEVEL, the sending process): keep the snapshot; nothing is written back */
 static NTSTATUS EscUmdCensus(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User)
 {
@@ -846,6 +855,12 @@ static NTSTATUS EscUmdCensus(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User)
         }
         if (Version == W64UMD_ESC_MARK) {
             return W64ReplayMark(p, Size, User, ProcessName8());       /* step A1's reference */
+        }
+        if (Version == W64UMD_ESC_SURFACE) {
+            return EscUmdSurface(p, Size, User);                        /* step A2 */
+        }
+        if (Version == W64UMD_ESC_JOB) {
+            return W64ReplayJob(p, Size, User, ProcessName8());        /* step B0 */
         }
     }
     if (Size != sizeof(W64UMD_CENSUS)) {
@@ -3426,6 +3441,207 @@ static NTSTATUS APIENTRY W64DescribeAllocation(IN_CONST_HANDLE hAdapter,
     return STATUS_SUCCESS;
 }
 
+/* ---------------------------------------------------------------------------------------------------------------- */
+/* step A2: allocations a process opened (shared surfaces of other processes), found and read for the replay        */
+
+static VOID OpenListAdd(W64_OPENALLOC *O)
+{
+    KIRQL Irql;
+
+    KeAcquireSpinLock(&gOpenLock, &Irql);
+    InsertTailList(&gOpenList, &O->Link);
+    KeReleaseSpinLock(&gOpenLock, Irql);
+}
+
+static VOID OpenListRemove(W64_OPENALLOC *O)
+{
+    KIRQL Irql;
+
+    KeAcquireSpinLock(&gOpenLock, &Irql);
+    RemoveEntryList(&O->Link);
+    InitializeListHead(&O->Link);
+    KeReleaseSpinLock(&gOpenLock, Irql);
+}
+
+/* what is known of the allocation Process opened as Km, copied out under the lock (the allocation itself may go
+   away after: what reads it maps its memory through MapSeg, which checks the range is still an allocation's) */
+typedef struct _W64_OPENED {
+    W64_FULL   *F;
+    W64_SURF    Surf;
+    ULONG       Format;
+    PUCHAR      SysVa;
+    LONGLONG    ApAddr;
+} W64_OPENED;
+
+static BOOLEAN OpenedFind(PEPROCESS Process, ULONG Km, W64_OPENED *Out)
+{
+    PLIST_ENTRY L;
+    BOOLEAN Found = FALSE;
+    KIRQL Irql;
+
+    KeAcquireSpinLock(&gOpenLock, &Irql);
+    for (L = gOpenList.Flink; L != &gOpenList; L = L->Flink) {
+        W64_OPENALLOC *O = CONTAINING_RECORD(L, W64_OPENALLOC, Link);
+
+        if (O->Process == Process && O->hKmAllocation == Km && O->Alloc != NULL && O->Alloc->Magic == W64_MAGIC_ALLOC &&
+            O->Full != NULL) {
+            Out->F = O->Full;
+            Out->Surf = O->Alloc->Info.Surf;
+            Out->Format = O->Alloc->DxgiFormat;
+            Out->SysVa = O->Alloc->SysVa;
+            Out->ApAddr = O->Alloc->ApAddr;
+            Found = TRUE;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&gOpenLock, Irql);
+    return Found;
+}
+
+NTSTATUS W64SurfaceDescribe(PEPROCESS Process, ULONG Km, W64_SURFACE_DESC *Out)
+{
+    W64_OPENED O;
+
+    RtlZeroMemory(Out, sizeof(*Out));
+    if (!OpenedFind(Process, Km, &O)) {
+        return STATUS_NOT_FOUND;
+    }
+    if (!SurfUsable(&O.Surf)) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    Out->Width = O.Surf.Width;
+    Out->Height = O.Surf.Height;
+    Out->Pitch = O.Surf.Pitch;
+    Out->Bpp = O.Surf.Bpp;
+    Out->Format = O.Format;
+    Out->Segment = O.SysVa != NULL ? W64_SEG_SYSTEM : O.ApAddr != 0 ? W64_SEG_APERTURE : 0;
+    return STATUS_SUCCESS;
+}
+
+/* the aperture pages M maps (MapSeg of Addr) are still the ones the aperture shows there: VidMm may unmap the range
+   (or map other pages) while we copy. Our mapping cannot fault then (it maps the physical pages themselves, which stay
+   memory), but what was read may be stale or another owner's: the copy is thrown away */
+static BOOLEAN ApStill(W64_FULL *F, const W64_MAP *M, LONGLONG Addr)
+{
+    ULONG64 Off = (ULONG64)Addr;
+    PPFN_NUMBER Pfn;
+    SIZE_T i, Pages, First;
+
+    if (M->Mdl == NULL) {
+        return FALSE;
+    }
+    if (Off >= W64_APERTURE_BASE) {
+        Off -= W64_APERTURE_BASE;
+    }
+    First = (SIZE_T)(Off >> PAGE_SHIFT);
+    Pages = ADDRESS_AND_SIZE_TO_SPAN_PAGES(MmGetMdlVirtualAddress(M->Mdl), MmGetMdlByteCount(M->Mdl));
+    Pfn = MmGetMdlPfnArray(M->Mdl);
+    KeMemoryBarrier();
+    for (i = 0; i < Pages; i++) {
+        if (First + i >= F->ApPages || ((volatile PFN_NUMBER *)F->ApPfn)[First + i] != Pfn[i]) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+#define W64_SURF_BATCH_BYTES    (1024u * 1024u)     /* system memory: gSysLock held for this much copying at most */
+
+/* Width x Height 32-bit pixels of the allocation into Dst (rows of DstPitch bytes); PASSIVE_LEVEL.
+ * System memory: in batches of about 1 MiB of rows, gSysLock (shared) taken for each batch only, and the allocation
+ * found again before each (same system address, or the copy fails): an allocation created or destroyed meanwhile
+ * waits for one batch, not the whole surface. The aperture: mapped once (no lock is held), its pages checked after */
+NTSTATUS W64SurfaceCopy(PEPROCESS Process, ULONG Km, UCHAR *Dst, ULONG DstPitch, ULONG Width, ULONG Height)
+{
+    W64_OPENED O, Again;
+    W64_MAP M;
+    PUCHAR Va;
+    ULONG y, y0, Rows;
+
+    if (!OpenedFind(Process, Km, &O)) {
+        return STATUS_NOT_FOUND;
+    }
+    if (!SurfUsable(&O.Surf) || O.Surf.Width != Width || O.Surf.Height != Height || DstPitch < Width * 4) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (O.SysVa != NULL) {
+        Rows = W64_SURF_BATCH_BYTES / O.Surf.Pitch;
+        if (Rows == 0) {
+            Rows = 1;
+        }
+        for (y0 = 0; y0 < Height; y0 += Rows) {
+            ULONG n = Height - y0 < Rows ? Height - y0 : Rows;
+
+            if (y0 != 0 && (!OpenedFind(Process, Km, &Again) || Again.SysVa != O.SysVa ||
+                            Again.Surf.Pitch != O.Surf.Pitch)) {
+                return STATUS_RETRY;                /* moved or gone during the copy */
+            }
+            Va = MapSeg(O.F, W64_SEG_SYSTEM, (LONGLONG)(ULONG_PTR)(O.SysVa + (SIZE_T)y0 * O.Surf.Pitch),
+                        (ULONG64)O.Surf.Pitch * (n - 1) + (ULONG64)Width * 4, &M);
+            if (Va == NULL) {
+                return STATUS_INVALID_ADDRESS;
+            }
+            for (y = 0; y < n; y++) {
+                RtlCopyMemory(Dst + (SIZE_T)(y0 + y) * DstPitch, Va + (SIZE_T)y * O.Surf.Pitch, (SIZE_T)Width * 4);
+            }
+            UnmapSeg(&M);
+        }
+        return STATUS_SUCCESS;
+    }
+    if (O.ApAddr == 0) {
+        return STATUS_DEVICE_NOT_READY;             /* in a segment the CPU does not reach here (or not resident) */
+    }
+    Va = MapSeg(O.F, W64_SEG_APERTURE, O.ApAddr, O.Surf.Size, &M);
+    if (Va == NULL) {
+        return STATUS_INVALID_ADDRESS;
+    }
+    for (y = 0; y < Height; y++) {
+        RtlCopyMemory(Dst + (SIZE_T)y * DstPitch, Va + (SIZE_T)y * O.Surf.Pitch, (SIZE_T)Width * 4);
+    }
+    y = ApStill(O.F, &M, O.ApAddr) && OpenedFind(Process, Km, &Again) && Again.ApAddr == O.ApAddr;
+    UnmapSeg(&M);
+    return y ? STATUS_SUCCESS : STATUS_RETRY;
+}
+
+/* escape W64UMD_ESC_SURFACE (PASSIVE_LEVEL, the sending process): the answer is written into the escape's data */
+static NTSTATUS EscUmdSurface(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User)
+{
+    W64UMD_SURFACE S;
+    W64_SURFACE_DESC D;
+    NTSTATUS Status;
+
+    if (Size != sizeof(S)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    __try {
+        if (User) {
+            ProbeForWrite(p->pPrivateDriverData, Size, sizeof(UCHAR));
+        }
+        RtlCopyMemory(&S, p->pPrivateDriverData, sizeof(S));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (S.Size != sizeof(S)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    Status = W64SurfaceDescribe(PsGetCurrentProcess(), S.Km, &D);
+    S.Status = Status;
+    S.Width = D.Width;
+    S.Height = D.Height;
+    S.Pitch = D.Pitch;
+    S.Bpp = D.Bpp;
+    S.Format = D.Format;
+    S.Segment = D.Segment;
+    __try {
+        RtlCopyMemory(p->pPrivateDriverData, &S, sizeof(S));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    TRACE_FEW("UMSF", ((ULONG64)S.Km << 32) | (ULONG)Status, ((ULONG64)D.Width << 32) | ((ULONG64)D.Height << 8) |
+              (D.Segment == W64_SEG_SYSTEM ? 2 : D.Segment));
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS APIENTRY W64OpenAllocation(IN_CONST_HANDLE hDevice, IN_CONST_PDXGKARG_OPENALLOCATION pOpenAllocation)
 {
     const DXGKARG_OPENALLOCATION *p = pOpenAllocation;
@@ -3487,6 +3703,9 @@ static NTSTATUS APIENTRY W64OpenAllocation(IN_CONST_HANDLE hDevice, IN_CONST_PDX
         O->Magic = W64_MAGIC_OPENALLOC;
         O->hKmAllocation = Oi->hAllocation;
         O->Alloc = A;
+        O->Process = D->Process;
+        O->Full = D->Dev->Full;
+        OpenListAdd(O);
         Oi->hDeviceSpecificAllocation = O;
     }
     if (!NT_SUCCESS(Status)) {
@@ -3494,6 +3713,7 @@ static NTSTATUS APIENTRY W64OpenAllocation(IN_CONST_HANDLE hDevice, IN_CONST_PDX
         for (j = 0; j < i; j++) {
             W64_OPENALLOC *O = (W64_OPENALLOC *)p->pOpenAllocation[j].hDeviceSpecificAllocation;
             if (O != NULL && O->Magic == W64_MAGIC_OPENALLOC) {
+                OpenListRemove(O);
                 O->Magic = W64_DEAD;
                 ExFreePoolWithTag(O, WOA64_TAG);
             }
@@ -3518,6 +3738,7 @@ static NTSTATUS APIENTRY W64CloseAllocation(IN_CONST_HANDLE hDevice, IN_CONST_PD
     for (i = 0; i < p->NumAllocations && p->pOpenHandleList != NULL; i++) {
         W64_OPENALLOC *O = (W64_OPENALLOC *)p->pOpenHandleList[i];
         if (O != NULL && O->Magic == W64_MAGIC_OPENALLOC) {
+            OpenListRemove(O);
             O->Magic = W64_DEAD;
             ExFreePoolWithTag(O, WOA64_TAG);
         }

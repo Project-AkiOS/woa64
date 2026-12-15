@@ -63,6 +63,16 @@ typedef struct W64D_MAPPED {
     uint32_t RowPitch, DepthPitch;
 } W64D_MAPPED;
 
+/* D3D10DDIARG_OPENRESOURCE: a shared resource of another process opened. The allocations' array is
+   D3DDDI_OPENALLOCATIONINFO or ..INFO2 (WDDM 2): both begin with the allocation's kernel handle, all this reads */
+typedef struct W64D_OPENRESOURCE {
+    uint32_t NumAllocations;
+    const uint32_t *pOpenAllocationInfo;    /* -> hAllocation of the first */
+    uint32_t hKMResource;
+    void *pPrivateDriverData;
+    uint32_t PrivateDriverDataSize;
+} W64D_OPENRESOURCE;
+
 /* D3D10_DDI_BOX (UpdateSubresourceUP's destination, CopyRegion's source) */
 typedef struct W64D_BOX {
     uint32_t left, top, front, right, bottom, back;

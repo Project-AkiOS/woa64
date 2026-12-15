@@ -24,7 +24,7 @@
 #define W64RJ_RELOCS_MOST       4096u
 #define W64RJ_RECORDS_MOST      256u
 #define W64RJ_BUFFER_MOST       0x2000000u      /* bytes of one buffer (W64CSF_BO_MOST) */
-#define W64RJ_ALL_MOST          0x3800000u      /* bytes of all of them (the space holds 64 MiB, the heap's too) */
+#define W64RJ_ALL_MOST          0x7000000u      /* bytes of all of them (the space holds 128 MiB, the heap's too) */
 
 /* Kind */
 #define W64RJ_KIND_A0           1u      /* a clear, then one triangle of the compiler's test shaders */
@@ -49,6 +49,10 @@
 #define W64RJ_R_INFO            3u      /* Bytes of data for the miniport, not for the GPU (A1: W64RJ_A1INFO); at most
                                            one, Buffer and Offset 0, Bytes at most W64RJ_INFO_MOST */
 #define W64RJ_INFO_MOST         0x4000u
+#define W64RJ_R_SURFACE         4u      /* A2: Buffer + Offset, Bytes: the content of a surface of another process
+                                           the miniport reads (A = the allocation's kernel handle in the sending
+                                           process, B = width, C = height, D = row bytes, 32-bit pixels); what it
+                                           cannot read: as W64RJ_P_CHECKER with seed E */
 
 typedef struct W64RJ_HEADER {
     ULONG   Magic;                      /* 0x00 W64RJ_MAGIC */
@@ -162,6 +166,8 @@ typedef struct W64RJ_RESULT {
 #define W64RJ_D_ZEROED          0x0008u /* reads a buffer created without data, parts of it never written */
 #define W64RJ_D_APPROX          0x0010u /* a translation that is not exact (anisotropy, mip levels) */
 #define W64RJ_D_CLEAR           0x0020u /* a clear of the target (the passes' clear colour) */
+#define W64RJ_D_SURFACE         0x0040u /* reads a surface of another process: its content as the miniport read it
+                                           (W64RJ_R_SURFACE; the pattern of the pass where it could not) */
 #define W64RJ_D_WHY(f)          ((f) >> 8)      /* not drawn: W64RJ_W_* */
 #define W64RJ_W_TARGET          1u      /* draws into another target */
 #define W64RJ_W_DEPTH           2u      /* depth or stencil test */
@@ -192,7 +198,8 @@ typedef struct W64RJ_A1INFO {
     ULONG   FrameDraws;                 /* the captured frame's draws and clears (more than Draws: cut) */
     ULONG   Format;                     /* the target's DXGI format */
     ULONG   Snaps, SnapBytes, SnapsUnknown, Shadows;    /* the capture's */
-    ULONG   Reserved[4];
+    ULONG   Surfaces;                   /* W64RJ_R_SURFACE surfaces (each has a record per pass) */
+    ULONG   Reserved[3];
     W64RJ_A1DRAW Draw[W64RJ_A1_DRAWS];
 } W64RJ_A1INFO;                         /* 0x40 + 0x300 */
 

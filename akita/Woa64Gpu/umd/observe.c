@@ -151,6 +151,10 @@ static ULONG            gCompileUsTotal, gCompileUsMax;
 /* the replay (stage 3 step A): armed once, built on the compile thread, sent once */
 static ULONG            gRp, gRpWhy, gRpBytes, gRpTold;
 static void            *gRpJob;
+/* B0: every gEvery frames, the whole boot */
+static int              gLoop;
+static ULONG            gEvery, gRpNext, gRpFrame, gRpCaptUs, gRpBuildUs, gRpSendUs, gLoopSent, gLoopAnswer;
+static ULONG64          gCaptUs;
 
 /* stage 3 step A1: shadows of what the process gives the rasterizer (resource content), kept while a replay may still
    be captured, and the captured frame (w64cap.h) */
@@ -200,6 +204,8 @@ void w64u_observe_init(const W64U_OBS_PLATFORM *Platform)
     gOn = 1;
     gShadowOn = gO.Build != NULL && gO.Alloc != NULL && gO.Free != NULL;
     gRetain = gShadowOn;
+    gLoop = gShadowOn && gO.SendJob != NULL && (gO.Config & W64UMD_CFG_REPLAY_LOOP) != 0;
+    gEvery = W64UMD_CFG_REPLAY_EVERY(gO.Config);
     w64u_unlock();
 }
 
@@ -797,12 +803,26 @@ static void CreateResource(const W64D_CREATERESOURCE *a, const void *h)
     }
 }
 
-static void OpenResource(const void *h)
+static ULONG64 Now(void)
+{
+    return gO.Micros != NULL ? gO.Micros() : 0;
+}
+
+/* a shared resource opened: what the miniport knows of its (first) allocation, while a replay may read it */
+static void OpenResource(void *hDev, const W64D_OPENRESOURCE *a, const void *h)
 {
     W64UMD_RESCLASS r;
     OBJ *o;
     USHORT c;
+    ULONG Km = 0, W = 0, H = 0, Fmt = 0;
 
+    if (gShadowOn && gO.Describe != NULL && a != NULL && a->NumAllocations >= 1 && a->pOpenAllocationInfo != NULL) {
+        Km = a->pOpenAllocationInfo[0];
+        if (Km == 0 || gO.Describe(hDev, Km, &W, &H, &Fmt) != 0 || w64c_format_bytes(Fmt) != 4 || W == 0 || H == 0 ||
+            W > 0xFFFF || H > 0xFFFF) {
+            Km = 0;
+        }
+    }
     memset(&r, 0, sizeof(r));
     r.Dim = 0xFF;
     c = Class(gRes, &gNRes, MAX_RESCLS, sizeof(r), offsetof(W64UMD_RESCLASS, Count), &r);
@@ -814,6 +834,12 @@ static void OpenResource(const void *h)
     if (o != NULL) {
         o->Cls = c;
         o->Dim = 0xFF;
+        if (Km != 0) {
+            o->W = (USHORT)W;
+            o->Hgt = (USHORT)H;
+            o->Format = (USHORT)Fmt;
+            o->Extra = Km;
+        }
     }
 }
 
@@ -1181,16 +1207,23 @@ static void BuildReplay(void)
         Cap->NShader = i;
     }
     w64u_unlock();
+    ULONG64 t = Now();
+
     if (Buf != NULL && Cap != NULL) {
         Bytes = gO.Build(Cap, Buf, W64U_REPLAY_BUF, &Why);
     }
     w64u_lock();
+    gRpBuildUs = (ULONG)(Now() - t);
+    gRpFrame = Cap != NULL ? Cap->Frame : 0;
+    gRpCaptUs = Cap != NULL ? Cap->CaptureUs : 0;
     CaptureFree();
-    gRetain = 0;
-    for (i = 0; i < MAX_SHADERS; i++) {
-        if (gShSrc[i] != NULL) {
-            gO.Free(gShSrc[i]);
-            gShSrc[i] = NULL;
+    if (!gLoop) {
+        gRetain = 0;
+        for (i = 0; i < MAX_SHADERS; i++) {
+            if (gShSrc[i] != NULL) {
+                gO.Free(gShSrc[i]);
+                gShSrc[i] = NULL;
+            }
         }
     }
     if (Bytes != 0) {
@@ -1217,6 +1250,9 @@ const void *w64u_replay_job(ULONG *Bytes, ULONG *Why)
 {
     *Bytes = 0;
     *Why = 0;
+    if (gLoop) {
+        return NULL;                                    /* B0 sends its jobs from the presents */
+    }
     if (gRp == W64U_RP_READY) {
         *Bytes = gRpBytes;
         return gRpJob;
@@ -1464,7 +1500,9 @@ static void CountDraw(DEV *d, UCHAR Kind, ULONG A, ULONG B, ULONG C, ULONG D)
     }
     gEvDraws[gCur]++;
     if (gRp == W64U_RP_CAPTURING && gCaptDev == d->H) {
+        ULONG64 t = Now();
         CaptureDraw(s, Kind, A, B, C, D);
+        gCaptUs += Now() - t;
     }
     if (gEvN[gCur] == MAX_EVENTS) {
         gEvCut[gCur] = 1;
@@ -1585,7 +1623,10 @@ static ULONG Snap(ULONG Id)
     p->H = s != NULL ? s->H : o->Hgt;
     p->Bind = o->Info;
     p->Status = W64C_S_UNKNOWN;
-    if (s != NULL && s->Status != W64C_S_UNKNOWN) {
+    if (o->Dim == 0xFF && o->Extra != 0) {
+        p->Status = W64C_S_SURFACE;                     /* the miniport reads it (step A2) */
+        p->Km = o->Extra;
+    } else if (s != NULL && s->Status != W64C_S_UNKNOWN) {
         if (c->SnapBytes + s->Bytes <= SNAP_ALL_MOST && (p->Data = (UCHAR *)gO.Alloc(s->Bytes)) != NULL) {
             memcpy(p->Data, s->Data, s->Bytes);
             p->Bytes = s->Bytes;
@@ -1715,7 +1756,7 @@ static void CaptureFree(void)
 static void CaptureEnd(void *hDev)
 {
     W64U_CAPTURE *c = gCapt;
-    ULONG i;
+    ULONG i, k, Km[W64UMD_MARK_SURFACES], Surfaces = 0;
 
     if (c->Draws == 0) {
         for (i = 0; i < c->Snaps; i++) {
@@ -1738,12 +1779,53 @@ static void CaptureEnd(void *hDev)
     c->NRaster = gNRaster;
     c->NSampler = gNSampler;
     c->NLayout = gNLayout;
-    ShadowsOff();                       /* the snapshots hold what the job needs */
+    if (!gLoop) {
+        ShadowsOff();                   /* the snapshots hold what the job needs */
+    }
     gRp = W64U_RP_ARMED;
+    /* the surfaces of other processes the frame read, for the miniport to copy now (step A2) */
+    for (i = 0; i < c->Snaps; i++) {
+        if (c->Snap[i].Status != W64C_S_SURFACE) {
+            continue;
+        }
+        for (k = 0; k < Surfaces && Km[k] != c->Snap[i].Km; k++) {
+        }
+        if (k == Surfaces && Surfaces < W64UMD_MARK_SURFACES) {
+            Km[Surfaces++] = c->Snap[i].Km;
+        }
+    }
     if (gO.Mark != NULL) {
-        gO.Mark(hDev, c->Frame);        /* the miniport keeps the presented image of this frame */
+        gO.Mark(hDev, c->Frame, Km, Surfaces);  /* the miniport keeps the presented image of this frame */
     }
     gO.Wake();
+}
+
+/* B0: the built job (or why not) to the miniport, from the captured device's present */
+static void LoopSend(void *hDev)
+{
+    ULONG64 t = Now();
+    LONG Answer;
+    int Fatal = gRp == W64U_RP_FAILED && !__atomic_load_n(&gShadowOn, __ATOMIC_RELAXED);    /* no content any more */
+
+    Answer = gO.SendJob(hDev, gRp == W64U_RP_READY ? gRpJob : NULL, gRp == W64U_RP_READY ? gRpBytes : 0,
+                        gRp == W64U_RP_READY ? 0 : gRpWhy, gRpFrame, gRpCaptUs, gRpBuildUs, gRpSendUs);
+    gRpSendUs = (ULONG)(Now() - t);
+    gLoopSent++;
+    gLoopAnswer = (ULONG)Answer;
+    if (gRpJob != NULL) {
+        gO.Free(gRpJob);
+        gRpJob = NULL;
+    }
+    if (!Fatal && (Answer == W64UMD_JOB_ACCEPTED || Answer == W64UMD_JOB_BUSY)) {
+        gRp = W64U_RP_OFF;
+        gRpNext = gFrames + gEvery;
+        return;
+    }
+    /* the miniport ended the loop (or never answered): no more captures */
+    gRp = W64U_RP_SENT;
+    gRpTold = 1;
+    gRetain = 0;
+    ShadowsOff();
 }
 
 static void Present(void *hDev)
@@ -1753,7 +1835,15 @@ static void Present(void *hDev)
         return;
     }
     if (gRp == W64U_RP_CAPTURING && gCaptDev == hDev) {
+        ULONG64 t = Now();
         CaptureEnd(hDev);
+        if (gCapt != NULL) {
+            gCaptUs += Now() - t;
+            gCapt->CaptureUs = (ULONG)gCaptUs;
+        }
+    }
+    if (gLoop && (gRp == W64U_RP_READY || gRp == W64U_RP_FAILED)) {
+        LoopSend(hDev);
     }
     if (gEvDraws[gCur] > 0) {
         gFramesWithDraws++;
@@ -1763,10 +1853,11 @@ static void Present(void *hDev)
         /* the replay: armed once, by the first captured frame late enough; the frame after it is captured whole,
            and its job built on the compile thread */
         if (gRp == W64U_RP_OFF && gO.Build != NULL && gO.UptimeMs != NULL && gO.Alloc != NULL &&
-            gO.UptimeMs() >= gO.ReplayAfterMs) {
+            gO.UptimeMs() >= gO.ReplayAfterMs && (!gLoop || gFrames >= gRpNext)) {
             gCapt = Worker() == 0 ? (W64U_CAPTURE *)gO.Alloc(sizeof(W64U_CAPTURE)) : NULL;
             if (gCapt != NULL) {
                 gCaptDev = hDev;
+                gCaptUs = 0;
                 gRp = W64U_RP_CAPTURING;
             } else {
                 gRpWhy = 9;
@@ -1915,7 +2006,7 @@ static void ObserveDevice(ULONG s, const ULONG64 *Args)
         CreateResource((const W64D_CREATERESOURCE *)A(1), A(2));
         return;
     case W64D_OPEN_RESOURCE:
-        OpenResource(A(2));
+        OpenResource(hDev, (const W64D_OPENRESOURCE *)A(1), A(2));
         return;
     case W64D_CREATE_SRV:
         if (A(1) != NULL) {
@@ -2112,7 +2203,9 @@ static void ObserveDevice(ULONG s, const ULONG64 *Args)
     case W64D_CLEAR_RTV:
         Event(hDev, W64UMD_E_CLEAR_RTV, IdOf(A(1), NULL), 0, 0, 0);
         if (gRp == W64U_RP_CAPTURING && gCaptDev == hDev) {
+            ULONG64 t = Now();
             CaptureClear(A(1), (const float *)A(2));
+            gCaptUs += Now() - t;
         }
         break;
     case W64D_CLEAR_DSV:

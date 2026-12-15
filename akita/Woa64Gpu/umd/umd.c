@@ -206,7 +206,12 @@ SAME(W64D_RECT, D3D10_DDI_RECT);
 SAME(W64D_BOX, D3D10_DDI_BOX);
 SAME(W64D_MAPPED, D3D10DDI_MAPPED_SUBRESOURCE);
 SAME(W64D_SUBRESOURCE_UP, D3D10_DDIARG_SUBRESOURCE_UP);
-_Static_assert(sizeof(W64UMD_MARK) == 0x20, "mark");
+_Static_assert(sizeof(W64UMD_MARK) == 0x30 && sizeof(W64UMD_SURFACE) == 0x30 && sizeof(W64UMD_JOB) == 0x30, "A2, B0");
+AT(W64D_OPENRESOURCE, pOpenAllocationInfo, D3D10DDIARG_OPENRESOURCE, pOpenAllocationInfo);
+AT(W64D_OPENRESOURCE, hKMResource, D3D10DDIARG_OPENRESOURCE, hKMResource);
+AT(W64D_OPENRESOURCE, PrivateDriverDataSize, D3D10DDIARG_OPENRESOURCE, PrivateDriverDataSize);
+_Static_assert(offsetof(D3DDDI_OPENALLOCATIONINFO, hAllocation) == 0 &&
+               offsetof(D3DDDI_OPENALLOCATIONINFO2, hAllocation) == 0, "open allocation info");
 _Static_assert(offsetof(D3D11DDIARG_CREATEGEOMETRYSHADERWITHSTREAMOUTPUT, pShaderCode) == 0, "GS with SO");
 
 /* the report's records (w64umd_report.h) */
@@ -510,11 +515,13 @@ static ULONG Build(const struct W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG 
     return Bytes;
 }
 
-/* the captured frame is complete (under the census lock, from its present): the miniport keeps what it shows */
-static void Mark(void *hDevice, ULONG Frame)
+/* the captured frame is complete (under the census lock, from its present): the miniport keeps what it shows, and
+   copies the surfaces of other processes it read (step A2) */
+static void Mark(void *hDevice, ULONG Frame, const ULONG *Km, ULONG Surfaces)
 {
     W64U_DEVREC Rec;
     W64UMD_MARK M;
+    ULONG i;
 
     if (!w64u_device_rec(hDevice, &Rec)) {
         return;
@@ -525,7 +532,62 @@ static void Mark(void *hDevice, ULONG Frame)
     M.Size = sizeof(M);
     M.Frame = Frame;
     M.TickMs = GetTickCount64();
+    for (i = 0; i < Surfaces && i < W64UMD_MARK_SURFACES; i++) {
+        M.Km[i] = Km[i];
+    }
+    M.Surfaces = i;
     (void)EscapeCb(&Rec, &M, sizeof(M));
+}
+
+/* step A2: what the miniport knows of an allocation this process opened (from OpenResource, under the lock) */
+static int Describe(void *hDevice, ULONG Km, ULONG *Width, ULONG *Height, ULONG *Format)
+{
+    W64U_DEVREC Rec;
+    W64UMD_SURFACE S;
+
+    if (!w64u_device_rec(hDevice, &Rec)) {
+        return -1;
+    }
+    ZeroMemory(&S, sizeof(S));
+    S.Code = W64UMD_ESC_CODE;
+    S.Version = W64UMD_ESC_SURFACE;
+    S.Size = sizeof(S);
+    S.Km = Km;
+    S.Status = -1;                                      /* left so by a miniport that does not know the escape */
+    if (FAILED(EscapeCb(&Rec, &S, sizeof(S))) || S.Status != 0 || S.Bpp != 4) {
+        return -1;
+    }
+    *Width = S.Width;
+    *Height = S.Height;
+    *Format = S.Format;
+    return 0;
+}
+
+/* step B0: a job (or why there is none) to the miniport in one escape that names it in this process */
+static LONG SendJob(void *hDevice, const void *Job, ULONG Bytes, ULONG Why, ULONG Frame, ULONG CaptureUs,
+                    ULONG BuildUs, ULONG SendUs)
+{
+    W64U_DEVREC Rec;
+    W64UMD_JOB J;
+
+    if (!w64u_device_rec(hDevice, &Rec)) {
+        return 0;
+    }
+    ZeroMemory(&J, sizeof(J));
+    J.Code = W64UMD_ESC_CODE;
+    J.Version = W64UMD_ESC_JOB;
+    J.Size = sizeof(J);
+    J.Why = Job != NULL ? 0 : (Why != 0 ? Why : 8);
+    J.Data = (ULONG64)(ULONG_PTR)Job;
+    J.Bytes = Job != NULL ? Bytes : 0;
+    J.Frame = Frame;
+    J.CaptureUs = CaptureUs;
+    J.BuildUs = BuildUs;
+    J.SendUs = SendUs;
+    if (FAILED(EscapeCb(&Rec, &J, sizeof(J)))) {
+        return J.Answer != 0 ? J.Answer : W64UMD_JOB_REFUSED;
+    }
+    return J.Answer;
 }
 
 /* this process is dwm.exe (the only one that replays) */
@@ -756,6 +818,10 @@ static void SetUp(const D3D10DDIARG_OPENADAPTER *a)
             O.UptimeMs = UptimeMs;
             O.Build = Build;
             O.Mark = Mark;
+            O.Describe = Describe;
+            if (gConfig & W64UMD_CFG_REPLAY_LOOP) {
+                O.SendJob = SendJob;            /* step B0: every Nth frame, the whole boot */
+            }
             O.ReplayAfterMs = (gConfig & W64UMD_CFG_REPLAY_SOON) ? 30000 : 120000;
         }
     }

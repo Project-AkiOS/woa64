@@ -92,3 +92,13 @@ NTSTATUS W64ReplayMark(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULONG6
 VOID     W64ReplayFlip(PVOID Alloc);
 BOOLEAN  W64ReplaySourceAddress(PVOID Alloc);
 VOID     W64ReplayScanout(const UCHAR *Va, ULONG Width, ULONG Height, ULONG Pitch, ULONG Bpp);
+/* step B0: a job of the loop (W64UMD_ESC_JOB), copied from the sending process in the escape */
+NTSTATUS W64ReplayJob(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULONG64 Name);
+
+/* step A2 (Woa64Wddm.c): an allocation a process opened (its kernel handle Km there): described, and read */
+typedef struct _W64_SURFACE_DESC {
+    ULONG   Width, Height, Pitch, Bpp, Format;
+    ULONG   Segment;                    /* where it is read from: 1 aperture, 0x100 system memory, 0 nowhere (yet) */
+} W64_SURFACE_DESC;
+NTSTATUS W64SurfaceDescribe(PEPROCESS Process, ULONG Km, W64_SURFACE_DESC *Out);
+NTSTATUS W64SurfaceCopy(PEPROCESS Process, ULONG Km, UCHAR *Dst, ULONG DstPitch, ULONG Width, ULONG Height);
