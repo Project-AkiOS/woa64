@@ -7,12 +7,13 @@
  * target is known; an indirect branch probes the hash table). Only exits that need the decoder, an event or a stop
  * request return to the dispatcher (run_blocks).
  *
- * Common Thumb-2 integer instructions get their own handlers here; everything else (and every instruction inside an
- * IT block, and all of A32) runs the existing decoders on the instruction word, so their semantics stay in one place.
+ * Common Thumb-2 integer, load / store and VFP / NEON instructions get their own handlers here, also inside an IT
+ * block (an h_itc record before them sets ITSTATE and skips them when the condition fails); everything else (and all
+ * of A32) runs the existing decoders on the instruction word, so their semantics stay in one place.
  *
  * Precise state, as with arm32_step: while a record that can fault runs, R15 holds its address (handlers store it
- * before the first guest memory access) and the IT bits are its own (only the generic IT path changes them, exactly
- * as arm32_step does). Outside a fault R15 is brought up to date when a block is left, so the context is complete
+ * before the first guest memory access) and the IT bits are its own (h_itc / h_it records and the generic IT path
+ * set them exactly as arm32_step does). Outside a fault R15 is brought up to date when a block is left, so the context is complete
  * whenever the dispatcher, an event or a stop request (cpu->interrupt, polled at every block entry) hands it out.
  *
  * Invalidation: every page has a generation (pgen); a block records it when decoded and is entered only while it
@@ -21,6 +22,8 @@
  * a thread frees nothing another one may run. A cache is bounded: CHUNK-sized pieces up to CACHE_CAP, then it starts
  * over (all its blocks dropped at once, between two blocks, where nothing refers to them).
  *
+ * On ARM64 hosts hot blocks are also translated to host code (jit_a64.h, off unless arm32_jit_hot is set).
+ *
  * SPDX-License-Identifier: BSD-2-Clause-Patent
  */
 #include "arm32int.h"
@@ -28,6 +31,11 @@
 
 void *(*arm32_host_alloc)(size_t size);
 void (*arm32_host_free)(void *p, size_t size);
+#if !defined(__aarch64__) || defined(ARM32_NO_BLOCKS)
+const struct arm32_jit_host *arm32_jit_host;
+uint32_t arm32_jit_hot, arm32_jit_count;
+const char *const arm32_jit_kind_names[8] = { "gen16", "gen32", "gena32", "genit", "vfp-neon", "ldm-stm", "other", "tail" };
+#endif
 
 #ifdef ARM32_NO_BLOCKS
 /* build-time fallback: the plain interpreter only */
@@ -50,6 +58,7 @@ arm32_event arm32_run_blocks(arm32_cpu *cpu, uint64_t max_insns) { (void)cpu; (v
 #define MUSTTAIL __attribute__((musttail))
 
 #define MAXN       64                   /* instructions per block */
+#define MAXR       (2 * MAXN + 2)       /* records per block: an IT-conditional instruction takes two, see decode() */
 #define TBITS      13                   /* hash buckets: 8192 */
 #define CHUNK      (64u << 10)
 #define CACHE_CAP  (4u << 20)           /* per thread */
@@ -81,7 +90,10 @@ struct blk {
     uint32_t gen;           /* pgen of its page when decoded */
     uint32_t page;
     uint8_t it0;            /* ITSTATE on entry */
-    uint8_t n;              /* instructions (the end record follows them) */
+    uint8_t n;              /* instructions */
+    uint8_t nr;             /* records (the end record follows them) */
+    uint32_t hot;           /* entries, while r[0].fn is h_hot */
+    hfn fn0;                /* r[0]'s own handler while h_hot counts, and in a translated block */
     prec r[];
 };
 
@@ -91,8 +103,12 @@ struct arm32_cache {
     unsigned nchunk, cur;   /* chunks allocated, the one in use */
     uint32_t used;          /* bytes used in chunk[cur] */
     uint64_t builds, resets;
-    union { blk b; uint8_t raw[sizeof(blk) + (MAXN + 1) * sizeof(prec)]; } tmp;    /* a block cut short by a budget */
+    struct jit *jit;        /* the translator's code buffers (jit_a64.h) */
+    int jit_on, jit_off;    /* blocks are counted / the translator failed for this thread */
+    blk *jit_req;           /* a block that got hot, for the dispatcher to translate */
+    union { blk b; uint8_t raw[sizeof(blk) + (MAXR + 1) * sizeof(prec)]; } tmp;    /* a block cut short by a budget */
 };
+static void jit_reset(struct arm32_cache *k);
 
 static uint32_t *pgen;      /* NPAGES generations */
 static uint64_t *cmap;      /* NPAGES bits: the page had a block */
@@ -253,6 +269,7 @@ H(h_gena32)
 H(h_genit)
 {
     unsigned it = r->it;
+    c->Cpsr = it_set(c->Cpsr, it);
     if (!COND(c->Cpsr, it >> 4)) { c->Cpsr = it_set(c->Cpsr, it_advance(it)); NEXT(); }
     exec_state es = { r->pc, r->pc + r->len, 0 };
     SYNC();
@@ -268,6 +285,16 @@ H(h_genit)
     NEXT();
 }
 H(h_it) { c->Cpsr = it_set(c->Cpsr, r->imm); NEXT(); }
+/* An IT-conditional instruction with a fast handler is two records: this one, then the instruction's own. It sets
+ * ITSTATE to the instruction's (imm; 0 before a branch, which ends its IT block) so a fault or an event reports it,
+ * and skips the instruction when its condition (x) fails. After the IT block (or at the block's end inside it) an
+ * h_it record sets the next ITSTATE. Neither counts as an instruction (len 0). */
+H(h_itc)
+{
+    c->Cpsr = it_set(c->Cpsr, r->imm);
+    if (!COND(c->Cpsr, r->x)) MUSTTAIL return r[2].fn(c, r + 2, cpu);
+    NEXT();
+}
 
 /* ---- moves and arithmetic ---- */
 H(h_mov_i)  { RG(r->rd) = r->imm; NEXT(); }
@@ -624,6 +651,8 @@ H(h_stm)
     NEXT();
 }
 /* MRC p15 TPIDRURW / TPIDRURO: the TEB pointer reads of every API call */
+/* DMB (any option): the host's full barrier covers every guest domain and type */
+H(h_dmb) { __atomic_thread_fence(__ATOMIC_SEQ_CST); NEXT(); }
 H(h_mrc_tpidrurw) { RG(r->rd) = cpu->tpidrurw; NEXT(); }
 H(h_mrc_tpidruro) { RG(r->rd) = cpu->tpidruro; NEXT(); }
 
@@ -783,6 +812,17 @@ static void cls_t16(prec *p, uint32_t hw, int *term)
     uint32_t pcv = p->pc + 4;
     p->fn = h_gen16; p->imm = hw;
 
+    if ((hw >> 12) == 0xc) {                            /* LDM / STM rn!, {list}: LDM writes back unless rn is listed */
+        unsigned rn = (hw >> 8) & 7, l = BIT(hw, 11);
+        uint32_t list = hw & 0xff;
+        if (list && (l || !(list & (1u << rn)))) {
+            seti(p, l ? h_ldm : h_stm, 0, rn, list);
+            p->ra = (uint8_t)__builtin_popcount(list);
+            p->x = 1;
+            p->k64 = hw;
+        }
+        return;
+    }
     if ((op & 0x30) == 0x00) {
         unsigned rd = hw & 7, rn = (hw >> 3) & 7, imm5 = (hw >> 6) & 31;
         switch ((hw >> 11) & 7) {
@@ -927,6 +967,7 @@ static void cls_t32(prec *p, uint32_t insn, int *term)
     unsigned op1 = BITS(insn, 28, 27), op2 = BITS(insn, 26, 20);
     uint32_t pcv = p->pc + 4;
     p->fn = h_gen32; p->imm = insn;
+    if ((insn & 0xfffffff0u) == 0xf3bf8f50u) { p->fn = h_dmb; return; }
 
     if (op1 == 1) {
         if ((op2 & 0x64) == 0x00) {                     /* LDM / STM: PUSH.W / POP.W */
@@ -1220,7 +1261,60 @@ static void mark_page(uint32_t page)
         __atomic_fetch_or(&cmap[page >> 6], bit, __ATOMIC_SEQ_CST);
 }
 
-/* Decode from pc into b (room for MAXN + 1 records). 0 if the first instruction is a 32-bit one across the page end
+/* a record that sets ITSTATE (no instruction) */
+static void set_it_rec(prec *p, uint32_t pc, unsigned it)
+{
+    __builtin_memset(p, 0, sizeof *p);
+    p->fn = h_it; p->pc = pc; p->imm = it;
+}
+
+/* Inside an IT block the 16-bit forms that set flags outside one do not: the plain counterparts (0: none here) */
+static hfn unflag16(prec *p)
+{
+    hfn f = p->fn;
+    if (f == h_movs_rs) return h_mov_rs;
+    if (f == h_lsls_i) { p->x = 0; return h_mov_rs; }
+    if (f == h_lsrs_i) { if (p->ra >= 32) return 0; p->x = 1; return h_mov_rs; }
+    if (f == h_asrs_i) { if (p->ra >= 32) return 0; p->x = 2; return h_mov_rs; }
+    if (f == h_adds_ri) return h_add_ri;
+    if (f == h_subs_ri) { p->imm = 0u - p->imm; return h_add_ri; }
+    if (f == h_adds_rs) return h_add_rs;
+    if (f == h_subs_rs) return h_sub_rs;
+    if (f == h_movs_i) return h_mov_i;
+    if (f == h_ands_rs) return h_and_rs;
+    if (f == h_eors_rs) return h_eor_rs;
+    if (f == h_orrs_rs) return h_orr_rs;
+    if (f == h_bics_rs) return h_bic_rs;
+    if (f == h_mvns_rs) return h_mvn_rs;
+    if (f == h_rsbs_ri) return h_rsb_ri;
+    if (f == h_muls) return h_mul;
+    return f;
+}
+
+/* An instruction inside an IT block at *p (pc, len, it set; myit = its ITSTATE, last: the IT block's last one).
+ * With a fast handler: an h_itc record at p, the instruction's at p + 1, returns 1. Otherwise h_genit at p, 0.
+ * Branches are fast only as the IT block's last instruction and when they cannot fault (*term set then). */
+static int it_fast(prec *p, uint32_t insn, unsigned myit, int last, int *term)
+{
+    prec q = *p;
+    int tq = 0;
+    if (q.len == 4) cls_t32(&q, insn, &tq);
+    else { cls_t16(&q, insn, &tq); q.fn = unflag16(&q); }
+    int br = q.fn == h_bx || q.fn == h_blx || q.fn == h_b || q.fn == h_bl;
+    q.it = (uint8_t)myit;
+    if (!q.fn || q.fn == h_gen16 || q.fn == h_gen32 || q.fn == h_it || q.fn == h_bcc || (tq && !(br && last))) {
+        p->fn = h_genit; p->imm = insn;
+        return 0;
+    }
+    __builtin_memset(p, 0, sizeof *p);
+    p->fn = h_itc; p->pc = q.pc; p->it = (uint8_t)myit; p->x = (uint8_t)(myit >> 4);
+    p->imm = br ? 0 : myit;
+    p[1] = q;
+    if (br) *term = 1;
+    return 1;
+}
+
+/* Decode from pc into b (room for MAXR + 1 records). 0 if the first instruction is a 32-bit one across the page end
  * (arm32_step runs those). A fetch fault can only come from the first instruction: the rest is in the same page. */
 static unsigned decode(blk *b, uint32_t pc, int thumb, unsigned it, unsigned maxn)
 {
@@ -1231,26 +1325,27 @@ static unsigned decode(blk *b, uint32_t pc, int thumb, unsigned it, unsigned max
     b->page = pc >> 12;
     mark_page(b->page);         /* before the generation and the code are read: see arm32_invalidate */
     b->gen = __atomic_load_n(&pgen[b->page], __ATOMIC_SEQ_CST);
+    unsigned nr = 0, pend = 0;  /* pend: the last record was a fast IT-conditional one, ITSTATE not advanced yet */
     while (n < maxn) {
-        prec *p = &b->r[n];
         uint32_t insn;
         int term = 0;
-        __builtin_memset(p, 0, sizeof *p);
-        p->pc = a;
+        unsigned len = 4;
         if (thumb) {
             uint32_t hw = rd16(a);
-            if ((hw >> 11) >= 0x1d) {
-                if ((a & 0xfff) == 0xffe) break;
-                insn = (hw << 16) | rd16(a + 2);
-                p->len = 4;
-            } else {
-                insn = hw;
-                p->len = 2;
-            }
+            len = (hw >> 11) >= 0x1d ? 4 : 2;
+            if (len == 4 && (a & 0xfff) == 0xffe) break;
+            insn = len == 4 ? (hw << 16) | rd16(a + 2) : hw;
+            if (pend && !it) { set_it_rec(&b->r[nr++], a, 0); pend = 0; }
+            prec *p = &b->r[nr];
+            __builtin_memset(p, 0, sizeof *p);
+            p->pc = a;
+            p->len = (uint8_t)len;
             p->it = (uint8_t)it;
             if (it) {
-                p->fn = h_genit; p->imm = insn;
+                unsigned myit = it;
                 it = it_advance(it);
+                pend = 0;
+                if (it_fast(p, insn, myit, !it, &term)) { nr++; pend = !term; }
             } else if (p->len == 4) {
                 cls_t32(p, insn, &term);
             } else {
@@ -1258,27 +1353,36 @@ static unsigned decode(blk *b, uint32_t pc, int thumb, unsigned it, unsigned max
                 if (p->fn == h_it) it = p->imm;
             }
         } else {
+            prec *p = &b->r[nr];
+            __builtin_memset(p, 0, sizeof *p);
+            p->pc = a;
             insn = rd32(a);
             p->len = 4;
             cls_a32(p, insn, &term);
         }
+        a += len;
         n++;
-        a += p->len;
+        nr++;
         if (term || (a & 0xfff) == 0) break;
     }
-    for (unsigned i = 0; i < n; i++) b->r[i].left = (uint8_t)(n - 1 - i);
-    if (n >= 2 && b->r[n - 1].fn == h_bcc) {
-        prec *f = &b->r[n - 2];
+    if (pend) set_it_rec(&b->r[nr++], a, it);
+    for (unsigned i = nr, left = 0; i-- > 0; ) {
+        b->r[i].left = (uint8_t)left;
+        if (b->r[i].len) left++;
+    }
+    if (nr >= 2 && b->r[nr - 1].fn == h_bcc && b->r[nr - 2].len && !b->r[nr - 2].it) {
+        prec *f = &b->r[nr - 2];
         if (f->fn == h_cmp_ri) f->fn = h_cmp_ri_bcc;
         else if (f->fn == h_cmp_rs) f->fn = h_cmp_rs_bcc;
         else if (f->fn == h_cmn_ri) f->fn = h_cmn_ri_bcc;
         else if (f->fn == h_subs_ri) f->fn = h_subs_ri_bcc;
         else if (f->fn == h_adds_ri) f->fn = h_adds_ri_bcc;
     }
-    prec *e = &b->r[n];
+    prec *e = &b->r[nr];
     __builtin_memset(e, 0, sizeof *e);
     e->fn = h_end; e->pc = a; e->imm = a;
     b->n = (uint8_t)n;
+    b->nr = (uint8_t)nr;
     return n;
 }
 
@@ -1289,12 +1393,13 @@ static void cache_reset(struct arm32_cache *k)
     k->used = 0;
     k->resets++;
     GST_ADD(resets, 1);
+    jit_reset(k);           /* its code is reached only through the dropped blocks */
 }
 
 /* room for one more block of the largest size in the arena, starting over when the cap is reached */
 static blk *arena_room(struct arm32_cache *k, arm32_cpu *cpu)
 {
-    const uint32_t need = (uint32_t)(sizeof(blk) + (MAXN + 1) * sizeof(prec));
+    const uint32_t need = (uint32_t)(sizeof(blk) + (MAXR + 1) * sizeof(prec));
     if (k->nchunk && k->used + need <= CHUNK) return (blk *)(k->chunk[k->cur] + k->used);
     if (k->nchunk && k->cur + 1 < k->nchunk) { k->cur++; k->used = 0; return (blk *)k->chunk[k->cur]; }
     if (k->nchunk < NCHUNKS) {
@@ -1324,6 +1429,15 @@ static blk *lookup(struct arm32_cache *k, uint32_t key, unsigned it)
     return 0;
 }
 
+#if defined(__aarch64__)
+#include "jit_a64.h"
+#else
+static void jit_reset(struct arm32_cache *k) { (void)k; }
+static void jit_free(struct arm32_cache *k) { (void)k; }
+static int jit_block(struct arm32_cache *k, blk *b) { (void)k; (void)b; return 0; }
+H(h_hot) { (void)c; (void)r; (void)cpu; return 0; }
+#endif
+
 /* the dispatcher: find or decode the block at the context's PC and run it until it returns */
 arm32_event arm32_run_blocks(arm32_cpu *cpu, uint64_t max_insns)
 {
@@ -1334,6 +1448,7 @@ arm32_event arm32_run_blocks(arm32_cpu *cpu, uint64_t max_insns)
     cpu->bl_stop = max_insns ? cpu->insn_count + max_insns : ~0ull;
     cpu->bl_tab = k->tab;
     cpu->bl_patch = 0;
+    k->jit_on = arm32_jit_host && arm32_jit_hot && !k->jit_off;
     for (;;) {
         if (*cpu->bl_intr) return ARM32_EV_INTERRUPT;
         if (cpu->insn_count >= cpu->bl_stop) return ARM32_EV_LIMIT;
@@ -1346,11 +1461,12 @@ arm32_event arm32_run_blocks(arm32_cpu *cpu, uint64_t max_insns)
             if (b) {
                 if (!decode(b, pc, thumb, it, MAXN)) b = 0;
                 else {
-                    k->used += (uint32_t)(sizeof(blk) + (b->n + 1u) * sizeof(prec));
+                    k->used += (uint32_t)(sizeof(blk) + (b->nr + 1u) * sizeof(prec));
                     k->used = (k->used + 15) & ~15u;
                     b->hnext = k->tab[HASH(key)];
                     k->tab[HASH(key)] = b;
                     k->builds++;
+                    if (k->jit_on) { b->hot = 0; b->fn0 = b->r[0].fn; b->r[0].fn = h_hot; }
                     GST_ADD(builds, 1);
                     GST_ADD(insns, b->n);
                 }
@@ -1373,6 +1489,14 @@ arm32_event arm32_run_blocks(arm32_cpu *cpu, uint64_t max_insns)
         cpu->insn_count += b->n;
         uintptr_t ev = b->r[0].fn(c, b->r, cpu);
         if (ev) return (arm32_event)ev;
+        if (k->jit_req) {                       /* h_hot: translate here, where no block is running */
+            blk *h = k->jit_req;
+            k->jit_req = 0;
+            int rc = jit_block(k, h);
+            if (rc == 0) h->r[0].fn = h->fn0;
+            if (rc < 0) { cache_reset(k); cpu->bl_patch = 0; }
+            if (k->jit_off) k->jit_on = 0;
+        }
     }
 }
 
@@ -1403,6 +1527,7 @@ struct arm32_cache *arm32_cache_new(void)
 void arm32_cache_free(struct arm32_cache *k)
 {
     if (!k || !arm32_host_free) return;
+    jit_free(k);
     for (unsigned i = 0; i < k->nchunk; i++) arm32_host_free(k->chunk[i], CHUNK);
     GST_ADD(bytes, -(uint64_t)k->nchunk * CHUNK);
     GST_ADD(freed, 1);

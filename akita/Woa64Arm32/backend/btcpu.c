@@ -74,6 +74,18 @@ __declspec(dllimport) NTSTATUS NtCreateFile(HANDLE *, ULONG Access, void *Object
 __declspec(dllimport) NTSTATUS NtWriteFile(HANDLE, HANDLE Event, void *Apc, void *ApcContext, void *Iosb, void *Buffer,
                                            ULONG Length, void *Offset, ULONG *Key);
 __declspec(dllimport) NTSTATUS NtClose(HANDLE);
+__declspec(dllimport) NTSTATUS NtCreateSection(HANDLE *, ULONG Access, void *ObjectAttributes, long long *MaximumSize,
+                                               ULONG PageProtection, ULONG Attributes, HANDLE File);
+__declspec(dllimport) NTSTATUS NtMapViewOfSection(HANDLE Section, HANDLE Process, void **Base, ULONG64 ZeroBits,
+                                                  SIZE_T CommitSize, long long *Offset, SIZE_T *ViewSize,
+                                                  ULONG InheritDisposition, ULONG AllocationType, ULONG Protect);
+__declspec(dllimport) NTSTATUS NtUnmapViewOfSection(HANDLE Process, void *Base);
+__declspec(dllimport) NTSTATUS NtFlushInstructionCache(HANDLE Process, void *Base, SIZE_T Length);
+__declspec(dllimport) NTSTATUS NtQueryInformationProcess(HANDLE, ULONG Class, void *Info, ULONG Len, ULONG *Ret);
+__declspec(dllimport) ULONG RtlAddGrowableFunctionTable(void **Table, void *Entries, ULONG Count, ULONG Max,
+                                                        ULONG64 RangeBase, ULONG64 RangeEnd);
+__declspec(dllimport) void RtlGrowFunctionTable(void *Table, ULONG Count);
+__declspec(dllimport) void RtlDeleteGrowableFunctionTable(void *Table);
 /* wow64 */
 __declspec(dllimport) NTSTATUS Wow64SystemServiceEx(ULONG Service, ULONG *Args);
 __declspec(dllimport) void Wow64PassExceptionToGuest(EXCEPTION_POINTERS *);
@@ -144,6 +156,52 @@ static void host_free(void *p, size_t size)
     NtFreeVirtualMemory((HANDLE)(long long)-1, &p, &sz, 0x8000 /* MEM_RELEASE */);
 }
 
+/* ---- the ARM64 translator's code memory (core/jit_a64.h) ----
+ * A pagefile-backed section mapped twice, top-down: one view read / write, one read / execute, so no page is ever
+ * writable and executable through the same mapping. A process that may not create executable memory (dynamic code
+ * prohibited: the execute view fails with STATUS_DYNAMIC_CODE_BLOCKED, 0xC0000604) or has none left gets the status
+ * back and the thread stays on threaded code. */
+static uint32_t jit_map(size_t size, void **rw, void **rx)
+{
+    HANDLE sec;
+    long long max = (long long)size;
+    NTSTATUS st = NtCreateSection(&sec, 0xf001f /* SECTION_ALL_ACCESS */, 0, &max, 0x40 /* PAGE_EXECUTE_READWRITE */,
+                                  0x8000000 /* SEC_COMMIT */, 0);
+    if (st < 0) return (uint32_t)st;
+    void *w = 0, *x = 0;
+    SIZE_T vw = 0, vx = 0;
+    st = NtMapViewOfSection(sec, (HANDLE)(long long)-1, &w, 0, 0, 0, &vw, 2 /* ViewUnmap */, 0x100000 /* MEM_TOP_DOWN */,
+                            4 /* PAGE_READWRITE */);
+    if (st >= 0) {
+        st = NtMapViewOfSection(sec, (HANDLE)(long long)-1, &x, 0, 0, 0, &vx, 2, 0x100000, 0x20 /* PAGE_EXECUTE_READ */);
+        if (st < 0) NtUnmapViewOfSection((HANDLE)(long long)-1, w);
+    }
+    NtClose(sec);           /* the views keep it */
+    if (st < 0) return (uint32_t)st;
+    *rw = w; *rx = x;
+    return 0;
+}
+static void jit_unmap(void *rw, void *rx, size_t size)
+{
+    (void)size;
+    NtUnmapViewOfSection((HANDLE)(long long)-1, rx);
+    NtUnmapViewOfSection((HANDLE)(long long)-1, rw);
+}
+/* written through the other view: clean to the point of unification and invalidate the instruction cache over the
+ * execute view's addresses (the kernel does both for the range, on every core) */
+static void jit_flush(void *rx, size_t len) { NtFlushInstructionCache((HANDLE)(long long)-1, rx, len); }
+/* the unwind entries of the code, so that an exception in translated code (a guest fault) is dispatched through it to
+ * BTCpuSimulate's handler like one in the C handlers */
+static void *jit_table_new(void *entries, uint32_t count, uint32_t max, uintptr_t base, uintptr_t end)
+{
+    void *t = 0;
+    if (RtlAddGrowableFunctionTable(&t, entries, count, max, base, end) != 0) return 0;
+    return t;
+}
+static void jit_table_grow(void *t, uint32_t count) { if (t) RtlGrowFunctionTable(t, count); }
+static void jit_table_free(void *t) { if (t) RtlDeleteGrowableFunctionTable(t); }
+static const struct arm32_jit_host win_jit = { jit_map, jit_unmap, jit_flush, jit_table_new, jit_table_grow, jit_table_free };
+
 /* This thread's block cache, kept in its CPU reserved area (offset 8; offset 0 holds the flags below) so that nested
  * BTCpuSimulate calls (callbacks) share it and BTCpuThreadTerm can free it. Allocated on first use; NULL (the plain
  * interpreter) when there is no memory. */
@@ -159,13 +217,16 @@ static struct arm32_cache *thread_cache(void)
 /* ---- settings and statistics ----
  * HKLM\SOFTWARE\AkiWP\Woa64Arm32 (optional, read once per process at start):
  *   Blocks REG_DWORD 0: no block cache in programs started from now on (the plain interpreter; for A/B timing)
- *   Stats  REG_DWORD 1: each program leaves C:\Data\a32stats-<exe>-<pid>.txt when it ends itself (BTCpuProcessTerm) */
+ *   Stats  REG_DWORD 1: each program leaves C:\Data\a32stats-<exe>-<pid>.txt when it ends itself (BTCpuProcessTerm)
+ *   Jit    REG_DWORD 1: hot blocks become ARM64 code (ARM32_JIT_HOT entries); 2 or more: after that many entries.
+ *          Off when absent or 0, and always without the block cache. */
 typedef struct { unsigned short Length, MaximumLength; WCHAR *Buffer; } UNICODE_STRING;
 typedef struct { ULONG Length; HANDLE RootDirectory; UNICODE_STRING *ObjectName; ULONG Attributes;
                  void *SecurityDescriptor, *SecurityQualityOfService; } OBJECT_ATTRIBUTES;
 typedef struct { union { NTSTATUS Status; void *Pointer; }; ULONG64 Information; } IO_STATUS_BLOCK;
 
 static int opt_noblocks, opt_stats;
+static ULONG opt_jit;
 static WCHAR exe_name[48];
 static ULONG64 n_flush[4], n_unload, n_threadterm;
 
@@ -208,9 +269,10 @@ static void read_settings(const WCHAR *image)
     HANDLE key;
     if (NtOpenKey(&key, 1 /* KEY_QUERY_VALUE */, &oa) < 0) return;
     ULONG v;
-    WCHAR blocks[] = L"Blocks", stats[] = L"Stats";
+    WCHAR blocks[] = L"Blocks", stats[] = L"Stats", jit[] = L"Jit";
     if (reg_dword(key, blocks, &v) && v == 0) opt_noblocks = 1;
     if (reg_dword(key, stats, &v) && v != 0) opt_stats = 1;
+    if (reg_dword(key, jit, &v)) opt_jit = v;
     NtClose(key);
 }
 
@@ -229,7 +291,7 @@ static void write_stats(void)
     struct arm32_blocks_stats st;
     arm32_blocks_stats(&st);
     ULONG64 pid = *(ULONG64 *)(teb64() + 0x40);     /* TEB.ClientId.UniqueProcess */
-    char text[1024], *t = text;
+    char text[2048], *t = text;
     t = put_s(t, "wowarmsw statistics at process end: ");
     for (unsigned i = 0; exe_name[i]; i++) *t++ = exe_name[i] < 128 ? (char)exe_name[i] : '?';
     t = put_s(t, "\r\n");
@@ -244,6 +306,29 @@ static void write_stats(void)
     t = put_kv(t, "block bytes peak    ", st.peak_bytes);
     t = put_kv(t, "invalidate calls    ", st.inval_calls);
     t = put_kv(t, "invalidated pages   ", st.inval_pages);
+    t = put_kv(t, "jit                 ", arm32_jit_hot);
+    t = put_kv(t, "jit threads mapped  ", st.jit_maps);
+    t = put_kv(t, "jit threads failed  ", st.jit_fail);
+    t = put_s(t, "jit failure status  0x");
+    for (int sh = 28; sh >= 0; sh -= 4) *t++ = "0123456789abcdef"[(st.jit_status >> sh) & 15];
+    t = put_s(t, "\r\n");
+    {   /* PROCESS_MITIGATION_DYNAMIC_CODE_POLICY: bit 0 ProhibitDynamicCode, 1 AllowThreadOptOut, 2 AllowRemoteDowngrade */
+        struct { ULONG Policy, Flags; } mp = { 2 /* ProcessDynamicCodePolicy */, 0 };
+        NTSTATUS qs = NtQueryInformationProcess((HANDLE)(long long)-1, 52 /* ProcessMitigationPolicy */, &mp, sizeof mp, 0);
+        t = put_kv(t, "dynamic code policy ", qs < 0 ? 0xffffffffull : mp.Flags);
+    }
+    t = put_kv(t, "jit blocks          ", st.jit_blocks);
+    t = put_kv(t, "jit code bytes      ", st.jit_bytes);
+    t = put_kv(t, "jit refused         ", st.jit_refused);
+    t = put_kv(t, "jit buffer resets   ", st.jit_resets);
+    for (unsigned i = 0; i < 8; i++) {
+        t = put_s(t, "jit C calls ");
+        const char *nm = arm32_jit_kind_names[i];
+        unsigned n = 0;
+        while (nm[n]) *t++ = nm[n++];
+        while (n++ < 8) *t++ = ' ';
+        t = put_kv(t, "", st.jit_calls[i]);
+    }
     t = put_kv(t, "flush: icache       ", n_flush[0]);
     t = put_kv(t, "flush: free         ", n_flush[1]);
     t = put_kv(t, "flush: alloc        ", n_flush[2]);
@@ -298,8 +383,11 @@ NTSTATUS BTCpuProcessInit(const WCHAR *ImageName, SIZE_T *CpuReservedSize)
     read_settings(ImageName);
     arm32_host_alloc = host_alloc;
     arm32_host_free = host_free;
-    if (!opt_noblocks)
-        arm32_blocks_init();    /* if it fails, every thread runs the plain interpreter */
+    if (!opt_noblocks && arm32_blocks_init() && opt_jit) {     /* if it fails, every thread runs the plain interpreter */
+        arm32_jit_hot = opt_jit >= 2 ? opt_jit : ARM32_JIT_HOT;
+        arm32_jit_count = opt_stats;
+        arm32_jit_host = &win_jit;
+    }
     return STATUS_SUCCESS;
 }
 

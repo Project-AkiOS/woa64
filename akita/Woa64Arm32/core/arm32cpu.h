@@ -120,8 +120,42 @@ struct arm32_blocks_stats {
     uint64_t builds, insns, resets;     /* blocks decoded, instructions in them, caches started over when full */
     uint64_t bytes, peak_bytes;         /* block memory held now / at most (thread cache headers not counted) */
     uint64_t inval_calls, inval_pages;  /* arm32_invalidate calls, pages whose blocks they dropped */
+    /* the ARM64 translator */
+    uint64_t jit_maps, jit_fail;        /* threads that got code memory / that could not (they stay on threaded code) */
+    uint64_t jit_status;                /* the host's status of the last failure */
+    uint64_t jit_blocks, jit_bytes;     /* blocks translated, code bytes written (with unwind data) */
+    uint64_t jit_refused, jit_resets;   /* blocks left threaded (no room for labels), code buffers started over */
+    uint64_t jit_calls[8];              /* calls into C handlers by kind: see arm32_jit_kind_names */
 };
 void arm32_blocks_stats(struct arm32_blocks_stats *st);
+
+/*
+ * The ARM64 translator (block.c, aarch64 hosts only): blocks entered arm32_jit_hot times become host code. Off while
+ * arm32_jit_hot is 0 or arm32_jit_host is unset; both are set before the first thread runs.
+ * map: size bytes of code memory as two views of the same pages, rw (read / write, never executable) and rx (read /
+ *      execute, never writable); 0 or a status (the thread then stays on threaded code).
+ * flush: make what was written through rw at [rx, rx + len) visible to instruction fetch (clean / invalidate).
+ * table_new / table_grow / table_free: optional. Unwind entries for the code: count used of max pairs {code offset,
+ *      unwind data offset} from rx (RUNTIME_FUNCTION of ARM64 Windows), sorted, appended to in place.
+ */
+struct arm32_jit_host {
+    uint32_t (*map)(size_t size, void **rw, void **rx);
+    void (*unmap)(void *rw, void *rx, size_t size);
+    void (*flush)(void *rx, size_t len);
+    void *(*table_new)(void *entries, uint32_t count, uint32_t max, uintptr_t base, uintptr_t end);
+    void (*table_grow)(void *table, uint32_t count);
+    void (*table_free)(void *table);
+};
+extern const struct arm32_jit_host *arm32_jit_host;
+extern uint32_t arm32_jit_hot;
+extern uint32_t arm32_jit_count;    /* nonzero: translated code counts its C calls (arm32_blocks_stats) */
+extern const char *const arm32_jit_kind_names[8];
+/* Entries before a block is translated. Translating costs a few microseconds per block, mostly fixed: the
+ * NtFlushInstructionCache system call and the unwind entry, plus about 0.1-0.2 us per guest instruction to emit.
+ * Running translated saves roughly 3-5 ns per guest instruction over threaded code on the big core (bench under
+ * qemu: integer code 1.5-6x the threaded speed), i.e. 30-50 ns per entry of a typical 10-instruction block. That
+ * pays back after about 50-100 entries; 64 keeps the many blocks of a start-up that run a few times threaded. */
+#define ARM32_JIT_HOT 64
 
 /* Execute exactly one instruction (ARM32_EV_NONE if it retired normally). Callers of arm32_step bracket it with
  * arm32_fp_enter / arm32_fp_leave (arm32_run does): the host FPU runs in the guest's FPSCR mode in between, and its

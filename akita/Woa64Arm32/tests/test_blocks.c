@@ -335,6 +335,7 @@ static void setup_ld(ARM32_CONTEXT *c) { c->R[3] = BAD; }
 static void setup_pop(ARM32_CONTEXT *c) { c->R[13] = BAD - 8; c->R[5] = 0x55; }    /* POP {r4-r7}: the 3rd word faults */
 static void setup_push(ARM32_CONTEXT *c) { c->R[13] = BAD + 24; }                  /* PUSH {r0-r7}: faults after 2 */
 static void setup_bx(ARM32_CONTEXT *c) { c->R[3] = BAD | 1; }
+static void setup_ld2(ARM32_CONTEXT *c) { c->R[3] = BAD; c->R[4] = 0x60000; }
 
 
 /* VFP / Advanced SIMD and LDM / STM accesses that fault part-way or at once: registers, the words stored before the
@@ -419,6 +420,11 @@ static void test_faults(void)
     put16(f, t_movs(0, 1)); put16(f + 2, t_bx(3)); put16(f + 4, T_UDF);
     fault_case("fetch after bx", f, setup_bx);
 
+    uint32_t g = 0x87000;                          /* a load that works, then one that faults (PC = the second) */
+    put16(g, t_ldr(1, 4, 0)); put16(g + 2, t_movs(0, 1)); put16(g + 4, t_ldr(2, 3, 0)); put16(g + 6, t_movs(4, 4));
+    put16(g + 8, T_UDF);
+    fault_case("the second load of a block", g, setup_ld2);
+
     fault_case_mem("vldmia {d0-d3}, third double faults", 0xec930b08u, BAD - 16, 0);
     fault_case_mem("vstmdb! {d0-d3}, two stored", 0xed230b08u, BAD + 16, 0);
     fault_case_mem("vldmia! {s3-s9}, at once", 0xecf31a07u, BAD, 0);
@@ -492,6 +498,43 @@ static void test_overflow(void)
     memset(M + a, 0, 2 * n + 4);
 }
 
+/* threads that start, run their own cache (and translator buffers) and end, several at once and in rounds */
+static uint32_t thr_code;
+static void *thr_main(void *arg)
+{
+    unsigned id = (unsigned)(uintptr_t)arg;
+    uintptr_t bad = 0;
+    for (unsigned round = 0; round < 8; round++) {
+        ARM32_CONTEXT tc;
+        arm32_cpu tcpu;
+        memset(&tc, 0, sizeof tc); memset(&tcpu, 0, sizeof tcpu);
+        uint32_t n = 20000 + id * 7 + round;
+        tc.R[0] = n; tc.R[13] = STACK_TOP - id * 0x1000; tc.R[14] = RET | 1; tc.R[15] = thr_code | 1; tc.Cpsr = 0x30;
+        tcpu.ctx = &tc;
+        tcpu.cache = arm32_cache_new();
+        arm32_event ev = arm32_run(&tcpu, 0);
+        if (!(ev == ARM32_EV_UDF && tcpu.event_imm == 240 && tc.R[1] == (uint32_t)((uint64_t)n * (n + 1) / 2) && tc.R[0] == 0))
+            bad++;
+        arm32_cache_free(tcpu.cache);
+    }
+    return (void *)bad;
+}
+static void test_threads(void)
+{
+    /* r1 += r0; r0 -= 1; until r0 == 0 */
+    uint32_t a = thr_code = 0x98000;
+    put16(a, (uint16_t)(0x1800 | (0 << 6) | (1 << 3) | 1)); put16(a + 2, t_subs8(0, 1)); put16(a + 4, t_bne(-8));
+    put16(a + 6, T_UDF);
+    arm32_invalidate(a, 8);
+    pthread_t th[6];
+    uintptr_t bad = 0;
+    for (unsigned i = 0; i < 6; i++) pthread_create(&th[i], 0, thr_main, (void *)(uintptr_t)i);
+    for (unsigned i = 0; i < 6; i++) { void *r; pthread_join(th[i], &r); bad += (uintptr_t)r; }
+    char msg[96];
+    snprintf(msg, sizeof msg, "threads: 6 x 8 rounds with their own caches, %lu wrong", (unsigned long)bad);
+    check(!bad, msg);
+}
+
 int block_tests(const char *guestbin)
 {
     if (!arm32_blocks_init()) { printf("block cache: not built in\n"); return 0; }
@@ -508,9 +551,19 @@ int block_tests(const char *guestbin)
     test_interwork();
     test_faults();
     test_interrupt();
+    test_threads();
     test_overflow();
     arm32_cache_free(cache);
     cpu.cache = 0;
+    struct arm32_blocks_stats st;
+    arm32_blocks_stats(&st);
+    if (arm32_jit_hot)
+        printf("  translator: %llu blocks, %llu code bytes, %llu refused, %llu resets, calls gen16 %llu gen32 %llu gena32 %llu genit %llu"
+               " vfp-neon %llu ldm-stm %llu other %llu tail %llu\n",
+               (unsigned long long)st.jit_blocks, (unsigned long long)st.jit_bytes, (unsigned long long)st.jit_refused,
+               (unsigned long long)st.jit_resets, (unsigned long long)st.jit_calls[0], (unsigned long long)st.jit_calls[1],
+               (unsigned long long)st.jit_calls[2], (unsigned long long)st.jit_calls[3], (unsigned long long)st.jit_calls[4],
+               (unsigned long long)st.jit_calls[5], (unsigned long long)st.jit_calls[6], (unsigned long long)st.jit_calls[7]);
     printf("block cache tests: %d passed, %d failed\n", passes, fails);
     munmap(M, 1ull << 32);
     arm32_membase = 0;

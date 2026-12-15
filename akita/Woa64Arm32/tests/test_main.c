@@ -28,6 +28,38 @@ static void *host_alloc(size_t n) {
 }
 static void host_free(void *p, size_t n) { munmap(p, n); }
 
+#if defined(__aarch64__)
+/* the translator's code memory: one memfd mapped twice, written through rw, run through rx */
+#include <unistd.h>
+static uint32_t jit_map(size_t n, void **rw, void **rx) {
+    int fd = memfd_create("a32jit", MFD_CLOEXEC);
+    if (fd < 0) return 0xc0000017u;
+    void *w = MAP_FAILED, *x = MAP_FAILED;
+    if (!ftruncate(fd, (off_t)n)) {
+        w = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        x = mmap(NULL, n, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+    }
+    close(fd);
+    if (w == MAP_FAILED || x == MAP_FAILED) {
+        if (w != MAP_FAILED) munmap(w, n);
+        if (x != MAP_FAILED) munmap(x, n);
+        return 0xc0000017u;
+    }
+    *rw = w; *rx = x;
+    return 0;
+}
+static void jit_unmap(void *rw, void *rx, size_t n) { munmap(rw, n); munmap(rx, n); }
+/* the cache maintenance, then the execute permission dropped and given back over the pages: qemu-user (the test
+ * host) does not see writes through the other view and drops its translations of the pages only on that */
+static void jit_flush(void *rx, size_t len) {
+    __builtin___clear_cache((char *)rx, (char *)rx + len);
+    uintptr_t a = (uintptr_t)rx & ~(uintptr_t)4095, e = ((uintptr_t)rx + len + 4095) & ~(uintptr_t)4095;
+    mprotect((void *)a, e - a, PROT_READ);
+    mprotect((void *)a, e - a, PROT_READ | PROT_EXEC);
+}
+static const struct arm32_jit_host jit_host = { jit_map, jit_unmap, jit_flush, 0, 0, 0 };
+#endif
+
 static int regno(const char *k) {
     if (!strcmp(k, "sp")) return 13;
     if (!strcmp(k, "lr")) return 14;
@@ -111,6 +143,9 @@ int main(int argc, char **argv) {
     for (int i = 1; i + 1 < argc; i += 2) {
         if (!strcmp(argv[i], "blocks")) guest = argv[i + 1];
         else if (!strcmp(argv[i], "ntdll")) ntdll = argv[i + 1];
+#if defined(__aarch64__)
+        else if (!strcmp(argv[i], "jit")) { arm32_jit_host = &jit_host; arm32_jit_hot = (uint32_t)atoi(argv[i + 1]); arm32_jit_count = 1; }
+#endif
     }
     int bad = 0;
     map_guest();

@@ -5,6 +5,9 @@
 #                                      into OUT
 #   bash build.sh test [NTDLL32]       host tests of the interpreter (x86-64), optionally against a 32-bit ntdll: the
 #                                      plain interpreter (built with ARM32_NO_BLOCKS) and the predecoded block cache
+#   bash build.sh test-a64 [NTDLL32]   the same tests as a static aarch64-linux program under qemu-aarch64: the block
+#                                      cache, then the ARM64 translator (every block translated on its first entry,
+#                                      then on its third)
 # ARM32_NO_BLOCKS=1 bash build.sh OUT: a backend without the block cache (the plain interpreter only)
 # FORWARDERS64: the image's System32\forwarders (64-bit) to regenerate guest/*.def from; the committed ones are used
 # otherwise. `ak --target woa64 drivers Woa64Arm32` calls this and kit-signs the results.
@@ -13,21 +16,32 @@ ROOT=$(cd "$(dirname "$0")" && pwd)
 CORE="$ROOT/core/cpu.c $ROOT/core/thumb16.c $ROOT/core/thumb32.c $ROOT/core/a32.c $ROOT/core/vfp.c $ROOT/core/neon.c $ROOT/core/crypto.c
       $ROOT/core/block.c"
 
-if [ "$1" = test ]; then
+if [ "$1" = test ] || [ "$1" = test-a64 ]; then
     T=$(mktemp -d)
     (cd "$ROOT/tests" && python3 -I gen_cases.py)
     # the block engine needs clang (musttail); the compiled workloads of the lockstep test are Thumb-2 C
     TF="-O2 -g -Wall -Wno-unused-function -fno-strict-aliasing -ffp-contract=off -frounding-math -std=gnu11 -I$ROOT/core"
     TESTS="$ROOT/tests/test_main.c $ROOT/tests/test_ntdll.c $ROOT/tests/test_blocks.c"
-    ${CC:-clang} $TF -DARM32_NO_BLOCKS -o "$T/arm32test-plain" $CORE $TESTS -lm -lpthread
-    ${CC:-clang} $TF -o "$T/arm32test" $CORE $TESTS -lm -lpthread
+    if [ "$1" = test-a64 ]; then
+        A64="--target=aarch64-linux-gnu -fuse-ld=lld -static"
+        clang $A64 $TF -o "$T/arm32test" $CORE $TESTS -lm -lpthread
+    else
+        ${CC:-clang} $TF -DARM32_NO_BLOCKS -o "$T/arm32test-plain" $CORE $TESTS -lm -lpthread
+        ${CC:-clang} $TF -o "$T/arm32test" $CORE $TESTS -lm -lpthread
+    fi
     clang --target=armv7a-none-eabi -mthumb -mcpu=cortex-a15 -mfloat-abi=hard -mfpu=neon-vfpv4 -O2 -ffreestanding -fno-builtin \
         -ffunction-sections -c "$ROOT/tests/lockstep_guest.c" -o "$T/guest.o"
     ld.lld -T "$ROOT/tests/guest.ld" -o "$T/guest.elf" "$T/guest.o"
     llvm-objcopy -O binary "$T/guest.elf" "$T/guest.bin"
     NT=${2:+ntdll $2}
-    "$T/arm32test-plain" $NT
-    "$T/arm32test" $NT blocks "$T/guest.bin"
+    if [ "$1" = test-a64 ]; then
+        qemu-aarch64 "$T/arm32test" $NT blocks "$T/guest.bin"
+        qemu-aarch64 "$T/arm32test" $NT blocks "$T/guest.bin" jit 1
+        qemu-aarch64 "$T/arm32test" $NT blocks "$T/guest.bin" jit 3
+    else
+        "$T/arm32test-plain" $NT
+        "$T/arm32test" $NT blocks "$T/guest.bin"
+    fi
     rm -rf "$T"
     exit 0
 fi

@@ -21,3 +21,11 @@ EXPORTS
   NtCreateFile
   NtWriteFile
   NtClose
+  NtCreateSection
+  NtMapViewOfSection
+  NtUnmapViewOfSection
+  NtFlushInstructionCache
+  NtQueryInformationProcess
+  RtlAddGrowableFunctionTable
+  RtlGrowFunctionTable
+  RtlDeleteGrowableFunctionTable
