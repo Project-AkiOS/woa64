@@ -1770,6 +1770,8 @@ static void CaptureEnd(void *hDev)
     }
     c->Frame = gFrames - 1;
     c->OnePass = (gO.Config & W64UMD_CFG_REPLAY_KEEP) != 0;
+    c->StepB = (gO.Config & (W64UMD_CFG_STEPB | W64UMD_CFG_REPLAY_LOOP | W64UMD_CFG_REPLAY_KEEP)) ==
+               (W64UMD_CFG_STEPB | W64UMD_CFG_REPLAY_LOOP | W64UMD_CFG_REPLAY_KEEP);
     c->Shadows = gShadowCount;
     c->ShadowBytes = gShadowBytes;
     c->ShadowsRefused = gShadowRefused + gShadowLost;

@@ -196,7 +196,8 @@ int    w64u_cc_ready(void);
 ULONG  w64u_replay_a0(void *Out, ULONG Size, ULONG *Why);
 
 /* A1: the captured frame (w64cap.h) redrawn twice into full-size targets (the miniport compares them with the image
-   the frame presented). *Why as A0's, and 10: no draw of the frame could be replayed */
+   the frame presented). *Why as A0's, and 10: no draw of the frame could be replayed, 11: step B, no room for
+   the preload draw */
 struct W64U_CAPTURE;
 ULONG  w64u_replay_a1(const struct W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why);
 /* the replay builds' kept shader pairs (replay.c): found, compiled anew, entries replaced, compiled for one build
@@ -205,6 +206,10 @@ typedef struct W64U_PAIR_STATS {
     ULONG   Hits, Misses, Replaced, Uncached;
 } W64U_PAIR_STATS;
 void   w64u_replay_pair_stats(W64U_PAIR_STATS *Out);
+/* step B: the preload draw's shaders (replay.c; Pixel 0 the vertex shader), NULL: no memory */
+const W64U_JOB *w64u_preload_shader(ULONG Pixel);
+struct W64U_CAPTURE;
+const struct W64U_CAPTURE *w64u_stepb_capture(const struct W64U_CAPTURE *In, ULONG *Preload);
 
 /* observe.c: the replay's state. The first Present of the captured device at least Platform.ReplayAfterMs after the
    start arms it; the compile thread then builds the job (Platform.Build), and the next census send carries it

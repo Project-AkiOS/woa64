@@ -28,7 +28,8 @@
  * buffers and heap are made for it and destroyed after it (the kernel interface frees only whole spaces, and a heap
  * reused across jobs is untried); nothing is kept between replays but the statistics. No file per replay: the
  * statistics go to C:\Data\Woa64Replay-B0.txt after the first replay, every 10th and when the loop stops, and the
- * first replay whose verdict is 0 is written as A1's files with the name B0-bad. The loop stops for good at the first
+ * first replay whose verdict is 0 is written as A1's files with the name B0-bad, then up to 3 more of each class
+ * (B0-bad-all1.., nearly every pixel different; B0-bad-fair1..; B0-bad-other1..). The loop stops for good at the first
  * fault, timeout or failure to run a job (the UMD hears it in its next job's answer).
  *
  * With UmdConfig W64UMD_CFG_REPLAY_KEEP too (the groundwork of step B1): the loop's address space, buffers and tiler
@@ -239,6 +240,7 @@ static W64RJ_LOOP       gLoop;
 static volatile LONG    gLoopBusy;      /* a job of the loop is running */
 static volatile LONG    gLoopStop;      /* W64RJ_STOP_*: the loop ended */
 static volatile LONG    gLoopStarted, gLoopBadWritten;
+#define RPL_BAD_EACH            3       /* B0: bad replays kept a class after the first */
 
 /* what one run gave (B0's statistics, A1's files) */
 typedef struct _RPL_OUT {
@@ -267,6 +269,9 @@ typedef struct _RPL_OUT {
     /* LoadUs in parts: the records and relocations (the rest: the cleaning); bytes copied, left as they were (the
        same CRC in a kept buffer), filled, and cleaned */
     ULONG   LoadedUs, CopiedBytes, SameBytes, FilledBytes, CleanBytes;
+    /* step B: the job's base (RPL_SB_*: 0 bound, or why not), the wait for it and its copy */
+    BOOLEAN StepB, Clears;
+    ULONG   SbWhy, SbWaitUs, SbCopyUs;
 } RPL_OUT;
 
 /* the GPU side of a run: Woa64Gpu's interface, our address space, its heap, the buffers. One run's (made and freed
@@ -670,6 +675,8 @@ static VOID PinBoundsArm(VOID)
     }
 }
 
+static VOID BaseFree(VOID);
+
 /* the driver goes (DxgkDdiUnload): our notification and timer gone first */
 VOID W64ReplayUnload(VOID)
 {
@@ -686,7 +693,10 @@ VOID W64ReplayUnload(VOID)
         }
     }
     (VOID)SurfUnpin(TRUE);
+    BaseFree();
 }
+
+static VOID BaseLetGo(VOID);
 
 /* the cycle's memory freed and its state back to REF_NONE; FALSE (nothing done) when a copy is under way and Wait
    is FALSE, or it did not end in time. The caller holds gCycleLock */
@@ -725,6 +735,7 @@ static BOOLEAN CycleReset(BOOLEAN Wait)
         }
     }
     KeMemoryBarrier();
+    BaseLetGo();                                /* (step B: a base held for a job that did not take it) */
     if (gRef != NULL) {
         ExFreePoolWithTag(gRef, W64_RPL_TAG);
         gRef = NULL;
@@ -922,8 +933,11 @@ NTSTATUS W64ReplayMark(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULONG6
 }
 
 /* Present with Flags.Flip (PASSIVE_LEVEL): the first after the mark is the captured frame's */
+static VOID SbFlip(PVOID Alloc, BOOLEAN Marked);
+
 VOID W64ReplayFlip(PVOID Alloc)
 {
+    SbFlip(Alloc, gRefState == REF_MARKED);             /* (step B: before this flip's scanout can copy over it) */
     if (gRefState == REF_MARKED) {
         SurfCrcTake(RPL_CRC_PRESENT, FALSE, FALSE);     /* (not if a job or a release holds the pins) */
         gRefAlloc = Alloc;
@@ -978,6 +992,324 @@ VOID W64ReplayOnPanel(LONG PanelSeq)
     if (gRefState == REF_DONE) {
         InterlockedExchange(&gRefPanel, PanelSeq);
         InterlockedExchange(&gRefOnPanel, 1);
+    }
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+/* step B, stage 1 (W64UMD_CFG_STEPB with LOOP and KEEP): the Mali draws dwm's marked frame over what the frame's     */
+/* flip buffer held before it (the base), and the frame goes to the panel when it is the rasterizer's within 1.      */
+/*                                                                                                                  */
+/* The base: dwm draws a frame into the back buffer over the picture that buffer had at its own last flip, so the    */
+/* scanout worker keeps a copy of each flip buffer as it puts it on the panel (W64ReplayBase), keyed by allocation.  */
+/* The marked frame's flip holds its buffer's copy (BaseHold, in Present, before that flip's own scanout); the job    */
+/* takes it into its base buffer (BaseBind), then lets it go. A scanout of a held buffer goes to a second copy        */
+/* (Next), which becomes the copy when the hold ends, so the buffer's newest picture is always kept. A wrong base     */
+/* (a flip the worker skipped, the rasterizer still drawing) only makes the comparison refuse the frame.            */
+/* ---------------------------------------------------------------------------------------------------------------- */
+
+#define STEPB_ALL   (W64UMD_CFG_STEPB | W64UMD_CFG_REPLAY_LOOP | W64UMD_CFG_REPLAY_KEEP)
+#define STEPB_ON()  ((gUmdConfig & STEPB_ALL) == STEPB_ALL && !(gUmdConfig & W64UMD_CFG_NO_REPLAY))
+
+#define RPL_BASES       3u
+#define BASE_IDLE       0
+#define BASE_COPYING    1               /* the scanout worker writes it */
+#define BASE_HELD       2               /* the marked frame's: kept as it is for its job */
+#define BASE_JOB        3               /* the job reads it (only the job lets it go) */
+#define BASE_WAIT_US    100000u         /* the job waits this long for its frame's flip, and for a copy under way */
+
+typedef struct _RPL_BASE {
+    PVOID           Alloc;              /* the flip's allocation (a key only) */
+    UCHAR          *Data, *Next;        /* Width * 4 bytes a row, PagedPool */
+    ULONG           Width, Height;
+    ULONG           Stamp, NextStamp;   /* gBaseSeq at their copy (0: nothing in it) */
+    ULONG64         Us;                 /* the last copy (the least recent slot is reused) */
+    volatile LONG   State, NextState;   /* BASE_*; Next: BASE_IDLE or BASE_COPYING / BASE_JOB */
+    volatile LONG   Want;               /* the marked frame's flip asked for it */
+} RPL_BASE;
+
+/* why a step B job had no base (RPL_OUT.SbWhy) */
+#define RPL_SB_BOUND        0u
+#define RPL_SB_NO_FLIP      1u          /* its frame's flip did not come in time */
+#define RPL_SB_NO_COPY      2u          /* no copy of that flip buffer (never on the panel since the boot) */
+#define RPL_SB_BUSY         3u          /* the copy was still being written */
+#define RPL_SB_WRONG        4u          /* the copy is of another buffer or size, or stale */
+#define RPL_SB_NO_BUFFER    5u          /* the job has no base buffer, or not the target's size */
+#define RPL_SB_WHYS         6u
+
+static const CHAR *const gSbWhyName[RPL_SB_WHYS] = {
+    "bound", "its flip not in time", "no copy of its buffer", "copy busy", "copy of another buffer or stale",
+    "no base buffer in the job" };
+
+static RPL_BASE         gBase[RPL_BASES];
+static volatile LONG    gBaseHeld = -1;     /* the slot the marked frame's flip holds */
+static volatile LONG    gBaseSeq;
+static ULONG64          gBaseFlipUs;        /* that flip's Present */
+
+/* the counters (C:\Data\Woa64Replay-B0.txt, "step B") */
+#define SB_HIST     6u                      /* < 8, < 16, < 33, < 50, < 100, >= 100 ms */
+static struct {
+    volatile ULONG  Flips;                  /* dwm's flips (Present, Flags.Flip) */
+    ULONG   Copies, NextCopies, CopyBusy, CopyNoSlot, CopyNoMemory;
+    W64RJ_RANGE CopyUs;
+    ULONG   Holds, HoldNone;                /* marked frames' flips: their buffer's copy held, or none there */
+    ULONG   Jobs, Clears, NoBase[RPL_SB_WHYS];
+    W64RJ_RANGE WaitUs, BindUs;
+    ULONG   NotRun, Failed, NoVerdict, Verdict[3];
+    ULONG   Shown, Late, OtherShow, Refused;
+    W64RJ_RANGE ShownMs;                    /* the frame's Present to the Mali's picture on the panel */
+    ULONG   Hist[SB_HIST];
+    W64RJ_RANGE JobMs;                      /* the job's whole run (set-up, GPU, read-back), every bound job */
+    ULONG   JobHist[SB_HIST];
+} gSb;
+
+static ULONG SbBucket(ULONG Ms)
+{
+    return Ms < 8 ? 0 : Ms < 16 ? 1 : Ms < 33 ? 2 : Ms < 50 ? 3 : Ms < 100 ? 4 : 5;
+}
+
+/* the scanout worker (PASSIVE_LEVEL), every whole flip it puts on the panel while step B is on: Va its pixels */
+VOID W64ReplayBase(PVOID Alloc, const UCHAR *Va, ULONG Width, ULONG Height, ULONG Pitch, ULONG Bpp)
+{
+    RPL_BASE *b = NULL;
+    ULONG i, y;
+    ULONG64 T0 = Us();
+    UCHAR **Into;
+    ULONG *Stamp;
+    volatile LONG *State;
+
+    if (!STEPB_ON() || Alloc == NULL || Va == NULL || Bpp != 4 || Width == 0 || Height == 0 || Width > 8192 ||
+        Height > 8192 || Pitch < Width * 4) {
+        return;
+    }
+    for (i = 0; i < RPL_BASES; i++) {
+        if (gBase[i].Alloc == Alloc) {
+            b = &gBase[i];
+            break;
+        }
+    }
+    if (b == NULL) {
+        /* a buffer not seen yet: the least recently copied idle slot */
+        for (i = 0; i < RPL_BASES; i++) {
+            if (gBase[i].State == BASE_IDLE && gBase[i].NextState == BASE_IDLE && !gBase[i].Want &&
+                (b == NULL || gBase[i].Us < b->Us)) {
+                b = &gBase[i];
+            }
+        }
+        if (b == NULL || InterlockedCompareExchange(&b->State, BASE_COPYING, BASE_IDLE) != BASE_IDLE) {
+            gSb.CopyNoSlot++;
+            return;
+        }
+        b->Alloc = Alloc;
+        b->Stamp = 0;
+        b->NextStamp = 0;
+        Into = &b->Data;
+        Stamp = &b->Stamp;
+        State = &b->State;
+    } else if (!b->Want && InterlockedCompareExchange(&b->State, BASE_COPYING, BASE_IDLE) == BASE_IDLE) {
+        Into = &b->Data;
+        Stamp = &b->Stamp;
+        State = &b->State;
+    } else if (InterlockedCompareExchange(&b->NextState, BASE_COPYING, BASE_IDLE) == BASE_IDLE) {
+        Into = &b->Next;                        /* (held for a job: this picture is the buffer's next base) */
+        Stamp = &b->NextStamp;
+        State = &b->NextState;
+    } else {
+        gSb.CopyBusy++;
+        return;
+    }
+    if (b->Width != Width || b->Height != Height) {
+        if (b->Data != NULL && State == &b->State) {        /* (sizes change only while the slot is ours) */
+            ExFreePoolWithTag(b->Data, W64_RPL_TAG);
+            b->Data = NULL;
+            b->Stamp = 0;
+        }
+        if (b->Next != NULL && (State == &b->NextState || b->NextState == BASE_IDLE)) {
+            ExFreePoolWithTag(b->Next, W64_RPL_TAG);
+            b->Next = NULL;
+            b->NextStamp = 0;
+        }
+        if (State == &b->State) {
+            b->Width = Width;
+            b->Height = Height;
+        }
+    }
+    if (b->Width != Width || b->Height != Height) {
+        *Stamp = 0;                             /* (the slot's size is the held copy's: nothing for this one) */
+    } else {
+        if (*Into == NULL) {
+            *Into = (UCHAR *)ExAllocatePoolWithTag(PagedPool, (SIZE_T)Width * 4 * Height, W64_RPL_TAG);
+        }
+        if (*Into == NULL) {
+            *Stamp = 0;
+            gSb.CopyNoMemory++;
+        } else {
+            for (y = 0; y < Height; y++) {
+                RtlCopyMemory(*Into + (SIZE_T)y * Width * 4, Va + (SIZE_T)y * Pitch, (SIZE_T)Width * 4);
+            }
+            *Stamp = (ULONG)InterlockedIncrement(&gBaseSeq);
+            if (State == &b->State) {
+                gSb.Copies++;
+            } else {
+                gSb.NextCopies++;
+            }
+        }
+    }
+    b->Us = Us();
+    w64rj_range_add(&gSb.CopyUs, (ULONG)(b->Us - T0));
+    KeMemoryBarrier();
+    if (State == &b->State && b->Want) {
+        InterlockedExchange(State, BASE_HELD);  /* (the marked frame's flip came meanwhile: an earlier picture) */
+    } else {
+        InterlockedExchange(State, BASE_IDLE);
+    }
+}
+
+/* Present of the marked frame's flip (PASSIVE_LEVEL): its buffer's copy kept for the job */
+static VOID BaseHold(PVOID Alloc)
+{
+    ULONG i;
+
+    gBaseFlipUs = Us();
+    for (i = 0; i < RPL_BASES; i++) {
+        if (Alloc != NULL && gBase[i].Alloc == Alloc) {
+            InterlockedExchange(&gBase[i].Want, 1);
+            (VOID)InterlockedCompareExchange(&gBase[i].State, BASE_HELD, BASE_IDLE);
+            InterlockedExchange(&gBaseHeld, (LONG)i);
+            gSb.Holds++;
+            return;
+        }
+    }
+    InterlockedExchange(&gBaseHeld, -1);
+    gSb.HoldNone++;
+}
+
+static VOID SbFlip(PVOID Alloc, BOOLEAN Marked)
+{
+    if (STEPB_ON()) {
+        InterlockedIncrement((volatile LONG *)&gSb.Flips);
+        if (Marked) {
+            BaseHold(Alloc);
+        }
+    }
+}
+
+/* the holder (BASE_JOB) lets slot b go: a newer picture copied meanwhile becomes its copy */
+static VOID BaseRelease(RPL_BASE *b)
+{
+    UCHAR *t;
+    ULONG s;
+
+    if (InterlockedCompareExchange(&b->NextState, BASE_JOB, BASE_IDLE) == BASE_IDLE) {
+        if (b->NextStamp > b->Stamp && b->Next != NULL) {
+            t = b->Data;
+            b->Data = b->Next;
+            b->Next = t;
+            s = b->Stamp;
+            b->Stamp = b->NextStamp;
+            b->NextStamp = s;
+        }
+        InterlockedExchange(&b->NextState, BASE_IDLE);
+    } else {
+        b->Stamp = 0;                           /* (a newer one is being copied: this one is stale) */
+    }
+    InterlockedExchange(&b->Want, 0);
+    KeMemoryBarrier();
+    InterlockedExchange(&b->State, BASE_IDLE);
+}
+
+/* the cycle ends: a hold no job took (a job's own is let go by the job) */
+static VOID BaseLetGo(VOID)
+{
+    LONG i = InterlockedExchange(&gBaseHeld, -1);
+    RPL_BASE *b;
+
+    if (i < 0 || i >= (LONG)RPL_BASES) {
+        return;
+    }
+    b = &gBase[i];
+    if (InterlockedCompareExchange(&b->State, BASE_JOB, BASE_HELD) == BASE_HELD) {
+        BaseRelease(b);
+    } else if (b->State != BASE_JOB) {
+        InterlockedExchange(&b->Want, 0);       /* (still being copied: it goes idle when done) */
+    }
+}
+
+/* the job's base buffer (write-combined, Stride bytes a row) filled from its frame's flip buffer's copy; RPL_SB_* */
+static ULONG BaseBind(ULONG Frame, UCHAR *Dst, ULONG Width, ULONG Height, ULONG Stride, RPL_OUT *O)
+{
+    LARGE_INTEGER Ms1;
+    ULONG64 T0 = Us(), T1;
+    RPL_BASE *b;
+    LONG i;
+    ULONG y, Why = RPL_SB_BOUND;
+
+    Ms1.QuadPart = -10000ll;
+    /* its frame's flip (the job is usually built after it) */
+    while (gCycleInit == 2 && gRefFrame == Frame && gRefState == REF_MARKED && Us() - T0 < BASE_WAIT_US) {
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &Ms1);
+    }
+    if (gCycleInit != 2 || gRefFrame != Frame || gRefState == REF_NONE || gRefState == REF_MARKED) {
+        O->SbWaitUs = (ULONG)(Us() - T0);
+        return RPL_SB_NO_FLIP;
+    }
+    i = gBaseHeld;
+    if (i < 0 || i >= (LONG)RPL_BASES) {
+        O->SbWaitUs = (ULONG)(Us() - T0);
+        return RPL_SB_NO_COPY;
+    }
+    b = &gBase[i];
+    while (b->State == BASE_COPYING && Us() - T0 < BASE_WAIT_US) {
+        (VOID)KeDelayExecutionThread(KernelMode, FALSE, &Ms1);
+    }
+    T1 = Us();
+    O->SbWaitUs = (ULONG)(T1 - T0);
+    if (InterlockedCompareExchange(&b->State, BASE_JOB, BASE_HELD) != BASE_HELD) {
+        return RPL_SB_BUSY;
+    }
+    (VOID)InterlockedCompareExchange(&gBaseHeld, -1, i);
+    KeMemoryBarrier();
+    if (b->Alloc != gRefAlloc || gRefAlloc == NULL || b->Stamp == 0 || b->Data == NULL || b->Width != Width ||
+        b->Height != Height) {
+        Why = RPL_SB_WRONG;
+    } else {
+        for (y = 0; y < Height; y++) {
+            RtlCopyMemory(Dst + (SIZE_T)y * Stride, b->Data + (SIZE_T)y * Width * 4, (SIZE_T)Width * 4);
+        }
+    }
+    BaseRelease(b);
+    O->SbCopyUs = (ULONG)(Us() - T1);
+    return Why;
+}
+
+/* the driver goes (no scanout, no job any more) */
+static VOID BaseFree(VOID)
+{
+    ULONG i;
+
+    for (i = 0; i < RPL_BASES; i++) {
+        if (gBase[i].Data != NULL) {
+            ExFreePoolWithTag(gBase[i].Data, W64_RPL_TAG);
+        }
+        if (gBase[i].Next != NULL) {
+            ExFreePoolWithTag(gBase[i].Next, W64_RPL_TAG);
+        }
+        RtlZeroMemory(&gBase[i], sizeof(gBase[i]));
+    }
+}
+
+/* STEPB_MARK: a 32 x 32 green square at the top right of a Mali frame about to go to the panel */
+static VOID SbMark(UCHAR *Target, ULONG Width, ULONG Height, ULONG Stride)
+{
+    ULONG x, y;
+
+    if (Width < 96 || Height < 96) {
+        return;
+    }
+    for (y = 32; y < 64; y++) {
+        ULONG *Row = (ULONG *)(Target + (SIZE_T)y * Stride);
+        for (x = Width - 64; x < Width - 32; x++) {
+            Row[x] = 0xFF00FF00u;
+        }
     }
 }
 
@@ -1055,7 +1387,7 @@ static VOID SayCounts(RPL_TEXT *T, const W64RJ_COUNTS *N)
 
 /* T1, T2: the passes' targets as read back (H's stride). Returns the verdict; *Files gets bits 3.. of what it wrote
    (3 .txt, 4 .tiles, 5 .gpu4.bgra, 6 .ref4.bgra, 7 .mask4, 8 .pass2.bgra, 9 .ref.bgra). Loop (B0): no traces, and
-   files only for the loop's first replay of verdict 0 (named B0-bad) */
+   files only for replays of verdict 0 (B0-bad, then a few of each class, B0-bad-<class><n>) */
 static ULONG RplA1(const W64RJ_HEADER *H, const W64RJ_A1INFO *I, const UCHAR *T1, const UCHAR *T2,
                    const W64RJ_RESULT *Res, ULONG *Files, BOOLEAN Loop, RPL_OUT *O)
 {
@@ -1118,10 +1450,32 @@ static ULONG RplA1(const W64RJ_HEADER *H, const W64RJ_A1INFO *I, const UCHAR *T1
     O->All = C->All;
     O->Verdict = Verdict;
     if (Loop) {
-        if (Verdict != 0 || InterlockedCompareExchange(&gLoopBadWritten, 1, 0) != 0) {
-            goto Out;                               /* B0: no files but the first bad replay's */
+        /* B0: no files but bad replays': the first as "B0-bad", then up to RPL_BAD_EACH of each class --
+           nearly every pixel different ("all"), fair (no surface, or stable and read as at the mark), other */
+        static volatile LONG Kept[3];
+        static WCHAR Names[3][RPL_BAD_EACH][16];
+        static const WCHAR *const Cls[3] = { L"all", L"fair", L"other" };
+        ULONG k, n, j;
+
+        if (Verdict != 0) {
+            goto Out;
         }
-        Name = L"B0-bad";
+        if (InterlockedCompareExchange(&gLoopBadWritten, 1, 0) == 0) {
+            Name = L"B0-bad";
+        } else {
+            k = (ULONG64)C->All.Different * 2 > C->All.Compared ? 0 : O->Fair ? 1 : 2;
+            n = (ULONG)InterlockedIncrement(&Kept[k]);
+            if (n > RPL_BAD_EACH) {
+                goto Out;
+            }
+            RtlCopyMemory(Names[k][n - 1], L"B0-bad-", 7 * sizeof(WCHAR));
+            for (j = 0; Cls[k][j] != 0; j++) {
+                Names[k][n - 1][7 + j] = Cls[k][j];
+            }
+            Names[k][n - 1][7 + j] = (WCHAR)(L'0' + n);
+            Names[k][n - 1][8 + j] = 0;
+            Name = Names[k][n - 1];
+        }
     } else {
         RPL_TRACE("RPLQ", ((ULONG64)Verdict << 32) | C->All.Compared, ((ULONG64)C->All.Exact << 32) | C->All.Near);
         RPL_TRACE("RPLD", ((ULONG64)C->All.Different << 32) | C->All.MaxDiff,
@@ -1463,8 +1817,8 @@ static VOID RplShow(const W64RJ_HEADER *H, const UCHAR *Target, const W64RJ_RESU
 
     if (!Marked || !O->Compared || !O->HaveRef || gRefFrame != H->Frame) {
         Why = RPL_SHOW_NO_REFERENCE;
-    } else if (Verdict == 0) {
-        Why = RPL_SHOW_VERDICT;
+    } else if (Verdict == 0 || (O->StepB && Verdict != 2)) {
+        Why = RPL_SHOW_VERDICT;                 /* (step B: every pixel within 1 of the rasterizer's) */
     } else if (O->All.Tainted != 0 || O->All.Unwritten != 0 ||
                O->All.Compared != H->TargetWidth * H->TargetHeight || gRefWidth != H->TargetWidth ||
                gRefHeight != H->TargetHeight) {
@@ -1480,8 +1834,16 @@ static VOID RplShow(const W64RJ_HEADER *H, const UCHAR *Target, const W64RJ_RESU
                    ((ULONG64)O->All.Tainted << 32) | O->All.Unwritten);
         return;
     }
+    if (O->StepB && (gUmdConfig & W64UMD_CFG_STEPB_MARK)) {
+        SbMark((UCHAR *)Target, H->TargetWidth, H->TargetHeight, H->TargetStride);   /* (compared already) */
+    }
     W64Show(Target, H->TargetWidth, H->TargetHeight, H->TargetStride, Panel, O->RefCrc,
             InterlockedIncrement(&gShowCount) <= 2 ? 1 : 16, &S);
+    if (O->StepB && S.Outcome == W64_SHOW_SHOWN) {
+        ULONG Ms = (ULONG)((Us() - gBaseFlipUs) / 1000);
+        w64rj_range_add(&gSb.ShownMs, Ms);
+        gSb.Hist[SbBucket(Ms)]++;
+    }
     O->ShowChecked = S.Checked;
     O->ShowSame = S.Same;
     O->ShowSameUs = S.SameUs;
@@ -1518,7 +1880,7 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
     BOOLEAN Snap = Keep && (gUmdConfig & W64UMD_CFG_REPLAY_SNAP) != 0;
     ULONG64 Tq;
     RPL_READ Rd;
-    ULONG i, Files = 0, TargetBytes = 0, Verdict = 0;
+    ULONG i, Files = 0, TargetBytes = 0, Verdict = 0, Bb = ~0u;
     LARGE_INTEGER Wait;
     NTSTATUS Status;
     LONG Why = 0;
@@ -1596,6 +1958,27 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
     /* the mark's pinned pages stay as they are until the read-back (a process going away waits for it) */
     PinShared();
     Pinned = TRUE;
+    Bb = ~0u;
+    for (i = 0; i < H->Buffers; i++) {
+        if (V.Buf[i].Flags & W64RJ_B_BASE) {
+            Bb = i;                                 /* (step B: no records, only the preload's descriptor names it) */
+        }
+    }
+    O->StepB = (H->Flags & W64RJ_F_STEPB) != 0;
+    O->Clears = O->StepB && Bb == ~0u && (H->Flags & W64RJ_F_CLEARS) != 0;
+    if (Bb != ~0u && (!Keep || !STEPB_ON() || A1 == NULL || !O->StepB ||
+                      V.Buf[Bb].Bytes < H->TargetStride * H->TargetHeight)) {
+        O->SbWhy = RPL_SB_NO_BUFFER;            /* (a base only the step B loop fills) */
+        Res.Stage = -W64RJ_S_BUFFERS;
+        Res.Status = STATUS_NOT_SUPPORTED;
+        goto Done;
+    }
+    if (O->StepB && Bb == ~0u && !O->Clears) {
+        O->SbWhy = RPL_SB_NO_BUFFER;
+        Res.Stage = -W64RJ_S_BUFFERS;
+        Res.Status = STATUS_NOT_SUPPORTED;
+        goto Done;
+    }
     for (i = 0; i < H->Buffers; i++) {
         /* (a kept buffer not used by this job stays for the next: B0 r161, one-pass and two-pass replays freeing
            and making each other's 18 MB buffers took much of the set-up) */
@@ -1612,14 +1995,15 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
             }
             O->ImportFailed++;
         }
-        if (O->Passes == 1 && Recs[i] == 0 && Rels[i] == 0 && i != H->TargetBuffer && i != H->StreamBuffer) {
+        if (O->Passes == 1 && Recs[i] == 0 && Rels[i] == 0 && i != H->TargetBuffer && i != H->StreamBuffer &&
+            i != Bb) {
             Alias[i] = TRUE;
             continue;
         }
         Tq = Us();
         /* (SNAP: a surface's buffer is filled from the mark's copy and only the GPU reads it: write-combined, no
            cleaning of its 18 MB; B0 r163/r164: the live surface's cleaning and mapping took most of the set-up) */
-        Wc[i] = Snap && Surf[i] != NULL && i != H->TargetBuffer && i != H->StreamBuffer;
+        Wc[i] = (Snap && Surf[i] != NULL && i != H->TargetBuffer && i != H->StreamBuffer) || i == Bb;
         Ld.Kept[i] = Keep && G->Bo[i].Bytes != 0;
         Status = GpuBuffer(G, i, V.Buf[i].Bytes, (V.Buf[i].Flags & W64RJ_B_EXECUTE) ? W64CSF_BO_EXECUTE : 0, !Wc[i]);
         Ld.Kept[i] = Ld.Kept[i] && !G->Fresh[i];
@@ -1663,6 +2047,16 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
         }
     }
     O->HeapUs = (ULONG)(Us() - Tq);
+    /* step B: the target's earlier content, from the copy of its frame's flip buffer (none: the job is not run, its
+       picture could not be right) */
+    if (Bb != ~0u) {
+        O->SbWhy = BaseBind(H->Frame, Cpu[Bb], H->TargetWidth, H->TargetHeight, H->TargetStride, O);
+        if (O->SbWhy != RPL_SB_BOUND) {
+            Res.Stage = -W64RJ_S_BUFFERS;
+            Res.Status = STATUS_NOT_FOUND;
+            goto Done;
+        }
+    }
     Res.Stage = W64RJ_S_BUFFERS;
     if (!Loop) {
         RPL_TRACE("RPLB", ((ULONG64)H->Buffers << 32) | H->Relocs, G->Heap.ContextVa);
@@ -1945,6 +2339,7 @@ NTSTATUS W64ReplayEscape(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULON
 typedef struct _RPL_LOOPJOB {
     UCHAR  *Job;
     ULONG   Bytes;
+    ULONG64 Us;                         /* its escape */
 } RPL_LOOPJOB;
 
 static VOID SayRange(RPL_TEXT *T, const CHAR *What, const W64RJ_RANGE *R)
@@ -2013,6 +2408,45 @@ static VOID LoopSummary(VOID)
         Say(&T, "  later flips checked against the reference %u, the same picture (shown) %u\r\n", L->ShowChecked,
             L->ShowSame);
     }
+    if (STEPB_ON()) {
+        static const CHAR *const Buckets[SB_HIST] = { "<8", "<16", "<33", "<50", "<100", ">=100" };
+        const W64RJ_RANGE *R;
+
+        Say(&T, "step B (stage 1%s): dwm flips %u; by the Mali on the panel %u, by the rasterizer %u\r\n",
+            (gUmdConfig & W64UMD_CFG_STEPB_MARK) ? ", marked green" : "", gSb.Flips, gSb.Shown,
+            gSb.Flips - gSb.Shown);
+        Say(&T, "  the rasterizer's frames by reason: not replayed (no job, busy, not marked) %u, no base",
+            gSb.Flips - gSb.Jobs);
+        for (i = 1; i < RPL_SB_WHYS; i++) {
+            Say(&T, "%s %s %u", i == 1 ? ":" : ",", gSbWhyName[i], gSb.NoBase[i]);
+        }
+        Say(&T, "; bound %u (of them cleared first %u): not run %u, failed %u, no reference %u, verdict 0 %u, "
+            "verdict 1 %u, verdict 2 %u; of verdict 2: refused %u, late (the panel changed) %u, other %u\r\n",
+            gSb.NoBase[RPL_SB_BOUND], gSb.Clears, gSb.NotRun, gSb.Failed, gSb.NoVerdict, gSb.Verdict[0],
+            gSb.Verdict[1], gSb.Verdict[2], gSb.Refused, gSb.Late, gSb.OtherShow);
+        Say(&T, "  copies of flip buffers %u, next copies (held) %u, busy %u, no slot %u, no memory %u; holds %u, "
+            "none %u\r\n", gSb.Copies, gSb.NextCopies, gSb.CopyBusy, gSb.CopyNoSlot, gSb.CopyNoMemory, gSb.Holds,
+            gSb.HoldNone);
+        R = &gSb.CopyUs;
+        Say(&T, "  copy us min/avg/max %u/%u/%u", R->N ? R->Min : 0, R->N ? (ULONG)(R->Sum / R->N) : 0, R->Max);
+        R = &gSb.WaitUs;
+        Say(&T, "; base wait us %u/%u/%u", R->N ? R->Min : 0, R->N ? (ULONG)(R->Sum / R->N) : 0, R->Max);
+        R = &gSb.BindUs;
+        Say(&T, "; base bind us %u/%u/%u\r\n", R->N ? R->Min : 0, R->N ? (ULONG)(R->Sum / R->N) : 0, R->Max);
+        R = &gSb.JobMs;
+        Say(&T, "  job ms (escape to its end) min/avg/max %u/%u/%u, by ms:", R->N ? R->Min : 0,
+            R->N ? (ULONG)(R->Sum / R->N) : 0, R->Max);
+        for (i = 0; i < SB_HIST; i++) {
+            Say(&T, " %s %u", Buckets[i], gSb.JobHist[i]);
+        }
+        R = &gSb.ShownMs;
+        Say(&T, "\r\n  shown frames, present to panel ms min/avg/max %u/%u/%u, by ms:", R->N ? R->Min : 0,
+            R->N ? (ULONG)(R->Sum / R->N) : 0, R->Max);
+        for (i = 0; i < SB_HIST; i++) {
+            Say(&T, " %s %u", Buckets[i], gSb.Hist[i]);
+        }
+        Say(&T, "\r\n");
+    }
     Say(&T, "no job (the UMD's reasons, w64umd_esc.h):");
     for (i = 0; i < W64RJ_WHYS; i++) {
         if (L->Refused[i] != 0) {
@@ -2066,11 +2500,44 @@ static VOID W64LoopThread(PVOID Context)
     BOOLEAN Unverified;
 
     RplRun(J->Job, J->Bytes, TRUE, &O);
+    if (O.StepB) {
+        ULONG Ms = (ULONG)((Us() - J->Us) / 1000);
+
+        gSb.Jobs++;
+        gSb.Clears += O.Clears;
+        gSb.NoBase[O.SbWhy < RPL_SB_WHYS ? O.SbWhy : RPL_SB_WRONG]++;
+        if (O.SbWhy == RPL_SB_BOUND) {
+            w64rj_range_add(&gSb.WaitUs, O.SbWaitUs);
+            w64rj_range_add(&gSb.BindUs, O.SbCopyUs);
+            if (O.Stage < W64RJ_S_SUBMITTED) {
+                gSb.NotRun++;
+            } else if (O.Stage != W64RJ_S_DONE || O.JobStatus != 0 || O.Fault != 0) {
+                gSb.Failed++;
+            } else if (!O.Compared || !O.HaveRef) {
+                gSb.NoVerdict++;
+            } else {
+                gSb.Verdict[O.Verdict < 3 ? O.Verdict : 0]++;
+            }
+            w64rj_range_add(&gSb.JobMs, Ms);
+            gSb.JobHist[SbBucket(Ms)]++;
+            if (O.Show == W64_SHOW_SHOWN) {
+                gSb.Shown++;
+            } else if (O.Show == W64_SHOW_LATE) {
+                gSb.Late++;
+            } else if (O.Show >= RPL_SHOW_REFUSED) {
+                gSb.Refused++;
+            } else if (O.Show != 0) {
+                gSb.OtherShow++;
+            }
+        }
+    }
     /* a one-pass replay whose surface was not read (or moved under the GPU): its pattern is not excluded by a second
        pass, so it says nothing -- counted apart, no verdict */
     Unverified = O.Passes == 1 && (O.SurfRead < O.SurfWanted || O.ImportMoved != 0);
     gLoop.Unverified += Unverified && O.Compared;
-    Stop = w64rj_loop_replay(&gLoop, O.Frame, O.Stage, O.Status, O.JobStatus, O.Fault, O.FaultAddress,
+    /* (step B: a job without its base was not run: counted above, the loop goes on) */
+    Stop = O.StepB && O.SbWhy != RPL_SB_BOUND ? 0 :
+           w64rj_loop_replay(&gLoop, O.Frame, O.Stage, O.Status, O.JobStatus, O.Fault, O.FaultAddress,
                              O.Compared && !Unverified ? &O.All : NULL, O.HaveRef);
     gLoop.Kept += O.Kept;
     /* the surfaces over the cycle, and the verdict by them (a verdict counted above only) */
@@ -2245,6 +2712,7 @@ NTSTATUS W64ReplayJob(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULONG64
             if (NT_SUCCESS(Status)) {
                 Lj->Job = Buf;
                 Lj->Bytes = J.Bytes;
+                Lj->Us = Us();
                 InitializeObjectAttributes(&Oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
                 Status = PsCreateSystemThread(&Thread, THREAD_ALL_ACCESS, &Oa, NULL, NULL, W64LoopThread, Lj);
                 if (NT_SUCCESS(Status)) {

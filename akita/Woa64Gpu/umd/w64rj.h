@@ -35,6 +35,9 @@
 #define W64RJ_F_MISSING         0x02u   /* buffers whose content was not known: zeroes */
 #define W64RJ_F_CUT             0x04u   /* the frame had draws the job leaves out (Skipped) */
 #define W64RJ_F_EXACT           0x08u   /* every pixel must be ClearColour or an expected colour */
+#define W64RJ_F_STEPB           0x10u   /* step B: one pass; its first draw copies the base
+                                           buffer (W64RJ_B_BASE) into it unless the frame clears it first */
+#define W64RJ_F_CLEARS          0x20u   /* step B: the frame clears its target before drawing (no base needed) */
 
 /* Relocation targets beyond the buffers */
 #define W64RJ_TARGET_HEAP       0xFFFF0000u     /* the tiler heap's context */
@@ -98,6 +101,9 @@ typedef struct W64RJ_BUFFER {
     ULONG   Flags;                      /* W64RJ_B_* */
 } W64RJ_BUFFER;
 #define W64RJ_B_EXECUTE         1u
+#define W64RJ_B_BASE            2u      /* step B: no content of its own; the miniport binds the earlier content of the
+                                           frame's flip buffer here (the preload draw reads it), rows of
+                                           TargetStride bytes, TargetWidth x TargetHeight */
 
 typedef struct W64RJ_RELOC {
     ULONG   Buffer;                     /* the word at Buffer + Offset (8-aligned) */

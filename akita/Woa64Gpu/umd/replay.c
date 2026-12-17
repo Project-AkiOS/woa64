@@ -925,6 +925,7 @@ typedef struct A1 {
     W64RJ_A1INFO Info;
     ULONG   W, H, Rt;
     ULONG   Missing, Patterns;
+    ULONG   Bb, Preload;                /* step B: the base buffer; the first draw is the preload */
     /* A2: the surfaces of other processes, read by the miniport into a buffer of each pass (W64RJ_R_SURFACE) */
     struct { ULONG Km, W, H, Pitch, Buf[2]; } Surf[A1_SURFS];
     ULONG   NSurf;
@@ -1090,7 +1091,7 @@ static int SurfOf(A1 *a, const W64C_SNAP *s)
     a->Surf[i].H = s->H;
     a->Surf[i].Pitch = (ULONG)Pitch;
     a->Surf[i].Buf[0] = RjbBuffer(&a->B, (ULONG)Bytes, 0);
-    a->Surf[i].Buf[1] = RjbBuffer(&a->B, (ULONG)Bytes, 0);
+    a->Surf[i].Buf[1] = a->Cap->StepB ? a->Surf[i].Buf[0] : RjbBuffer(&a->B, (ULONG)Bytes, 0);
     return (int)i;
 }
 
@@ -1351,6 +1352,13 @@ static ULONG Plan(A1 *a, ULONG i, ULONG *Flags)
         }
         v = &d->Srv[1][k];
         s = SnapOf(a, v->Snap);
+        if (s != NULL && s->Status == W64C_S_BASE) {
+            if (!a->Preload || w64u_a1_texture_format(v->Format, &Bytes) == 0 || Bytes != 4 || (a->W * 4) % 64 != 0 ||
+                s->W != a->W || s->H != a->H) {
+                return W64RJ_W_STAGE;
+            }
+            continue;
+        }
         if (s != NULL && s->Status == W64C_S_SURFACE) {
             /* another process's surface: the miniport reads it (A2), else a pattern */
             if (w64u_a1_texture_format(v->Format, &Bytes) != 0 && Bytes == 4 && SurfOf(a, s) >= 0) {
@@ -1666,7 +1674,13 @@ static void Emit(A1 *a, ULONG i, ULONG *Flags, DRAWOUT *o)
             }
             for (Pass = 0; Pass < 2; Pass++) {
                 Target = a->Sb;
-                if (Sf >= 0) {
+                if (s != NULL && s->Status == W64C_S_BASE && Fmt != 0) {
+                    Tw = a->W;                          /* the base buffer, as the target */
+                    Th = a->H;
+                    Pitch = a->W * 4;
+                    Target = a->Bb;
+                    At = 0;
+                } else if (Sf >= 0) {
                     Tw = a->Surf[Sf].W;
                     Th = a->Surf[Sf].H;
                     Pitch = a->Surf[Sf].Pitch;
@@ -1891,6 +1905,194 @@ static void FramePass(A1 *a, ULONG Fbd, ULONG Tiler, ULONG Geometry, ULONG Heap,
     RjbReloc(&a->B, a->Db, Tiler + 32, a->Db, 12, 52, 12, Geometry);
 }
 
+/*
+ * Step B (W64UMD_CFG_STEPB): the target's earlier content is preloaded, not cleared. The frame's first draw becomes a
+ * full-screen copy of the base buffer (W64RJ_B_BASE: the miniport binds there what the frame's flip buffer held at
+ * its previous flip) into the target, one pixel to the same pixel: each tile reads exactly its own pixels before any
+ * of the frame's draws, so nothing the frame does not draw changes. Two shaders of our own, tokens assembled here
+ * (shader model 4.0) and compiled like the frame's:
+ *
+ *   vs_4_0                                         ps_4_0
+ *   dcl_input_sgv v0.x, vertex_id                  dcl_resource_texture2d (float,float,float,float) t0
+ *   dcl_output_siv o0.xyzw, position               dcl_input_ps_siv linear noperspective v0.xy, position
+ *   dcl_temps 1                                    dcl_output o0.xyzw
+ *   ieq r0.xy, v0.xxxx, l(1, 2, 0, 0)              dcl_temps 1
+ *   movc o0.x, r0.x, l(3.0), l(-1.0)               ftoi r0.xy, v0.xyxx
+ *   movc o0.y, r0.y, l(-3.0), l(1.0)               mov r0.zw, l(0, 0, 0, 0)
+ *   mov o0.zw, l(0, 0, 0, 1.0)                     ld r0.xyzw, r0.xyzw, t0.xyzw
+ *   ret                                            mov o0.xyzw, r0.xyzw
+ *                                                  ret
+ * The triangle (-1, 1), (3, 1), (-1, -3) covers the viewport, clockwise on the screen (front with the default
+ * rasterizer state); the texture view and the target have the same format, so the copy is exact.
+ */
+#define SB_OPND(n, sel, bits, type, dim) ((n) | (sel) << 2 | (bits) << 4 | (type) << 12 | (dim) << 20)
+#define SB_TEMP     0u
+#define SB_IN       1u
+#define SB_OUT      2u
+#define SB_IMM      4u
+#define SB_RES      7u
+#define SB_MASK(m, t)   SB_OPND(2u, 0u, (m), (t), 1u)
+#define SB_SWZ(z, t)    SB_OPND(2u, 1u, (z), (t), 1u)
+#define SB_IMM4         SB_OPND(2u, 0u, 0u, SB_IMM, 0u)
+#define SB_IMM1         SB_OPND(1u, 0u, 0u, SB_IMM, 0u)
+#define SB_OP(op, len)  ((op) | (len) << 24)
+#define SB_XYZW         0xE4u
+#define SB_F(x)         (x)
+
+static const ULONG gPreVsCode[] = {
+    0x00010040u, 0,                                         /* vs_4_0, length */
+    SB_OP(96u, 4u), SB_MASK(1u, SB_IN), 0, 6,               /* dcl_input_sgv v0.x, vertex_id */
+    SB_OP(103u, 4u), SB_MASK(15u, SB_OUT), 0, 1,            /* dcl_output_siv o0.xyzw, position */
+    SB_OP(104u, 2u), 1,                                     /* dcl_temps 1 */
+    SB_OP(32u, 10u), SB_MASK(3u, SB_TEMP), 0, SB_SWZ(0u, SB_IN), 0, SB_IMM4, 1, 2, 0, 0,
+    SB_OP(55u, 9u), SB_MASK(1u, SB_OUT), 0, SB_SWZ(0x00u, SB_TEMP), 0, SB_IMM1, 0x40400000u, SB_IMM1, 0xBF800000u,
+    SB_OP(55u, 9u), SB_MASK(2u, SB_OUT), 0, SB_SWZ(0x55u, SB_TEMP), 0, SB_IMM1, 0xC0400000u, SB_IMM1, 0x3F800000u,
+    SB_OP(54u, 8u), SB_MASK(12u, SB_OUT), 0, SB_IMM4, 0, 0, 0, 0x3F800000u,
+    SB_OP(62u, 1u),
+};
+
+static const ULONG gPrePsCode[] = {
+    0x00000040u, 0,                                         /* ps_4_0, length */
+    SB_OP(88u, 4u) | 3u << 11, SB_OPND(0u, 0u, 0u, SB_RES, 1u), 0, 0x5555u,   /* dcl_resource_texture2d t0 */
+    SB_OP(100u, 4u) | 4u << 11, SB_MASK(3u, SB_IN), 0, 1,  /* dcl_input_ps_siv linear noperspective v0.xy */
+    SB_OP(101u, 3u), SB_MASK(15u, SB_OUT), 0,               /* dcl_output o0.xyzw */
+    SB_OP(104u, 2u), 1,                                     /* dcl_temps 1 */
+    SB_OP(27u, 5u), SB_MASK(3u, SB_TEMP), 0, SB_SWZ(0x04u, SB_IN), 0,
+    SB_OP(54u, 8u), SB_MASK(12u, SB_TEMP), 0, SB_IMM4, 0, 0, 0, 0,
+    SB_OP(45u, 7u), SB_MASK(15u, SB_TEMP), 0, SB_SWZ(SB_XYZW, SB_TEMP), 0, SB_SWZ(SB_XYZW, SB_RES), 0,
+    SB_OP(54u, 5u), SB_MASK(15u, SB_OUT), 0, SB_SWZ(SB_XYZW, SB_TEMP), 0,
+    SB_OP(62u, 1u),
+};
+
+static W64U_JOB *gPreJob[2];                                /* [0] vertex, [1] pixel (never freed) */
+
+static W64U_JOB *PreJob(ULONG Stage, const ULONG *Code, ULONG Tokens, const W64D_SIGENTRY *In,
+                        const W64D_SIGENTRY *Out)
+{
+    W64U_JOB *J = (W64U_JOB *)calloc(1, sizeof(*J) + Tokens * sizeof(ULONG));
+
+    if (J == NULL) {
+        return NULL;
+    }
+    J->Shader = 0xFFFFFFFFu;
+    J->Stage = Stage;
+    J->Tokens = Tokens;
+    J->Inputs = 1;
+    J->Outputs = 1;
+    J->In[0] = *In;
+    J->Out[0] = *Out;
+    memcpy(J->Code, Code, Tokens * sizeof(ULONG));
+    J->Code[1] = Tokens;
+    return J;
+}
+
+/* the preload's two shaders (compile thread) */
+const W64U_JOB *w64u_preload_shader(ULONG Pixel)
+{
+    static const W64D_SIGENTRY VsIn = { 6, 0, 1, 0, 1, 0 }, Pos = { 1, 0, 15, 0, 3, 0 };
+    static const W64D_SIGENTRY PsIn = { 1, 0, 15, 0, 3, 0 }, PsOut = { 0, 0, 15, 0, 3, 0 };
+
+    if (gPreJob[0] == NULL) {
+        gPreJob[0] = PreJob(1, gPreVsCode, sizeof(gPreVsCode) / 4, &VsIn, &Pos);
+    }
+    if (gPreJob[1] == NULL) {
+        gPreJob[1] = PreJob(0, gPrePsCode, sizeof(gPrePsCode) / 4, &PsIn, &PsOut);
+    }
+    return gPreJob[Pixel != 0];
+}
+
+/* the capture with the preload as its first draw (in gWs.Cap: the compile thread's), or as it is when the frame
+   clears its target first; NULL: no room for it */
+static W64U_CAPTURE gSbCap;
+
+static const W64U_CAPTURE *StepBCapture(const W64U_CAPTURE *In, ULONG *Preload)
+{
+    W64U_CAPTURE *c = &gSbCap;
+    W64C_DRAW *d;
+    W64C_SNAP *s;
+    ULONG i, Last = W64C_NONE, Rt;
+    const W64U_JOB *Vs = w64u_preload_shader(0), *Ps = w64u_preload_shader(1);
+
+    *Preload = 0;
+    for (i = 0; i < In->Draws && i < W64C_DRAWS; i++) {
+        if (In->Draw[i].Kind <= W64UMD_E_DRAW_INSTANCED && In->Draw[i].Rtvs != 0) {
+            Last = i;
+        }
+    }
+    if (Last == W64C_NONE) {
+        return In;                                          /* (no target: the build says why) */
+    }
+    Rt = In->Draw[Last].RtId;
+    for (i = 0; i < In->Draws && i < W64C_DRAWS; i++) {
+        if (In->Draw[i].Kind == W64UMD_E_CLEAR_RTV && In->Draw[i].RtId == Rt) {
+            return In;                                      /* cleared before anything drew into it */
+        }
+        if (In->Draw[i].Kind <= W64UMD_E_DRAW_INSTANCED && In->Draw[i].RtId == Rt) {
+            break;
+        }
+    }
+    if (Vs == NULL || Ps == NULL || In->NShader + 2 > W64C_SHADERS || In->Snaps + 1 > W64C_SNAPS) {
+        return NULL;
+    }
+    memcpy(c, In, sizeof(*c));
+    if (c->Draws >= W64C_DRAWS) {
+        c->Draws = W64C_DRAWS - 1;                          /* (the last one falls out: cut) */
+        c->Cut++;
+    }
+    memmove(&c->Draw[1], &c->Draw[0], c->Draws * sizeof(c->Draw[0]));
+    c->Draws++;
+    c->Shader[c->NShader] = Vs;
+    c->Shader[c->NShader + 1] = Ps;
+    s = &c->Snap[c->Snaps];
+    memset(s, 0, sizeof(*s));
+    s->Status = W64C_S_BASE;
+    s->Dim = 3;
+    s->Format = In->Draw[Last].RtFormat;
+    s->W = In->Draw[Last].RtW;
+    s->H = In->Draw[Last].RtH;
+    s->Pitch = s->W * 4;
+    d = &c->Draw[0];
+    memset(d, 0, sizeof(*d));
+    d->Kind = W64UMD_E_DRAW;
+    d->Topology = 4;                                        /* triangle list */
+    d->A = 3;
+    d->Vs = (USHORT)(c->NShader + 1);
+    d->Ps = (USHORT)(c->NShader + 2);
+    d->SampleMask = 0xFFFFFFFFu;
+    d->Ib = W64C_NONE;
+    for (i = 0; i < 16; i++) {
+        d->Vb[i].Snap = W64C_NONE;
+        d->Srv[0][i].Snap = W64C_NONE;
+        d->Srv[1][i].Snap = W64C_NONE;
+    }
+    for (i = 0; i < 14; i++) {
+        d->Cb[0][i].Snap = W64C_NONE;
+        d->Cb[1][i].Snap = W64C_NONE;
+    }
+    d->Srv[1][0].Snap = c->Snaps;
+    d->Srv[1][0].Format = s->Format;
+    d->Srv[1][0].Dim = 3;
+    d->Rtvs = 1;
+    d->RtId = Rt;
+    d->RtFormat = In->Draw[Last].RtFormat;
+    d->RtW = In->Draw[Last].RtW;
+    d->RtH = In->Draw[Last].RtH;
+    d->Vps = 1;
+    d->Vp[0].Width = (float)d->RtW;
+    d->Vp[0].Height = (float)d->RtH;
+    d->Vp[0].MaxDepth = 1.0f;
+    c->NShader += 2;
+    c->Snaps++;
+    *Preload = 1;
+    return c;
+}
+
+/* (the host test walks the job against the capture the build used) */
+const W64U_CAPTURE *w64u_stepb_capture(const W64U_CAPTURE *In, ULONG *Preload)
+{
+    return StepBCapture(In, Preload);
+}
+
 /* the build's memory, kept across builds (the compile thread's alone): made at the first build; each build zeroes
    what the one before used (all of it after one that did not end: an exception) */
 static struct {
@@ -1935,6 +2137,7 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
     ULONG Bytes = 0, i, k, Fbd[2], Tiler[2], Heap, Samples, Zsd, Tls, Stream_, Clear[2], Last = W64C_NONE, Pa;
     ULONG Fmt = 0, Drawn = 0, Seen = 0, *Wd, NPass = 2;
     int Srgb = 0, Cleared = 0;
+    ULONG Preload = 0;
 
     *Why = 0;
     gBuildNo++;
@@ -1945,6 +2148,13 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
     if (w64u_cc_ready() != 0) {
         *Why = 1;
         return 0;
+    }
+    if (Cap->StepB) {
+        Cap = StepBCapture(Cap, &Preload);
+        if (Cap == NULL) {
+            *Why = 11;
+            return 0;
+        }
     }
     if (Workspace() != 0) {
         *Why = 4;
@@ -1958,6 +2168,7 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
     memset(gWs.X, 0, gWs.Open ? A1_X_BYTES : gWs.XUsed);
     gWs.Open = 1;
     a->Cap = Cap;
+    a->Preload = Preload;
     a->D.P = gWs.D;
     a->X.P = gWs.X;
     a->S.P = NULL;                                          /* (S: positions only, SnapRecords) */
@@ -1991,7 +2202,11 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
     a->Xb = RjbBuffer(&a->B, A1_X_BYTES, W64RJ_B_EXECUTE);
     a->Sb = RjbBuffer(&a->B, A1_S_BYTES, 0);
     a->T1 = RjbBuffer(&a->B, a->W * a->H * 4, 0);
-    a->T2 = RjbBuffer(&a->B, a->W * a->H * 4, 0);
+    /* step B: one pass (no second target); the base buffer when the first draw preloads */
+    a->T2 = Cap->StepB ? a->T1 : RjbBuffer(&a->B, a->W * a->H * 4, 0);
+    if (a->Preload) {
+        a->Bb = RjbBuffer(&a->B, a->W * a->H * 4, W64RJ_B_BASE);
+    }
 
     /* phase 1: what is drawn, and the clear (a clear of the target before its first draw is the passes' clear) */
     Clear[0] = A1_CLEAR1;
@@ -2081,7 +2296,7 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
     }
     /* the stream: both passes; one where nothing stands in and the capture allows it (the surfaces are read by
        the miniport, as they are) */
-    NPass = Cap->OnePass && a->Patterns == 0 ? 1 : 2;
+    NPass = Cap->StepB || (Cap->OnePass && a->Patterns == 0 && Cleared) ? 1 : 2;
     Stream_ = Take(&a->D, 0x10000, 64);
     if (a->D.Bad || a->X.Bad || a->S.Bad) {
         *Why = 5;
@@ -2164,7 +2379,7 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
     for (i = 0; i < a->NSurf; i++) {
         /* A2: the miniport's copy of each surface, in both passes (each pass's pattern where it has none) */
         ULONG Pass;
-        for (Pass = 0; Pass < NPass; Pass++) {
+        for (Pass = 0; Pass < NPass && (Pass == 0 || a->Surf[i].Buf[1] != a->Surf[i].Buf[0]); Pass++) {
             W64RJ_RECORD *R = RjbRecord(&a->B, W64RJ_R_SURFACE, a->Surf[i].Buf[Pass], 0,
                                         a->Surf[i].Pitch * a->Surf[i].H, 0);
             if (R != NULL) {
@@ -2176,6 +2391,7 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
             }
         }
     }
+    /* (step B too: a pixel neither preloaded nor drawn stays the sentinel, and the comparison refuses the frame) */
     RjbFill(&a->B, a->T1, 0, a->W * a->H * 4, W64RJ_P_WORD, 0, 0, 0, A1_SENTINEL);
     if (NPass == 2) {
         RjbFill(&a->B, a->T2, 0, a->W * a->H * 4, W64RJ_P_WORD, 0, 0, 0, A1_SENTINEL);
@@ -2184,7 +2400,8 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
     memset(&H, 0, sizeof(H));
     H.Kind = W64RJ_KIND_A1;
     H.Flags = (a->Patterns ? W64RJ_F_PATTERN : 0) | (a->Missing ? W64RJ_F_MISSING : 0) |
-              (Drawn < Cap->Draws + Cap->Cut ? W64RJ_F_CUT : 0);
+              (Drawn < Cap->Draws + Cap->Cut ? W64RJ_F_CUT : 0) | (Cap->StepB ? W64RJ_F_STEPB : 0) |
+              (Cap->StepB && !a->Preload ? W64RJ_F_CLEARS : 0);
     H.StreamBuffer = a->Db;
     H.StreamOffset = Stream_;
     H.StreamBytes = c.N * 8;

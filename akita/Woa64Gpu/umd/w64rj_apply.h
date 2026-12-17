@@ -139,7 +139,9 @@ static __inline int w64rj_check(const void *Job, ULONG Bytes, W64RJ_VIEW *V)
     V->Info = NULL;
     V->InfoBytes = 0;
     for (i = 0; i < H->Buffers; i++) {
-        if (V->Buf[i].Bytes == 0 || V->Buf[i].Bytes > W64RJ_BUFFER_MOST || (V->Buf[i].Flags & ~W64RJ_B_EXECUTE) != 0) {
+        if (V->Buf[i].Bytes == 0 || V->Buf[i].Bytes > W64RJ_BUFFER_MOST ||
+            (V->Buf[i].Flags & ~(W64RJ_B_EXECUTE | W64RJ_B_BASE)) != 0 ||
+            V->Buf[i].Flags == (W64RJ_B_EXECUTE | W64RJ_B_BASE)) {
             return W64RJ_E_BUFFER;
         }
         All += (V->Buf[i].Bytes + 0x1FFFFFull) & ~0x1FFFFFull;      /* (each object owns whole 2 MiB steps) */

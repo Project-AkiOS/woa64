@@ -27,6 +27,7 @@ static ULONG   gPresents;
 BOOLEAN        gFullWddm;
 ULONG          gWddmCaps;
 ULONG          gUmdConfig;
+ULONG          gSchedConfig = W64_SCHED_DEFAULT;
 
 /*
  * Diagnostics block, always kept (no HVC needed): the bring-up monitor finds it in the loaded image by its magic
@@ -1182,6 +1183,8 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
         (VOID)ReadParameter(RegistryPath, L"WddmCaps", &WddmCaps);
         gWddmCaps = (WddmCaps == 1) ? 1 : 0;
         (VOID)ReadParameter(RegistryPath, L"UmdConfig", &gUmdConfig);
+        (VOID)ReadParameter(RegistryPath, L"SchedConfig", &gSchedConfig);
+        TRACE("FSCH", gSchedConfig, 0);
         TRACE("FWDM", FullWddm, ((ULONG64)gUmdConfig << 32) | WddmCaps);
         gFullWddm = TRUE;
         Status = InitializeFull(DriverObject, RegistryPath);

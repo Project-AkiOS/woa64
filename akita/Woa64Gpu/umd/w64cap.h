@@ -33,6 +33,8 @@
 #define W64C_S_UNKNOWN      3u          /* no content (no shadow, or written by something not shadowed) */
 #define W64C_S_SURFACE      4u          /* a surface of another process (opened) the miniport reads at the replay: Km,
                                            W, H and Format as the miniport described it, no Data */
+#define W64C_S_BASE         5u          /* step B: the target's earlier content (the job's W64RJ_B_BASE buffer), no
+                                           Data; only the preload draw reads it */
 
 typedef struct W64C_SNAP {
     ULONG   Id, Version;                /* the resource and its write count when the snapshot was taken */
@@ -86,6 +88,7 @@ typedef struct W64U_CAPTURE {
     ULONG   Shadows, ShadowBytes, ShadowsRefused;   /* the shadows when it was taken */
     ULONG   CaptureUs;                  /* its own time on the present path (draws, clears, the present) */
     ULONG   OnePass;                    /* the job may draw once where nothing stands in (W64UMD_CFG_REPLAY_KEEP) */
+    ULONG   StepB;                      /* W64UMD_CFG_STEPB: one pass, the target preloaded from the base buffer */
     W64C_DRAW Draw[W64C_DRAWS];
     W64C_SNAP Snap[W64C_SNAPS];
     W64UMD_BLEND   Blend[W64C_BLENDS];

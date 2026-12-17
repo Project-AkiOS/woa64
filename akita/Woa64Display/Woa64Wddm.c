@@ -17,18 +17,24 @@
  *   for its finish event before anything later on the timeline runs. A redirected blt whose command buffer carries
  *   the UMD's present header is answered with the present data and becomes a SYNC packet too (the UMD copies).
  *   Event objects live in a fixed slot table (SyncLock), never in DMA buffers: a packet names a slot and its id.
- * - Scheduling: one node, one engine. Present/BuildPagingBuffer write our own packets into the DMA buffer; Patch
- *   fills in segment addresses; SubmitCommand (DISPATCH_LEVEL) only queues; a system thread executes the packets on
- *   the CPU, then reports DMA_COMPLETED in submission order (DxgkCbSynchronizeExecution -> DxgkCbNotifyInterrupt ->
- *   DxgkCbQueueDpc; our DpcRoutine calls DxgkCbNotifyDpc).
+ * - Scheduling: one engine a node. Present/BuildPagingBuffer write our own packets into the DMA buffer; Patch
+ *   fills in segment addresses; SubmitCommand (DISPATCH_LEVEL) only queues on the submission's node; a system thread
+ *   a node executes its packets on the CPU, then reports DMA_COMPLETED in that node's submission order
+ *   (DxgkCbSynchronizeExecution -> DxgkCbNotifyInterrupt -> DxgkCbQueueDpc; our DpcRoutine calls DxgkCbNotifyDpc).
+ *   Parameters\SchedConfig W64_SCHED_NODES: several nodes, as the system's software adapter has them. The
+ *   rasterizer's UMD asks escape 1 for its node before it makes its context: dwm's devices get node 0, every other
+ *   process's devices one of the others (round robin). A SYNC that waits 100 ms for a slow app's CPU work then holds
+ *   only that app's node; dwm's packets and the paging buffers (PagingNode 0) run on, and the scheduler's
+ *   preemption requests for node 0 are answered at once. Without it: one node, as before.
  * - Display: FlipOnVSyncMmIo. SetVidPnSourceAddress (any IRQL up to DIRQL) only records the new primary; the worker
  *   copies the whole primary to the framebuffer (CopyRect/ScaleRect of Woa64Display.c) and then marks it displayed.
  *   A 60 Hz high-resolution timer, running while dxgkrnl enables CRTC_VSYNC, reports the displayed address. Blts
  *   into the displayed primary are copied to the framebuffer rectangle by rectangle.
  *
  * Nothing in this file is pageable: SubmitCommand, PreemptCommand, SetVidPnSourceAddress, the timer, the DPC and the
- * notify routine run at DISPATCH_LEVEL or above. Lock order: ExecMutex (worker, reset) before QueueLock; FakeIsrLock
- * and SyncLock are taken alone. Nothing allocates at raised IRQL. User memory (the UMD's command buffer and present
+ * notify routine run at DISPATCH_LEVEL or above. Lock order: a node's ExecMutex (worker, reset) before its QueueLock
+ * and before ScanLock (the scanout: ProcessScanout, and a blt into the displayed primary); FakeIsrLock and SyncLock
+ * are taken alone. Nothing allocates at raised IRQL. User memory (the UMD's command buffer and present
  * data) is touched only in the calling process (checked), probed, under __try.
  *
  * Trace tags (TRACE_FEW = first 4 calls of the site, TRACE_ONCE = first call):
@@ -148,6 +154,7 @@
 #include "Woa64Display.h"
 #include "../Woa64Gpu/umd/w64umd_esc.h"
 #include "../Woa64Gpu/umd/w64umd_report.h"
+#include <ntstrsafe.h>
 
 NTKERNELAPI PCHAR PsGetProcessImageFileName(_In_ PEPROCESS Process);
 NTKERNELAPI NTSTATUS PsGetProcessExitStatus(_In_ PEPROCESS Process);
@@ -492,6 +499,7 @@ typedef struct _W64_SUBMISSION {
     ULONG   Flags;
     struct _W64_CONTEXT *Ctx;       /* not NULL: no packets, the UMD's wait with event pair Index of this context */
     ULONG   Index;
+    LONGLONG Queued;                /* KeQueryPerformanceCounter at SubmitCommand (the display timers) */
 } W64_SUBMISSION;
 
 typedef struct _W64_SCANOUT {
@@ -503,6 +511,9 @@ typedef struct _W64_SCANOUT {
     ULONG       Valid;              /* Surf comes from one of our allocations */
     ULONG       Reference;          /* step A1: the captured frame's flip, copied once (W64ReplayScanout) */
     W64_SURF    Surf;
+    PVOID       Alloc;              /* the flip's allocation (W64_ALLOC; a key only) */
+    LONGLONG    PresentQpc;         /* the display timers: its Present(flip), 0 not known */
+    LONGLONG    SvaQpc;             /* its SetVidPnSourceAddress */
 } W64_SCANOUT;
 
 typedef struct _W64_COUNTERS {
@@ -528,7 +539,31 @@ typedef struct _W64_COUNTERS {
 
 #define W64_NCOUNTERS 18
 
-#define W64_BANDS           4       /* threads of the full scanout copy, the worker among them */
+#define W64_BANDS_MAX       8       /* threads of the full scanout copy, the scanout's own among them */
+#define W64_NODES_MAX       6       /* nodes with W64_SCHED_NODES (W64_SCHED_NODES_OF: 2..6) */
+#define W64_BLOCKS_MAX      2048u   /* 4-row blocks of the desktop whose content hash is kept (W64_SCHED_SKIP_SAME) */
+
+/* one node: its queue and the worker that executes it */
+typedef struct _W64_NODE {
+    struct _W64_FULL   *F;
+    ULONG               Ordinal;
+    /* submissions: a ring under QueueLock */
+    KSPIN_LOCK          QueueLock;
+    W64_SUBMISSION      Ring[W64_RING];
+    ULONG               Head;
+    ULONG               Count;
+    BOOLEAN             PreemptPending;
+    DXGKARG_PREEMPTCOMMAND Preempt;
+    LONGLONG            PreemptQpc;     /* the display timers: when it was asked */
+    volatile LONG       LastSubmitted;
+    volatile LONG       LastCompleted;
+    FAST_MUTEX          ExecMutex;      /* held while one submission executes and completes */
+    KEVENT              WorkEvent;
+    PKTHREAD            Worker;
+    volatile LONG       AbortWait;      /* reset/stop: give up the SYNC wait in progress */
+    PEPROCESS           Stalled;        /* under ExecMutex, compared only: the process whose last wait timed out */
+    PUCHAR              Scratch;        /* this worker's copy of a submission's packets */
+} W64_NODE;
 
 struct _W64_FULL {
     PWOA64_DISPLAY      Dev;
@@ -545,20 +580,12 @@ struct _W64_FULL {
     BOOLEAN             ApProbed;
     ULONG               ApPages;
 
-    /* submissions: a ring under QueueLock */
-    KSPIN_LOCK          QueueLock;
-    W64_SUBMISSION      Ring[W64_RING];
-    ULONG               Head;
-    ULONG               Count;
-    BOOLEAN             PreemptPending;
-    DXGKARG_PREEMPTCOMMAND Preempt;
-    volatile LONG       LastSubmitted;
-    volatile LONG       LastCompleted;
+    /* the nodes (Nodes of them: 1, or W64_SCHED_NODES_OF with W64_SCHED_NODES), each with its queue and worker */
+    W64_NODE            Node[W64_NODES_MAX];
+    ULONG               Nodes;
+    volatile LONG       NextNode;       /* escape 1: the next non-dwm process's node (round robin) */
+    ULONG               Sched;          /* gSchedConfig as this adapter uses it */
 
-    /* worker */
-    FAST_MUTEX          ExecMutex;      /* held while one submission executes and completes */
-    KEVENT              WorkEvent;
-    PKTHREAD            Worker;
     /* helpers of the full scanout copy: each copies one band of the picture (ScanoutBands) */
     struct _W64_BAND {
         struct _W64_FULL *F;
@@ -567,15 +594,27 @@ struct _W64_FULL {
         const UCHAR     *Va;
         LONG            Pitch;
         RECT            R;
-    }                   Band[W64_BANDS - 1];
+        BOOLEAN         Skip;           /* compare each block's hash with the panel's */
+        ULONG           Calls, Redrawn; /* out: framebuffer copies made (PanelSeq steps), 4-row blocks redrawn */
+    }                   Band[W64_BANDS_MAX - 1];
+    ULONG               Bands;          /* threads of the copy, this one among them */
     volatile LONG       StopBands;
     volatile LONG       StopWorker;
-    KDPC                WakeDpc;        /* SetVidPnSourceAddress may run at DIRQL: wake the worker from a DPC */
+    KDPC                WakeDpc;        /* SetVidPnSourceAddress may run at DIRQL: wake the scanout from a DPC */
 
-    /* scanout: Pending is written by SetVidPnSourceAddress under the ScanSeq sequence count, read by the worker */
+    /* the scanout: on its own thread (W64_SCHED_SCAN_THREAD) or on the node workers', always under ScanLock */
+    FAST_MUTEX          ScanLock;
+    KEVENT              ScanEvent;
+    PKTHREAD            ScanThread;
+    /* W64_SCHED_SKIP_SAME: each 4-row block's content hash as the panel shows it; valid while PanelSeq is HashSeq */
+    ULONG64            *BlockHash;
+    LONG                HashSeq;
+    BOOLEAN             HashValid;
+
+    /* scanout: Pending is written by SetVidPnSourceAddress under the ScanSeq sequence count, read by the scanout */
     volatile LONG       ScanSeq;
     W64_SCANOUT         Pending;
-    W64_SCANOUT         Cur;            /* worker only: what the framebuffer shows */
+    W64_SCANOUT         Cur;            /* the scanout only (ScanLock): what the framebuffer shows */
     volatile LONGLONG   Displayed;      /* segment address the vsync reports */
     volatile LONG       Repaint;
 
@@ -586,15 +625,12 @@ struct _W64_FULL {
     /* interrupt emulation when DxgkCbSynchronizeExecution cannot run our routine */
     KSPIN_LOCK          FakeIsrLock;
 
-    PUCHAR              Scratch;        /* worker only: a submission's packets, copied out of the DMA buffer */
     W64_SURF            Committed;      /* the primary of the last CommitVidPn */
 
     /* UMD synchronisation: slots under SyncLock */
     KSPIN_LOCK          SyncLock;
     W64_SYNC            Sync[W64_SYNC_SLOTS];
     ULONG               SyncNextId;
-    volatile LONG       AbortWait;      /* reset/stop: give up the SYNC wait in progress */
-    PEPROCESS           Stalled;        /* under ExecMutex, compared only: the process whose last wait timed out */
 
     W64_COUNTERS        Cnt;
     LONG                Dumped[W64_NCOUNTERS];
@@ -1693,9 +1729,231 @@ static VOID UnmapSeg(W64_MAP *M)
 }
 
 /* ---------------------------------------------------------------------------------------------------------------- */
+/* display timers (always on): where a frame's time goes, to C:\Data\Woa64Perf.txt every W64_DUMP_PERIOD            */
+/*
+ * Updated by the worker (SYNC waits, queue delays, flips, scanouts) and by dxgkrnl's Present (dwm's present
+ * interval), under gPerfLock; SetVidPnSourceAddress (up to DIRQL) only stores times in Pending, and the vsync timer
+ * only stamps the first report of a new picture (gPerfShown -> gPerfVsync). Each range is kept for the last period
+ * and for the boot; a histogram in milliseconds: < 8, < 16, < 33, < 50, < 100, >= 100.
+ */
+#define PERF_HIST       6
+#define PERF_SYNC_DWM   0
+#define PERF_SYNC_OTHER 1
+#define PERF_QUEUE_DWM  2
+#define PERF_QUEUE_OTHER 3
+#define PERF_PRESENT_SVA 4
+#define PERF_SVA_SHOWN  5
+#define PERF_SCANOUT    6
+#define PERF_SHOWN_VSYNC 7
+#define PERF_PANEL      8
+#define PERF_DWM_PRESENT 9
+#define PERF_BUSY       10              /* each submission's execution */
+#define PERF_PREEMPT    11              /* PreemptCommand -> DMA_PREEMPTED (a packet holding the node meanwhile) */
+#define PERF_SVA_SCAN   12              /* SetVidPnSourceAddress -> the scanout starts its copy */
+#define PERF_BLOCKS     13              /* 4-row blocks redrawn by one whole scanout (a count, not us) */
+#define PERF_BUSY_DWM   14              /* each submission's execution on dwm's node (W64_SCHED_NODES) */
+#define PERF_RANGES     15
+#define PERF_FLIPS      8               /* allocations whose last Present(flip) time is kept */
+
+typedef struct _W64_PERF_RANGE {
+    ULONG   N, Min, Max;
+    ULONG64 Sum;
+    ULONG   Hist[PERF_HIST];
+} W64_PERF_RANGE;
+
+static KSPIN_LOCK       gPerfLock;
+static W64_PERF_RANGE   gPerf[2][PERF_RANGES];     /* [0] this period, [1] the boot */
+static LONGLONG         gPerfFreq;
+static LONGLONG         gPerfPeriodQpc, gPerfBootQpc, gPerfLastPanel, gPerfLastDwm;
+static struct { PVOID Alloc; LONGLONG Qpc; } gPerfFlip[PERF_FLIPS];
+static ULONG            gPerfFlipNext;
+static volatile LONGLONG gPerfShown, gPerfVsync;   /* scanout done (worker) -> first vsync after it (timer) */
+static ULONG            gPerfFiles;
+static ULONG            gPerfNodes, gPerfBands;        /* (the file's header) */
+static const CHAR *const gPerfName[PERF_RANGES] = {
+    "SYNC wait, dwm (warp still drawing when the timeline got there)",
+    "SYNC wait, other processes",
+    "queue: SubmitCommand -> execution, dwm",
+    "queue: SubmitCommand -> execution, other processes",
+    "flip: Present -> SetVidPnSourceAddress",
+    "flip: SetVidPnSourceAddress -> copied to the panel",
+    "scanout copy (and scaling)",
+    "flip: copied -> the vsync that reports it",
+    "panel: interval between new pictures",
+    "dwm: interval between its flips",
+    "worker: one submission executed",
+    "preemption: PreemptCommand -> reported (the packet running then)",
+    "flip: SetVidPnSourceAddress -> scanout copy starts",
+    "scanout: 4-row blocks redrawn (a count, histogram meaningless)",
+    "worker of node 0 (dwm's): one submission executed",
+};
+
+static LONGLONG PerfNow(VOID)
+{
+    LARGE_INTEGER F, T = KeQueryPerformanceCounter(&F);
+
+    if (gPerfFreq == 0) {
+        gPerfFreq = F.QuadPart;
+    }
+    return T.QuadPart;
+}
+
+static ULONG PerfUs(LONGLONG From, LONGLONG To)
+{
+    ULONG64 D;
+
+    if (From == 0 || To <= From || gPerfFreq == 0) {
+        return 0;
+    }
+    D = (ULONG64)(To - From) * 1000000ull / (ULONG64)gPerfFreq;
+    return D > 0xFFFFFFFFull ? 0xFFFFFFFFu : (ULONG)D;
+}
+
+static VOID PerfAdd(ULONG Which, ULONG Us)
+{
+    static const ULONG Edge[PERF_HIST - 1] = { 8000, 16000, 33000, 50000, 100000 };
+    KIRQL Old;
+    ULONG k, b;
+
+    for (b = 0; b < PERF_HIST - 1 && Us >= Edge[b]; b++) {
+    }
+    KeAcquireSpinLock(&gPerfLock, &Old);
+    for (k = 0; k < 2; k++) {
+        W64_PERF_RANGE *R = &gPerf[k][Which];
+        if (R->N == 0 || Us < R->Min) {
+            R->Min = Us;
+        }
+        if (Us > R->Max) {
+            R->Max = Us;
+        }
+        R->N++;
+        R->Sum += Us;
+        R->Hist[b]++;
+    }
+    KeReleaseSpinLock(&gPerfLock, Old);
+}
+
+static BOOLEAN PerfIsDwm(PEPROCESS Process)
+{
+    const CHAR *Name = Process != NULL ? PsGetProcessImageFileName(Process) : NULL;
+
+    return Name != NULL && Name[0] == 'd' && Name[1] == 'w' && Name[2] == 'm' && Name[3] == '.';
+}
+
+/* Present(flip) (PASSIVE_LEVEL, the presenting thread) */
+static VOID PerfPresent(PVOID Alloc)
+{
+    LONGLONG Now = PerfNow();
+    KIRQL Old;
+    ULONG i;
+
+    KeAcquireSpinLock(&gPerfLock, &Old);
+    for (i = 0; i < PERF_FLIPS && gPerfFlip[i].Alloc != Alloc; i++) {
+    }
+    if (i == PERF_FLIPS) {
+        i = gPerfFlipNext++ % PERF_FLIPS;
+        gPerfFlip[i].Alloc = Alloc;
+    }
+    gPerfFlip[i].Qpc = Now;
+    KeReleaseSpinLock(&gPerfLock, Old);
+    if (PerfIsDwm(PsGetCurrentProcess())) {
+        if (gPerfLastDwm != 0) {
+            PerfAdd(PERF_DWM_PRESENT, PerfUs(gPerfLastDwm, Now));
+        }
+        gPerfLastDwm = Now;
+    }
+}
+
+/* SetVidPnSourceAddress (up to DIRQL): the allocation's last Present(flip) time, read without the lock (a torn
+   value only spoils one sample) */
+static LONGLONG PerfPresentOf(PVOID Alloc)
+{
+    ULONG i;
+
+    for (i = 0; i < PERF_FLIPS; i++) {
+        if (gPerfFlip[i].Alloc == Alloc && Alloc != NULL) {
+            return gPerfFlip[i].Qpc;
+        }
+    }
+    return 0;
+}
+
+static VOID PerfSay(CHAR *T, SIZE_T Size, SIZE_T *At, const CHAR *Format, ...)
+{
+    va_list Args;
+    SIZE_T Left;
+
+    if (*At >= Size) {
+        return;
+    }
+    va_start(Args, Format);
+    if (NT_SUCCESS(RtlStringCbVPrintfA(T + *At, Size - *At, Format, Args)) &&
+        NT_SUCCESS(RtlStringCbLengthA(T + *At, Size - *At, &Left))) {
+        *At += Left;
+    }
+    va_end(Args);
+}
+
+/* the worker, every W64_DUMP_PERIOD: the file, then a new period */
+static VOID PerfWrite(VOID)
+{
+    static const WCHAR Path[] = L"\\??\\C:\\Data\\Woa64Perf.txt";
+    W64_PERF_RANGE Copy[2][PERF_RANGES];
+    LONGLONG Now = PerfNow(), Period = gPerfPeriodQpc;
+    UNICODE_STRING U;
+    OBJECT_ATTRIBUTES Oa;
+    IO_STATUS_BLOCK Io;
+    HANDLE h;
+    KIRQL Old;
+    CHAR *T;
+    SIZE_T At = 0, Size = 0x4000;
+    ULONG k, i, b;
+
+    if (gPerfBootQpc == 0) {
+        gPerfBootQpc = gPerfPeriodQpc = Now;
+        return;
+    }
+    KeAcquireSpinLock(&gPerfLock, &Old);
+    RtlCopyMemory(Copy, gPerf, sizeof(Copy));
+    RtlZeroMemory(gPerf[0], sizeof(gPerf[0]));
+    gPerfPeriodQpc = Now;
+    KeReleaseSpinLock(&gPerfLock, Old);
+    T = (CHAR *)ExAllocatePoolWithTag(PagedPool, Size, WOA64_TAG);
+    if (T == NULL) {
+        return;
+    }
+    PerfSay(T, Size, &At, "Woa64Perf: display timers (us; histograms in ms: <8 <16 <33 <50 <100 >=100), file %u, "
+            "period %u ms, boot %u s\r\n", ++gPerfFiles, PerfUs(Period, Now) / 1000, PerfUs(gPerfBootQpc, Now) / 1000000);
+    PerfSay(T, Size, &At, "SchedConfig %x: nodes %u, scanout on %s, skip unchanged blocks %s, %u copy threads at "
+            "priority %u\r\n", gSchedConfig, gPerfNodes, (gSchedConfig & W64_SCHED_SCAN_THREAD) ? "its own thread" :
+            "the workers", (gSchedConfig & W64_SCHED_SKIP_SAME) ? "on" : "off", gPerfBands,
+            (gSchedConfig & W64_SCHED_BAND_PRIO) ? LOW_REALTIME_PRIORITY : 8);
+    for (k = 0; k < 2; k++) {
+        PerfSay(T, Size, &At, k == 0 ? "the last period:\r\n" : "the boot:\r\n");
+        for (i = 0; i < PERF_RANGES; i++) {
+            const W64_PERF_RANGE *R = &Copy[k][i];
+            PerfSay(T, Size, &At, "  %-66s n %7u min %8u avg %8u max %8u  |", gPerfName[i], R->N, R->Min,
+                    R->N != 0 ? (ULONG)(R->Sum / R->N) : 0, R->Max);
+            for (b = 0; b < PERF_HIST; b++) {
+                PerfSay(T, Size, &At, " %u", R->Hist[b]);
+            }
+            PerfSay(T, Size, &At, "\r\n");
+        }
+    }
+    RtlInitUnicodeString(&U, Path);
+    InitializeObjectAttributes(&Oa, &U, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (NT_SUCCESS(ZwCreateFile(&h, GENERIC_WRITE | SYNCHRONIZE, &Oa, &Io, NULL, FILE_ATTRIBUTE_NORMAL, 0,
+                                FILE_OVERWRITE_IF, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0))) {
+        (VOID)ZwWriteFile(h, NULL, NULL, NULL, &Io, T, (ULONG)At, NULL, NULL);
+        ZwClose(h);
+    }
+    ExFreePoolWithTag(T, WOA64_TAG);
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
 /* scanout                                                                                                          */
 
-/* copy rectangles of the displayed primary (Va, desktop coordinates) to the framebuffer; worker only */
+/* copy rectangles of the displayed primary (Va, desktop coordinates) to the framebuffer; ScanLock held */
 static VOID ScanoutRects(W64_FULL *F, const UCHAR *Va, const W64_SURF *S, const RECT *R, ULONG N)
 {
     PWOA64_DISPLAY Dev = F->Dev;
@@ -1753,39 +2011,119 @@ static VOID ProbeAperture(W64_FULL *F, LONGLONG Addr)
     F->ApProbed = TRUE;
 }
 
+/* a 4-row block's content (Width pixels a row): two CRC-32C lanes over alternate words, 64 bits */
+static ULONG64 BlockHash(const UCHAR *Va, LONG Pitch, ULONG Width)
+{
+    ULONG a = 0xFFFFFFFFu, b = 0x12345678u, y, i, Words = Width / 2;
+
+    for (y = 0; y < 4; y++) {
+        const ULONG64 *Q = (const ULONG64 *)(Va + (SSIZE_T)y * Pitch);
+        for (i = 0; i + 1 < Words; i += 2) {
+            a = __crc32cd(a, Q[i]);
+            b = __crc32cd(b, Q[i + 1]);
+        }
+        if (i < Words) {
+            a = __crc32cd(a, Q[i]);
+        }
+        if (Width & 1) {
+            b = __crc32cw(b, ((const ULONG *)Q)[Width - 1]);
+        }
+    }
+    return ((ULONG64)a << 32) | b;
+}
+
+/*
+ * One band of the desktop (whole 4-row blocks) to the framebuffer. Skip: each block whose hash is the one the panel
+ * already shows (W64_SCHED_SKIP_SAME) is left as it is; runs of changed blocks are copied as one rectangle. The
+ * hashes of what was copied are kept either way (each band its own blocks).
+ */
+static VOID BandCopy(W64_FULL *F, const UCHAR *Va, LONG Pitch, const RECT *R, BOOLEAN Skip, ULONG *Calls,
+                     ULONG *Redrawn)
+{
+    PWOA64_DISPLAY Dev = F->Dev;
+    LONG y, Run = -1;
+    RECT C = *R;
+
+    *Calls = 0;
+    *Redrawn = 0;
+    if (F->BlockHash == NULL || (R->top & 3) != 0 || Dev->DeskWidth == 0 || Dev->DeskHeight / 4 > W64_BLOCKS_MAX) {
+        Woa64FbCopyRect(Dev, Va, Pitch, R);
+        *Calls = 1;
+        *Redrawn = (ULONG)(R->bottom - R->top + 3) / 4;
+        return;
+    }
+    for (y = R->top; y < R->bottom; y += 4) {
+        ULONG Blk = (ULONG)y / 4;
+        BOOLEAN Same = FALSE;
+
+        if (y + 4 <= (LONG)Dev->DeskHeight) {
+            ULONG64 H = BlockHash(Va + (SSIZE_T)y * Pitch, Pitch, Dev->DeskWidth);
+            Same = Skip && F->BlockHash[Blk] == H;
+            F->BlockHash[Blk] = H;
+        }
+        if (Same) {
+            if (Run >= 0) {
+                C.top = Run;
+                C.bottom = y;
+                Woa64FbCopyRect(Dev, Va, Pitch, &C);
+                (*Calls)++;
+                Run = -1;
+            }
+        } else {
+            (*Redrawn)++;
+            if (Run < 0) {
+                Run = y;
+            }
+        }
+    }
+    if (Run >= 0) {
+        C.top = Run;
+        C.bottom = R->bottom;
+        Woa64FbCopyRect(Dev, Va, Pitch, &C);
+        (*Calls)++;
+    }
+}
+
 /* the whole current primary to the framebuffer */
 static VOID W64BandThread(PVOID Context)
 {
     struct _W64_BAND *B = (struct _W64_BAND *)Context;
 
+    if (B->F->Sched & W64_SCHED_BAND_PRIO) {
+        (VOID)KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+    }
     for (;;) {
         (VOID)KeWaitForSingleObject(&B->Go, Executive, KernelMode, FALSE, NULL);
         if (B->F->StopBands) {
             break;
         }
-        Woa64FbCopyRect(B->F->Dev, B->Va, B->Pitch, &B->R);
+        BandCopy(B->F, B->Va, B->Pitch, &B->R, B->Skip, &B->Calls, &B->Redrawn);
         KeSetEvent(&B->Done, 0, FALSE);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
-/* The whole desktop to the panel in W64_BANDS bands of whole 4-row blocks (the reduction works in such blocks), the
+/* The whole desktop to the panel in F->Bands bands of whole 4-row blocks (the reduction works in such blocks), the
  * last by this thread: (r130) one thread took 40 to 70 ms for it. */
 static VOID ScanoutBands(W64_FULL *F, const UCHAR *Va, const W64_SURF *S)
 {
     PWOA64_DISPLAY Dev = F->Dev;
-    LONG Height = (LONG)Dev->DeskHeight, Step = ((Height / W64_BANDS) + 3) & ~3, Top = 0;
-    BOOLEAN Sent[W64_BANDS - 1];
+    LONG Height = (LONG)Dev->DeskHeight, Step = ((Height / (LONG)F->Bands) + 3) & ~3, Top = 0, Seq0;
+    BOOLEAN Sent[W64_BANDS_MAX - 1], Skip;
+    ULONG i, Calls, Redrawn, AllCalls = 0, AllRedrawn = 0;
     RECT R;
-    ULONG i;
 
     ScanoutRects(F, Va, S, NULL, 0);            /* (its checks, and the bands above and below cleared once) */
     if (!Dev->Visible || Dev->Fb == NULL || !SurfCoversDesk(Dev, S)) {
+        F->HashValid = FALSE;
         return;
     }
+    /* the hashes say what the panel shows only if nothing else wrote it since the last whole scanout */
+    Seq0 = Dev->PanelSeq;
+    Skip = (F->Sched & W64_SCHED_SKIP_SAME) && F->HashValid && Seq0 == F->HashSeq;
     R.left = 0;
     R.right = (LONG)Dev->DeskWidth;
-    for (i = 0; i < W64_BANDS - 1; i++) {
+    for (i = 0; i + 1 < F->Bands; i++) {
         struct _W64_BAND *B = &F->Band[i];
 
         Sent[i] = FALSE;
@@ -1797,19 +2135,28 @@ static VOID ScanoutBands(W64_FULL *F, const UCHAR *Va, const W64_SURF *S)
         B->R = R;
         B->R.top = Top;
         B->R.bottom = Top + Step;
+        B->Skip = Skip;
         Top += Step;
         Sent[i] = TRUE;
         KeSetEvent(&B->Go, 0, FALSE);
     }
     R.top = Top;
     R.bottom = Height;
-    Woa64FbCopyRect(Dev, Va, (LONG)S->Pitch, &R);
-    for (i = 0; i < W64_BANDS - 1; i++) {
+    BandCopy(F, Va, (LONG)S->Pitch, &R, Skip, &AllCalls, &AllRedrawn);
+    for (i = 0; i + 1 < F->Bands; i++) {
         if (Sent[i]) {
             (VOID)KeWaitForSingleObject(&F->Band[i].Done, Executive, KernelMode, FALSE, NULL);
+            Calls = F->Band[i].Calls;
+            Redrawn = F->Band[i].Redrawn;
+            AllCalls += Calls;
+            AllRedrawn += Redrawn;
         }
     }
     KeMemoryBarrier();
+    /* (each copy steps PanelSeq once: any other step means another writer, and the next scanout redraws all) */
+    F->HashSeq = Dev->PanelSeq;
+    F->HashValid = F->BlockHash != NULL && F->HashSeq == Seq0 + (LONG)AllCalls;
+    PerfAdd(PERF_BLOCKS, AllRedrawn);
 }
 
 static VOID ScanoutFull(W64_FULL *F)
@@ -1852,8 +2199,17 @@ static VOID ScanoutFull(W64_FULL *F)
         return;
     }
     ScanoutBands(F, Va, &F->Cur.Surf);
+    /* step B: what this flip buffer holds now is the base of the next frame dwm draws into it */
+    W64ReplayBase(F->Cur.Alloc, Va, F->Cur.Surf.Width, F->Cur.Surf.Height, F->Cur.Surf.Pitch, F->Cur.Surf.Bpp);
     UnmapSeg(&M);
     InterlockedExchange(&gShowLastWhole, F->Dev->PanelSeq);   /* (cut 1: the panel is this flip's picture) */
+    {
+        LONGLONG Done = PerfNow();
+        PerfAdd(PERF_SCANOUT, PerfUs(T0.QuadPart, Done));
+        if (F->Dev->Visible) {
+            InterlockedExchange64((volatile LONG64 *)&gPerfShown, Done);
+        }
+    }
     if (Reference) {
         W64ReplayOnPanel(F->Dev->PanelSeq);         /* cut 1: what the panel had once the frame's flip was on it */
     }
@@ -1869,6 +2225,8 @@ static VOID ScanoutFull(W64_FULL *F)
  * flip, blt or repaint copies the primary again, as always. The CRC of the panel's lines as written is worked out
  * from the target; read back from the framebuffer, it must be the same.
  */
+static VOID ScanWake(W64_FULL *F);
+
 #define SHOW_IDLE       0
 #define SHOW_POSTED     1
 #define SHOW_BUSY       2
@@ -1983,7 +2341,7 @@ VOID W64Show(const UCHAR *Va, ULONG Width, ULONG Height, ULONG Pitch, LONG Panel
     KeClearEvent(&gShow.Done);
     KeMemoryBarrier();
     InterlockedExchange(&gShow.State, SHOW_POSTED);
-    KeSetEvent(&F->WorkEvent, 0, FALSE);
+    ScanWake(F);
     T.QuadPart = -10000ll * 1000;
     if (KeWaitForSingleObject(&gShow.Done, Executive, KernelMode, FALSE, &T) != STATUS_SUCCESS) {
         if (InterlockedCompareExchange(&gShow.State, SHOW_IDLE, SHOW_POSTED) == SHOW_POSTED) {
@@ -1997,8 +2355,27 @@ VOID W64Show(const UCHAR *Va, ULONG Width, ULONG Height, ULONG Pitch, LONG Panel
     InterlockedExchange(&gShow.State, SHOW_IDLE);
 }
 
-/* a new primary from SetVidPnSourceAddress, or a repaint request: copy it, then let the vsync report it */
-static VOID ProcessScanout(W64_FULL *F)
+/* a new primary from SetVidPnSourceAddress, or a repaint request: copy it, then let the vsync report it. Under
+   ScanLock; Try: a worker between packets (another thread doing it is as good) */
+static VOID ProcessScanoutLocked(W64_FULL *F);
+
+static VOID ProcessScanout(W64_FULL *F, BOOLEAN Try)
+{
+    if (Try) {
+        if (!ExTryToAcquireFastMutex(&F->ScanLock)) {
+            return;
+        }
+    } else {
+        ExAcquireFastMutex(&F->ScanLock);
+    }
+    ProcessScanoutLocked(F);
+    ExReleaseFastMutex(&F->ScanLock);
+}
+
+/* (the workers' calls: only when the scanout has no thread of its own) */
+#define WORKER_SCANOUT(F) do { if (!((F)->Sched & W64_SCHED_SCAN_THREAD)) ProcessScanout((F), TRUE); } while (0)
+
+static VOID ProcessScanoutLocked(W64_FULL *F)
 {
     W64_SCANOUT P;
     LONG Seq;
@@ -2019,8 +2396,19 @@ static VOID ProcessScanout(W64_FULL *F)
     if (P.Gen != F->Cur.Gen) {
         F->Cur = P;
         if (F->Cur.Seg != 0) {
+            LONGLONG Now = PerfNow();
+            PerfAdd(PERF_SVA_SCAN, PerfUs(P.SvaQpc, Now));
             ScanoutFull(F);
             TRACE_FEW("WFLP", ((ULONG64)F->Cur.Seg << 32) | F->Cur.Gen, F->Cur.Addr);
+            Now = PerfNow();
+            if (P.PresentQpc != 0) {
+                PerfAdd(PERF_PRESENT_SVA, PerfUs(P.PresentQpc, P.SvaQpc));
+            }
+            PerfAdd(PERF_SVA_SHOWN, PerfUs(P.SvaQpc, Now));
+            if (gPerfLastPanel != 0) {
+                PerfAdd(PERF_PANEL, PerfUs(gPerfLastPanel, Now));
+            }
+            gPerfLastPanel = Now;
         }
         InterlockedExchange64((volatile LONG64 *)&F->Displayed, F->Cur.Report);
         InterlockedExchange(&F->Repaint, 0);
@@ -2028,6 +2416,13 @@ static VOID ProcessScanout(W64_FULL *F)
         ScanoutFull(F);
     }
     ShowTake(F);                    /* cut 1: after any flip or repaint (which make it late) */
+    {
+        LONGLONG Shown = gPerfShown, Vs = gPerfVsync;
+        if (Shown != 0 && Vs != 0 && Vs >= Shown &&
+            InterlockedCompareExchange64((volatile LONG64 *)&gPerfShown, 0, Shown) == Shown) {
+            PerfAdd(PERF_SHOWN_VSYNC, PerfUs(Shown, Vs));
+        }
+    }
 }
 
 /* ---------------------------------------------------------------------------------------------------------------- */
@@ -2069,7 +2464,11 @@ static VOID ExecPresent(W64_FULL *F, const W64_PKT_PRESENT *P)
                        (LONGLONG)P->DstRect.right - P->DstRect.left);
         }
     }
+    ExAcquireFastMutex(&F->ScanLock);           /* (Cur, and the framebuffer, are the scanout's) */
     Scanout = (F->Cur.Valid && P->DstSeg == F->Cur.Seg && P->DstAddr == F->Cur.Addr);
+    if (!Scanout) {
+        ExReleaseFastMutex(&F->ScanLock);
+    }
 
     if (P->NumRects == 0) {
         One = P->DstRect;
@@ -2123,6 +2522,9 @@ static VOID ExecPresent(W64_FULL *F, const W64_PKT_PRESENT *P)
             Done.bottom = (LONG)B;
             ScanoutRects(F, Dst, &P->Dst, &Done, 1);
         }
+    }
+    if (Scanout) {
+        ExReleaseFastMutex(&F->ScanLock);
     }
     if (Blt) {
         TRACE_ONCE("WBLT", ((ULONG64)P->DstSeg << 32) | n, P->DstAddr);
@@ -2221,7 +2623,7 @@ static VOID ExecPaging(W64_FULL *F, const W64_PKT_PAGING *P)
  * the wait is sliced so that flips keep reaching the panel and a reset or stop is noticed, and it is bounded so that
  * a frozen or dying process cannot stall the adapter into a TDR.
  */
-static VOID ExecSync(W64_FULL *F, const W64_PKT_SYNC *P)
+static VOID ExecSync(W64_FULL *F, W64_NODE *N, const W64_PKT_SYNC *P)
 {
     W64_SYNC S;
     LARGE_INTEGER Slice;
@@ -2231,27 +2633,29 @@ static VOID ExecSync(W64_FULL *F, const W64_PKT_SYNC *P)
         TRACE_FEW("WSYS", P->Slot, P->Id);
         return;
     }
+    LONGLONG W0 = PerfNow();
+
     if (S.Start != NULL) {
         (VOID)KeSetEvent(S.Start, 0, FALSE);
     }
-    Limit = (S.Process == F->Stalled) ? W64_SYNC_STALLED_MS : W64_SYNC_LIMIT_MS;
+    Limit = (S.Process == N->Stalled) ? W64_SYNC_STALLED_MS : W64_SYNC_LIMIT_MS;
     Slice.QuadPart = -(LONGLONG)W64_SYNC_SLICE_MS * 10000;
     while (S.Finish != NULL) {
         if (KeWaitForSingleObject(S.Finish, Executive, KernelMode, FALSE, &Slice) == STATUS_SUCCESS) {
-            if (F->Stalled == S.Process) {
-                F->Stalled = NULL;
+            if (N->Stalled == S.Process) {
+                N->Stalled = NULL;
             }
             break;
         }
         Waited += W64_SYNC_SLICE_MS;
-        ProcessScanout(F);
-        if (F->AbortWait || F->StopWorker) {
+        WORKER_SCANOUT(F);
+        if (N->AbortWait || F->StopWorker) {
             Outcome = 3;
         } else if (PsGetProcessExitStatus(S.Process) != STATUS_PENDING) {
             Outcome = 2;
         } else if (Waited >= Limit) {
             Outcome = 1;
-            F->Stalled = S.Process;
+            N->Stalled = S.Process;
         }
         if (Outcome != 0) {
             InterlockedIncrement(&F->Cnt.SyncTimeout);
@@ -2259,19 +2663,21 @@ static VOID ExecSync(W64_FULL *F, const W64_PKT_SYNC *P)
         }
     }
     InterlockedIncrement(&F->Cnt.Sync);
+    PerfAdd(PerfIsDwm(S.Process) ? PERF_SYNC_DWM : PERF_SYNC_OTHER, PerfUs(W0, PerfNow()));
     TRACE_FEW("WSYN", ((ULONG64)P->Slot << 32) | P->Id, ((ULONG64)Waited << 32) | Outcome);
     SyncRelease(&S, FALSE);
 }
 
 /* the UMD's wait of the WDDMv2 protocol: as ExecSync, with a pair the context registered. ExecMutex is held, which
    is what DestroyContext waits for before it lets the pairs go */
-static VOID ExecCtxSync(W64_FULL *F, const W64_SUBMISSION *Sub)
+static VOID ExecCtxSync(W64_FULL *F, W64_NODE *N, const W64_SUBMISSION *Sub)
 {
     W64_CONTEXT *C = Sub->Ctx;
     PKEVENT Start, Finish;
     PEPROCESS Process;
     LARGE_INTEGER Slice;
     ULONG Waited = 0, Limit, Outcome = 0;
+    LONGLONG W0;
 
     if (C->Magic != W64_MAGIC_CONTEXT || Sub->Index >= (ULONG)C->Pairs || C->Device == NULL) {
         TRACE_FEW("WSYS", Sub->Index, C->Pairs);
@@ -2280,25 +2686,26 @@ static VOID ExecCtxSync(W64_FULL *F, const W64_SUBMISSION *Sub)
     Start = C->Start[Sub->Index];
     Finish = C->Finish[Sub->Index];
     Process = C->Device->Process;
+    W0 = PerfNow();
     (VOID)KeSetEvent(Start, 0, FALSE);
-    Limit = (Process == F->Stalled) ? W64_SYNC_STALLED_MS : W64_SYNC_LIMIT_MS;
+    Limit = (Process == N->Stalled) ? W64_SYNC_STALLED_MS : W64_SYNC_LIMIT_MS;
     Slice.QuadPart = -(LONGLONG)W64_SYNC_SLICE_MS * 10000;
     for (;;) {
         if (KeWaitForSingleObject(Finish, Executive, KernelMode, FALSE, &Slice) == STATUS_SUCCESS) {
-            if (F->Stalled == Process) {
-                F->Stalled = NULL;
+            if (N->Stalled == Process) {
+                N->Stalled = NULL;
             }
             break;
         }
         Waited += W64_SYNC_SLICE_MS;
-        ProcessScanout(F);
-        if (F->AbortWait || F->StopWorker) {
+        WORKER_SCANOUT(F);
+        if (N->AbortWait || F->StopWorker) {
             Outcome = 3;
         } else if (PsGetProcessExitStatus(Process) != STATUS_PENDING) {
             Outcome = 2;
         } else if (Waited >= Limit) {
             Outcome = 1;
-            F->Stalled = Process;
+            N->Stalled = Process;
         }
         if (Outcome != 0) {
             InterlockedIncrement(&F->Cnt.SyncTimeout);
@@ -2306,15 +2713,16 @@ static VOID ExecCtxSync(W64_FULL *F, const W64_SUBMISSION *Sub)
         }
     }
     InterlockedIncrement(&F->Cnt.Sync);
+    PerfAdd(PerfIsDwm(Process) ? PERF_SYNC_DWM : PERF_SYNC_OTHER, PerfUs(W0, PerfNow()));
     TRACE_FEW("WSY2", ((ULONG64)Sub->Index << 32) | Sub->Fence, ((ULONG64)Waited << 32) | Outcome);
 }
 
-static VOID ExecSubmission(W64_FULL *F, const W64_SUBMISSION *S)
+static VOID ExecSubmission(W64_FULL *F, W64_NODE *N, const W64_SUBMISSION *S)
 {
     PUCHAR P, End;
 
     if (S->Ctx != NULL) {
-        ExecCtxSync(F, S);
+        ExecCtxSync(F, N, S);
         return;
     }
     if (S->Base == NULL || S->End <= S->Start) {
@@ -2328,8 +2736,8 @@ static VOID ExecSubmission(W64_FULL *F, const W64_SUBMISSION *S)
         TRACE_FEW("WPKX", S->End - S->Start, __LINE__);
         return;
     }
-    RtlCopyMemory(F->Scratch, S->Base + S->Start, S->End - S->Start);
-    P = F->Scratch;
+    RtlCopyMemory(N->Scratch, S->Base + S->Start, S->End - S->Start);
+    P = N->Scratch;
     End = P + (S->End - S->Start);
     TRACE_FEW("WX00", S->Base + S->Start, KeGetCurrentIrql());
     while ((SIZE_T)(End - P) >= sizeof(W64_PKT_HDR)) {
@@ -2365,7 +2773,7 @@ static VOID ExecSubmission(W64_FULL *F, const W64_SUBMISSION *S)
                 TRACE_FEW("WPKX", H->Op, __LINE__);
                 return;
             }
-            ExecSync(F, (const W64_PKT_SYNC *)H);
+            ExecSync(F, N, (const W64_PKT_SYNC *)H);
             break;
         default:
             TRACE_FEW("WPKX", H->Op, __LINE__);
@@ -2378,65 +2786,70 @@ static VOID ExecSubmission(W64_FULL *F, const W64_SUBMISSION *S)
 /* ---------------------------------------------------------------------------------------------------------------- */
 /* worker thread                                                                                                    */
 
-static BOOLEAN Dequeue(W64_FULL *F, W64_SUBMISSION *S)
+static BOOLEAN Dequeue(W64_NODE *N, W64_SUBMISSION *S)
 {
     KIRQL OldIrql;
     BOOLEAN Got = FALSE;
 
-    KeAcquireSpinLock(&F->QueueLock, &OldIrql);
-    if (F->Count != 0 && !F->PreemptPending) {
-        *S = F->Ring[F->Head];
-        F->Head = (F->Head + 1) % W64_RING;
-        F->Count--;
+    KeAcquireSpinLock(&N->QueueLock, &OldIrql);
+    if (N->Count != 0 && !N->PreemptPending) {
+        *S = N->Ring[N->Head];
+        N->Head = (N->Head + 1) % W64_RING;
+        N->Count--;
         Got = TRUE;
     }
-    KeReleaseSpinLock(&F->QueueLock, OldIrql);
+    KeReleaseSpinLock(&N->QueueLock, OldIrql);
     return Got;
 }
 
-static VOID Complete(W64_FULL *F, UINT Fence)
+static VOID Complete(W64_FULL *F, W64_NODE *N, UINT Fence)
 {
     DXGKARGCB_NOTIFY_INTERRUPT_DATA Data;
 
     RtlZeroMemory(&Data, sizeof(Data));
     Data.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
     Data.DmaCompleted.SubmissionFenceId = Fence;
-    Data.DmaCompleted.NodeOrdinal = 0;
+    Data.DmaCompleted.NodeOrdinal = N->Ordinal;
     Data.DmaCompleted.EngineOrdinal = 0;
     W64Notify(F, &Data);
-    InterlockedExchange(&F->LastCompleted, (LONG)Fence);
+    InterlockedExchange(&N->LastCompleted, (LONG)Fence);
     InterlockedIncrement(&F->Cnt.Complete);
 }
 
-/* a pending preemption: drop what has not started (VidSch resubmits it) and report; ExecMutex held */
-static VOID HandlePreempt(W64_FULL *F)
+/* a pending preemption of node N: drop what has not started (VidSch resubmits it) and report; its ExecMutex held */
+static VOID HandlePreempt(W64_FULL *F, W64_NODE *N)
 {
     DXGKARGCB_NOTIFY_INTERRUPT_DATA Data;
     DXGKARG_PREEMPTCOMMAND Req;
+    LONGLONG Asked = 0;
     KIRQL OldIrql;
     BOOLEAN Have = FALSE;
 
     RtlZeroMemory(&Req, sizeof(Req));
-    KeAcquireSpinLock(&F->QueueLock, &OldIrql);
-    if (F->PreemptPending) {
-        Req = F->Preempt;
-        F->PreemptPending = FALSE;
-        F->Count = 0;
-        F->Head = 0;
+    KeAcquireSpinLock(&N->QueueLock, &OldIrql);
+    if (N->PreemptPending) {
+        Req = N->Preempt;
+        Asked = N->PreemptQpc;
+        N->PreemptPending = FALSE;
+        N->Count = 0;
+        N->Head = 0;
         Have = TRUE;
     }
-    KeReleaseSpinLock(&F->QueueLock, OldIrql);
+    KeReleaseSpinLock(&N->QueueLock, OldIrql);
     if (!Have) {
         return;
     }
     RtlZeroMemory(&Data, sizeof(Data));
     Data.InterruptType = DXGK_INTERRUPT_DMA_PREEMPTED;
     Data.DmaPreempted.PreemptionFenceId = Req.PreemptionFenceId;
-    Data.DmaPreempted.LastCompletedFenceId = (UINT)F->LastCompleted;
-    Data.DmaPreempted.NodeOrdinal = Req.NodeOrdinal;
+    Data.DmaPreempted.LastCompletedFenceId = (UINT)N->LastCompleted;
+    Data.DmaPreempted.NodeOrdinal = N->Ordinal;
     Data.DmaPreempted.EngineOrdinal = Req.EngineOrdinal;
     W64Notify(F, &Data);
-    TRACE_FEW("PRDN", Req.PreemptionFenceId, (ULONG)F->LastCompleted);
+    if (Asked != 0) {
+        PerfAdd(PERF_PREEMPT, PerfUs(Asked, PerfNow()));
+    }
+    TRACE_FEW("PRDN", Req.PreemptionFenceId, ((ULONG64)N->Ordinal << 32) | (ULONG)N->LastCompleted);
 }
 
 static VOID DumpCounters(W64_FULL *F)
@@ -2473,7 +2886,7 @@ static VOID DumpCounters(W64_FULL *F)
     for (i = 0; i < 7; i++) {
         gWddmDiag[1 + i] = (ULONG)Now[i];
     }
-    gWddmDiag[8] = ((ULONG64)(ULONG)F->LastCompleted << 32) | (ULONG)F->LastSubmitted;
+    gWddmDiag[8] = ((ULONG64)(ULONG)F->Node[0].LastCompleted << 32) | (ULONG)F->Node[0].LastSubmitted;
     if (!Changed) {
         return;
     }
@@ -2484,53 +2897,106 @@ static VOID DumpCounters(W64_FULL *F)
     TRACE("CNT5", ((ULONG64)(ULONG)Now[14] << 32) | (ULONG)Now[15], ((ULONG64)(ULONG)Now[16] << 32) | (ULONG)Now[17]);
 }
 
+/* the counters, the timers' file and the UMD's censuses, every W64_DUMP_PERIOD: by the scanout thread, or (without
+   one) by node 0's worker between packets */
+static VOID PeriodicDumps(W64_FULL *F, LONGLONG *LastDump, LONGLONG Began, ULONG *UmdDumps)
+{
+    if ((LONGLONG)KeQueryInterruptTime() - *LastDump >= W64_DUMP_PERIOD) {
+        *LastDump = (LONGLONG)KeQueryInterruptTime();
+        DumpCounters(F);
+        PerfWrite();
+        /* our user-mode driver's censuses: once, then the totals once more */
+        if (*UmdDumps < 2 && *LastDump - Began >= (*UmdDumps == 0 ? W64_UMD_DUMP1_S : W64_UMD_DUMP2_S) * 10000000LL) {
+            DumpUmdCensus(*UmdDumps == 1);
+            (*UmdDumps)++;
+        }
+    }
+}
+
+/* one node's worker: its submissions in order, each completed when done */
 static VOID W64Worker(PVOID Context)
+{
+    W64_NODE *N = (W64_NODE *)Context;
+    W64_FULL *F = N->F;
+    LARGE_INTEGER Timeout;
+    LONGLONG LastDump = (LONGLONG)KeQueryInterruptTime();
+    LONGLONG Began = LastDump;
+    ULONG UmdDumps = 0;
+    BOOLEAN Dumps = N->Ordinal == 0 && !(F->Sched & W64_SCHED_SCAN_THREAD);
+    W64_SUBMISSION S;
+
+    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+    TRACE("WRUN", F, N->Ordinal);
+    Timeout.QuadPart = -10000000LL;     /* 1 s: the counter dump needs a pulse */
+    for (;;) {
+        BOOLEAN Got;
+
+        (VOID)KeWaitForSingleObject(&N->WorkEvent, Executive, KernelMode, FALSE, &Timeout);
+        if (F->StopWorker) {
+            break;
+        }
+        WORKER_SCANOUT(F);
+        do {
+            ExAcquireFastMutex(&N->ExecMutex);
+            Got = Dequeue(N, &S);
+            if (Got) {
+                LONGLONG E0 = PerfNow(), Busy;
+                BOOLEAN Dwm = S.Ctx != NULL && S.Ctx->Device != NULL && PerfIsDwm(S.Ctx->Device->Process);
+                TRACE_FEW("WDEQ", S.Fence, S.Base);
+                if (S.Queued != 0) {
+                    PerfAdd(Dwm ? PERF_QUEUE_DWM : PERF_QUEUE_OTHER, PerfUs(S.Queued, E0));
+                }
+                ExecSubmission(F, N, &S);
+                Busy = PerfUs(E0, PerfNow());
+                PerfAdd(PERF_BUSY, (ULONG)Busy);
+                if (N->Ordinal == 0 && F->Nodes > 1) {
+                    PerfAdd(PERF_BUSY_DWM, (ULONG)Busy);
+                }
+                TRACE_FEW("WEXE", S.Fence, ((ULONG64)S.Start << 32) | S.End);
+                Complete(F, N, S.Fence);
+                TRACE_FEW("WCMP", S.Fence, N->Ordinal);
+            }
+            HandlePreempt(F, N);
+            ExReleaseFastMutex(&N->ExecMutex);
+            /* flips between packets keep the vsync's address fresh (without a scanout thread) */
+            WORKER_SCANOUT(F);
+        } while (Got && !F->StopWorker);
+
+        if (Dumps) {
+            PeriodicDumps(F, &LastDump, Began, &UmdDumps);
+        }
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+/* W64_SCHED_SCAN_THREAD: flips, repaints and cut 1's shows to the panel, away from the submissions; and the dumps */
+static VOID W64ScanThread(PVOID Context)
 {
     W64_FULL *F = (W64_FULL *)Context;
     LARGE_INTEGER Timeout;
     LONGLONG LastDump = (LONGLONG)KeQueryInterruptTime();
     LONGLONG Began = LastDump;
     ULONG UmdDumps = 0;
-    W64_SUBMISSION S;
 
-    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
-    TRACE("WRUN", F, 0);
-    Timeout.QuadPart = -10000000LL;     /* 1 s: the counter dump needs a pulse */
+    /* (above the workers: a flip waits for no packet, and the copy's helpers run at 16 too) */
+    KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY + 1);
+    TRACE("WSCN", F, F->Bands);
+    Timeout.QuadPart = -10000000LL;
     for (;;) {
-        BOOLEAN Got;
-
-        (VOID)KeWaitForSingleObject(&F->WorkEvent, Executive, KernelMode, FALSE, &Timeout);
+        (VOID)KeWaitForSingleObject(&F->ScanEvent, Executive, KernelMode, FALSE, &Timeout);
         if (F->StopWorker) {
             break;
         }
-        ProcessScanout(F);
-        do {
-            ExAcquireFastMutex(&F->ExecMutex);
-            Got = Dequeue(F, &S);
-            if (Got) {
-                TRACE_FEW("WDEQ", S.Fence, S.Base);
-                ExecSubmission(F, &S);
-                TRACE_FEW("WEXE", S.Fence, ((ULONG64)S.Start << 32) | S.End);
-                Complete(F, S.Fence);
-                TRACE_FEW("WCMP", S.Fence, 0);
-            }
-            HandlePreempt(F);
-            ExReleaseFastMutex(&F->ExecMutex);
-            /* flips between packets keep the vsync's address fresh */
-            ProcessScanout(F);
-        } while (Got && !F->StopWorker);
-
-        if ((LONGLONG)KeQueryInterruptTime() - LastDump >= W64_DUMP_PERIOD) {
-            LastDump = (LONGLONG)KeQueryInterruptTime();
-            DumpCounters(F);
-            /* our user-mode driver's censuses, between packets: once, then the totals once more */
-            if (UmdDumps < 2 && LastDump - Began >= (UmdDumps == 0 ? W64_UMD_DUMP1_S : W64_UMD_DUMP2_S) * 10000000LL) {
-                DumpUmdCensus(UmdDumps == 1);
-                UmdDumps++;
-            }
-        }
+        ProcessScanout(F, FALSE);
+        PeriodicDumps(F, &LastDump, Began, &UmdDumps);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+/* whoever does the scanout: a new flip, a repaint or a show is waiting */
+static VOID ScanWake(W64_FULL *F)
+{
+    KeSetEvent((F->Sched & W64_SCHED_SCAN_THREAD) ? &F->ScanEvent : &F->Node[0].WorkEvent, 0, FALSE);
 }
 
 static VOID W64WakeDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
@@ -2538,7 +3004,7 @@ static VOID W64WakeDpc(PKDPC Dpc, PVOID Context, PVOID Arg1, PVOID Arg2)
     UNREFERENCED_PARAMETER(Dpc);
     UNREFERENCED_PARAMETER(Arg1);
     UNREFERENCED_PARAMETER(Arg2);
-    KeSetEvent(&((W64_FULL *)Context)->WorkEvent, 0, FALSE);
+    ScanWake((W64_FULL *)Context);
 }
 
 /* ---------------------------------------------------------------------------------------------------------------- */
@@ -2561,10 +3027,32 @@ static VOID W64VsyncTimer(PEX_TIMER Timer, PVOID Context)
     Data.Flags.ValidPhysicalAdapterMask = 1;
     W64Notify(F, &Data);
     InterlockedIncrement(&F->Cnt.Vsync);
+    if (gPerfShown != 0 && gPerfVsync < gPerfShown) {
+        InterlockedExchange64((volatile LONG64 *)&gPerfVsync, PerfNow());   /* the first report of the new picture */
+    }
 }
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 /* adapter lifetime                                                                                                 */
+
+/* the adapter's memory (not the carve-out) */
+static VOID FullFree(W64_FULL *F)
+{
+    ULONG i;
+
+    for (i = 0; i < W64_NODES_MAX; i++) {
+        if (F->Node[i].Scratch != NULL) {
+            ExFreePoolWithTag(F->Node[i].Scratch, WOA64_TAG);
+        }
+    }
+    if (F->BlockHash != NULL) {
+        ExFreePoolWithTag(F->BlockHash, WOA64_TAG);
+    }
+    if (F->ApPfn != NULL) {
+        ExFreePoolWithTag(F->ApPfn, WOA64_TAG);
+    }
+    ExFreePoolWithTag(F, WOA64_TAG);
+}
 
 NTSTATUS Woa64FullAdd(PWOA64_DISPLAY Dev)
 {
@@ -2578,7 +3066,35 @@ NTSTATUS Woa64FullAdd(PWOA64_DISPLAY Dev)
     }
     RtlZeroMemory(F, sizeof(*F));
     F->Dev = Dev;
-    KeInitializeSpinLock(&F->QueueLock);
+    F->Sched = gSchedConfig;
+    F->Nodes = (F->Sched & W64_SCHED_NODES) ? min(max(W64_SCHED_NODES_OF(F->Sched), 2u), W64_NODES_MAX) : 1;
+    F->Bands = min(max(W64_SCHED_BANDS_OF(F->Sched), 1u), W64_BANDS_MAX);
+    gPerfNodes = F->Nodes;
+    gPerfBands = F->Bands;
+    {
+        ULONG i;
+
+        for (i = 0; i < F->Nodes; i++) {
+            W64_NODE *N = &F->Node[i];
+
+            N->F = F;
+            N->Ordinal = i;
+            KeInitializeSpinLock(&N->QueueLock);
+            ExInitializeFastMutex(&N->ExecMutex);
+            KeInitializeEvent(&N->WorkEvent, SynchronizationEvent, FALSE);
+            N->Scratch = (PUCHAR)ExAllocatePoolWithTag(NonPagedPoolNx, W64_DMA_SIZE, WOA64_TAG);
+            if (N->Scratch == NULL) {
+                while (i-- > 0) {
+                    ExFreePoolWithTag(F->Node[i].Scratch, WOA64_TAG);
+                }
+                ExFreePoolWithTag(F, WOA64_TAG);
+                return STATUS_NO_MEMORY;
+            }
+        }
+    }
+    ExInitializeFastMutex(&F->ScanLock);
+    KeInitializeEvent(&F->ScanEvent, SynchronizationEvent, FALSE);
+    F->BlockHash = (ULONG64 *)ExAllocatePoolWithTag(NonPagedPoolNx, W64_BLOCKS_MAX * sizeof(ULONG64), WOA64_TAG);
     if (!gSysInit) {
         ExInitializeResourceLite(&gSysLock);
         InitializeListHead(&gSysList);
@@ -2586,23 +3102,15 @@ NTSTATUS Woa64FullAdd(PWOA64_DISPLAY Dev)
     }
     KeInitializeSpinLock(&F->FakeIsrLock);
     KeInitializeSpinLock(&F->SyncLock);
-    ExInitializeFastMutex(&F->ExecMutex);
-    KeInitializeEvent(&F->WorkEvent, SynchronizationEvent, FALSE);
     KeInitializeDpc(&F->WakeDpc, W64WakeDpc, F);
 
     F->ApPages = W64_APERTURE_SIZE >> PAGE_SHIFT;
     F->ApPfn = (PPFN_NUMBER)ExAllocatePoolWithTag(NonPagedPoolNx, (SIZE_T)F->ApPages * sizeof(PFN_NUMBER), WOA64_TAG);
     if (F->ApPfn == NULL) {
-        ExFreePoolWithTag(F, WOA64_TAG);
+        FullFree(F);
         return STATUS_NO_MEMORY;
     }
     RtlZeroMemory(F->ApPfn, (SIZE_T)F->ApPages * sizeof(PFN_NUMBER));
-    F->Scratch = (PUCHAR)ExAllocatePoolWithTag(NonPagedPoolNx, W64_DMA_SIZE, WOA64_TAG);
-    if (F->Scratch == NULL) {
-        ExFreePoolWithTag(F->ApPfn, WOA64_TAG);
-        ExFreePoolWithTag(F, WOA64_TAG);
-        return STATUS_NO_MEMORY;
-    }
 
     /* segment 2: physically contiguous and cached, as large as we can get up to 128 MiB */
     Low.QuadPart = 0;
@@ -2616,9 +3124,7 @@ NTSTATUS Woa64FullAdd(PWOA64_DISPLAY Dev)
     }
     if (F->CarveVa == NULL) {
         TRACE("FCRX", STATUS_NO_MEMORY, W64_CARVE_MIN);
-        ExFreePoolWithTag(F->Scratch, WOA64_TAG);
-        ExFreePoolWithTag(F->ApPfn, WOA64_TAG);
-        ExFreePoolWithTag(F, WOA64_TAG);
+        FullFree(F);
         return STATUS_NO_MEMORY;
     }
     F->CarveSize = Size;
@@ -2629,6 +3135,8 @@ NTSTATUS Woa64FullAdd(PWOA64_DISPLAY Dev)
     Dev->Full = F;
     return STATUS_SUCCESS;
 }
+
+static VOID StopThreads(W64_FULL *F);
 
 NTSTATUS Woa64FullStart(PWOA64_DISPLAY Dev, PDXGK_START_INFO StartInfo)
 {
@@ -2649,13 +3157,22 @@ NTSTATUS Woa64FullStart(PWOA64_DISPLAY Dev, PDXGK_START_INFO StartInfo)
     Status = Dev->Dxgk.DxgkCbSynchronizeExecution(Dev->Dxgk.DeviceHandle, W64SelfTestSync, (PVOID)&Ran, 0, &Ret);
     TRACE("FSYN", Status, Ran);
 
-    F->Head = 0;
-    F->Count = 0;
-    F->PreemptPending = FALSE;
+    {
+        ULONG i;
+
+        for (i = 0; i < F->Nodes; i++) {
+            F->Node[i].Head = 0;
+            F->Node[i].Count = 0;
+            F->Node[i].PreemptPending = FALSE;
+            F->Node[i].AbortWait = 0;
+            F->Node[i].Stalled = NULL;
+            F->Node[i].Worker = NULL;
+        }
+    }
     F->VsyncOn = 0;
     F->StopWorker = 0;
-    F->AbortWait = 0;
-    F->Stalled = NULL;
+    F->HashValid = FALSE;
+    F->ScanThread = NULL;
     RtlZeroMemory(&F->Cur, sizeof(F->Cur));
     F->Cur.Gen = F->Pending.Gen;
 
@@ -2669,21 +3186,33 @@ NTSTATUS Woa64FullStart(PWOA64_DISPLAY Dev, PDXGK_START_INFO StartInfo)
     }
 
     InitializeObjectAttributes(&Oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
-    Status = PsCreateSystemThread(&Thread, THREAD_ALL_ACCESS, &Oa, NULL, NULL, W64Worker, F);
-    TRACE("FWRK", Status, 0);
-    if (NT_SUCCESS(Status)) {
-        Status = ObReferenceObjectByHandle(Thread, THREAD_ALL_ACCESS, *PsThreadType, KernelMode, (PVOID *)&F->Worker,
-                                           NULL);
-        ZwClose(Thread);
-        if (!NT_SUCCESS(Status)) {
-            /* the thread runs but we cannot wait for it: stop it and give up */
-            F->Worker = NULL;
-            InterlockedExchange(&F->StopWorker, 1);
-            KeSetEvent(&F->WorkEvent, 0, FALSE);
+    {
+        ULONG i;
+
+        Status = STATUS_SUCCESS;
+        for (i = 0; i < F->Nodes + 1 && NT_SUCCESS(Status); i++) {
+            BOOLEAN Scan = (i == F->Nodes);
+            PKTHREAD *Where = Scan ? &F->ScanThread : &F->Node[i].Worker;
+
+            if (Scan && !(F->Sched & W64_SCHED_SCAN_THREAD)) {
+                break;
+            }
+            Status = PsCreateSystemThread(&Thread, THREAD_ALL_ACCESS, &Oa, NULL, NULL, Scan ? W64ScanThread : W64Worker,
+                                          Scan ? (PVOID)F : (PVOID)&F->Node[i]);
+            TRACE("FWRK", Status, i);
+            if (NT_SUCCESS(Status)) {
+                Status = ObReferenceObjectByHandle(Thread, THREAD_ALL_ACCESS, *PsThreadType, KernelMode,
+                                                   (PVOID *)Where, NULL);
+                ZwClose(Thread);
+                if (!NT_SUCCESS(Status)) {
+                    *Where = NULL;              /* (it runs but cannot be waited for: stopped below) */
+                }
+            }
         }
     }
     if (!NT_SUCCESS(Status)) {
         TRACE("FSTX", Status, __LINE__);
+        StopThreads(F);
         (VOID)ExDeleteTimer(F->Timer, TRUE, TRUE, NULL);
         F->Timer = NULL;
         return Status;
@@ -2693,7 +3222,7 @@ NTSTATUS Woa64FullStart(PWOA64_DISPLAY Dev, PDXGK_START_INFO StartInfo)
     {
         ULONG i;
 
-        for (i = 0; i < W64_BANDS - 1; i++) {
+        for (i = 0; i + 1 < F->Bands; i++) {
             struct _W64_BAND *B = &F->Band[i];
             HANDLE Helper;
 
@@ -2716,6 +3245,30 @@ NTSTATUS Woa64FullStart(PWOA64_DISPLAY Dev, PDXGK_START_INFO StartInfo)
     return STATUS_SUCCESS;
 }
 
+/* the node workers and the scanout thread told to stop and waited for */
+static VOID StopThreads(W64_FULL *F)
+{
+    ULONG i;
+
+    InterlockedExchange(&F->StopWorker, 1);
+    for (i = 0; i < F->Nodes; i++) {
+        KeSetEvent(&F->Node[i].WorkEvent, 0, FALSE);
+    }
+    KeSetEvent(&F->ScanEvent, 0, FALSE);
+    for (i = 0; i < F->Nodes; i++) {
+        if (F->Node[i].Worker != NULL) {
+            (VOID)KeWaitForSingleObject(F->Node[i].Worker, Executive, KernelMode, FALSE, NULL);
+            ObDereferenceObject(F->Node[i].Worker);
+            F->Node[i].Worker = NULL;
+        }
+    }
+    if (F->ScanThread != NULL) {
+        (VOID)KeWaitForSingleObject(F->ScanThread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(F->ScanThread);
+        F->ScanThread = NULL;
+    }
+}
+
 VOID Woa64FullStop(PWOA64_DISPLAY Dev)
 {
     W64_FULL *F = Dev->Full;
@@ -2724,7 +3277,7 @@ VOID Woa64FullStop(PWOA64_DISPLAY Dev)
     if (F == NULL) {
         return;
     }
-    TRACE("FSTP", F->LastSubmitted, F->LastCompleted);
+    TRACE("FSTP", F->Node[0].LastSubmitted, F->Node[0].LastCompleted);
     (VOID)InterlockedCompareExchangePointer((PVOID volatile *)&gShowFull, NULL, F);
     InterlockedExchange(&F->Started, 0);
     InterlockedExchange(&F->VsyncOn, 0);
@@ -2732,18 +3285,12 @@ VOID Woa64FullStop(PWOA64_DISPLAY Dev)
         (VOID)ExDeleteTimer(F->Timer, TRUE, TRUE, NULL);
         F->Timer = NULL;
     }
-    if (F->Worker != NULL) {
-        InterlockedExchange(&F->StopWorker, 1);
-        KeSetEvent(&F->WorkEvent, 0, FALSE);
-        (VOID)KeWaitForSingleObject(F->Worker, Executive, KernelMode, FALSE, NULL);
-        ObDereferenceObject(F->Worker);
-        F->Worker = NULL;
-    }
+    StopThreads(F);
     InterlockedExchange(&F->StopBands, 1);
     {
         ULONG i;
 
-        for (i = 0; i < W64_BANDS - 1; i++) {
+        for (i = 0; i < W64_BANDS_MAX - 1; i++) {
             if (F->Band[i].F == NULL) {
                 continue;                       /* (never started) */
             }
@@ -2756,11 +3303,17 @@ VOID Woa64FullStop(PWOA64_DISPLAY Dev)
         }
     }
     KeFlushQueuedDpcs();
-    KeAcquireSpinLock(&F->QueueLock, &OldIrql);
-    F->Count = 0;
-    F->Head = 0;
-    F->PreemptPending = FALSE;
-    KeReleaseSpinLock(&F->QueueLock, OldIrql);
+    {
+        ULONG i;
+
+        for (i = 0; i < F->Nodes; i++) {
+            KeAcquireSpinLock(&F->Node[i].QueueLock, &OldIrql);
+            F->Node[i].Count = 0;
+            F->Node[i].Head = 0;
+            F->Node[i].PreemptPending = FALSE;
+            KeReleaseSpinLock(&F->Node[i].QueueLock, OldIrql);
+        }
+    }
     /* nothing executes any more: release the UMD's waiting work */
     SyncDrop(F, NULL);
 }
@@ -2776,18 +3329,12 @@ VOID Woa64FullRemove(PWOA64_DISPLAY Dev)
     if (F->CarveVa != NULL) {
         MmFreeContiguousMemorySpecifyCache(F->CarveVa, F->CarveSize, MmCached);
     }
-    if (F->ApPfn != NULL) {
-        ExFreePoolWithTag(F->ApPfn, WOA64_TAG);
-    }
     if (gSysInit) {
         gSysInit = FALSE;
         ExDeleteResourceLite(&gSysLock);
     }
-    if (F->Scratch != NULL) {
-        ExFreePoolWithTag(F->Scratch, WOA64_TAG);
-    }
     Dev->Full = NULL;
-    ExFreePoolWithTag(F, WOA64_TAG);
+    FullFree(F);
 }
 
 VOID Woa64FullCommitVidPn(PWOA64_DISPLAY Dev, const DXGKARG_COMMITVIDPN *Commit)
@@ -2812,7 +3359,7 @@ VOID Woa64FullVisibility(PWOA64_DISPLAY Dev, BOOLEAN Visible)
 
     if (Visible && F->Started) {
         InterlockedExchange(&F->Repaint, 1);
-        KeSetEvent(&F->WorkEvent, 0, FALSE);
+        ScanWake(F);
     }
 }
 
@@ -2915,7 +3462,8 @@ static NTSTATUS QaiDriverCaps(const DXGKARG_QUERYADAPTERINFO *Q)
         Caps.MemoryManagementCaps.VirtualAddressingSupported = 1;
         Caps.MemoryManagementCaps.IoMmuSupported = 1;
     }
-    Caps.GpuEngineTopology.NbAsymetricProcessingNodes = 1;
+    Caps.GpuEngineTopology.NbAsymetricProcessingNodes = (gSchedConfig & W64_SCHED_NODES) ?
+        min(max(W64_SCHED_NODES_OF(gSchedConfig), 2u), W64_NODES_MAX) : 1;
     Caps.WDDMVersion = gWddmCaps == 1 ? DXGKDDI_WDDMv1_3 : DXGKDDI_WDDMv2;
     Caps.PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
     Caps.PreemptionCaps.ComputePreemptionGranularity = D3DKMDT_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
@@ -4079,7 +4627,7 @@ static NTSTATUS APIENTRY W64CreateContext(IN_CONST_HANDLE hDevice, INOUT_PDXGKAR
         TRACE_FEW("CCTX", 0, STATUS_INVALID_PARAMETER);
         return STATUS_INVALID_PARAMETER;
     }
-    if (pCreateContext->NodeOrdinal != 0) {
+    if (D->Dev->Full == NULL || pCreateContext->NodeOrdinal >= D->Dev->Full->Nodes) {
         TRACE_FEW("CCTX", ((ULONG64)pCreateContext->NodeOrdinal << 32) | pCreateContext->Flags.Value,
                   STATUS_INVALID_PARAMETER);
         return STATUS_INVALID_PARAMETER;
@@ -4168,19 +4716,21 @@ static NTSTATUS APIENTRY W64DestroyContext(IN_CONST_HANDLE hContext)
         KIRQL Irql;
         ULONG i;
 
-        /* nothing of this context is executing or will: queued waits only complete their fences */
-        ExAcquireFastMutex(&F->ExecMutex);
-        KeAcquireSpinLock(&F->QueueLock, &Irql);
-        for (i = 0; i < F->Count; i++) {
-            W64_SUBMISSION *S = &F->Ring[(F->Head + i) % W64_RING];
+        W64_NODE *N = &F->Node[C->Node < F->Nodes ? C->Node : 0];
+
+        /* nothing of this context is executing or will (on its node): queued waits only complete their fences */
+        ExAcquireFastMutex(&N->ExecMutex);
+        KeAcquireSpinLock(&N->QueueLock, &Irql);
+        for (i = 0; i < N->Count; i++) {
+            W64_SUBMISSION *S = &N->Ring[(N->Head + i) % W64_RING];
 
             if (S->Ctx == C) {
                 S->Ctx = NULL;
             }
         }
         i = (ULONG)InterlockedExchange(&C->Pairs, 0);
-        KeReleaseSpinLock(&F->QueueLock, Irql);
-        ExReleaseFastMutex(&F->ExecMutex);
+        KeReleaseSpinLock(&N->QueueLock, Irql);
+        ExReleaseFastMutex(&N->ExecMutex);
         while (i != 0) {
             i--;
             (VOID)KeSetEvent(C->Start[i], 0, FALSE);
@@ -4196,14 +4746,16 @@ static NTSTATUS APIENTRY W64DestroyContext(IN_CONST_HANDLE hContext)
 static NTSTATUS APIENTRY W64GetNodeMetadata(IN_CONST_HANDLE hAdapter, UINT NodeOrdinalAndAdapterIndex,
                                             OUT_PDXGKARG_GETNODEMETADATA pGetNodeMetadata)
 {
-    static const WCHAR Name[] = L"3DNode00";
-
-    UNREFERENCED_PARAMETER(hAdapter);
+    PWOA64_DISPLAY Dev = (PWOA64_DISPLAY)hAdapter;
+    WCHAR Name[] = L"3DNode00";
+    ULONG Node = NodeOrdinalAndAdapterIndex & 0xFFFF;
 
     TRACE_FEW("GNMD", NodeOrdinalAndAdapterIndex, 0);
-    if (pGetNodeMetadata == NULL || (NodeOrdinalAndAdapterIndex & 0xFFFF) != 0) {
+    if (pGetNodeMetadata == NULL || Dev == NULL || Dev->Full == NULL || Node >= Dev->Full->Nodes ||
+        (NodeOrdinalAndAdapterIndex >> 16) != 0) {
         return STATUS_INVALID_PARAMETER;
     }
+    Name[7] = (WCHAR)(L'0' + Node);
     RtlZeroMemory(pGetNodeMetadata, sizeof(*pGetNodeMetadata));
     pGetNodeMetadata->EngineType = DXGK_ENGINE_TYPE_3D;
     pGetNodeMetadata->IoMmuSupported = gWddmCaps != 1;
@@ -4423,6 +4975,7 @@ static NTSTATUS APIENTRY W64Present(IN_CONST_HANDLE hContext, INOUT_PDXGKARG_PRE
             Shown = AllocFromListEntry(p->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation);
         }
         W64ReplayFlip((PVOID)Shown);     /* step A1: the captured frame's flip, when it was marked */
+        PerfPresent((PVOID)Shown);
         InterlockedIncrement(&F->Cnt.Flip);
         TRACE_FEW("PRFL", p->pDmaBuffer, p->DmaSize);
         return STATUS_SUCCESS;
@@ -4802,14 +5355,56 @@ static NTSTATUS APIENTRY W64Patch(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_PA
 /* ---------------------------------------------------------------------------------------------------------------- */
 /* scheduling                                                                                                       */
 
+/* the node a submission names (out of range: node 0, traced) */
+static W64_NODE *NodeOf(W64_FULL *F, UINT Node)
+{
+    if (Node >= F->Nodes) {
+        TRACE_FEW("SUBN", Node, F->Nodes);
+        Node = 0;
+    }
+    return &F->Node[Node];
+}
+
+/* a submission's node: its context's, else (paging, no context) the one it names */
+static W64_NODE *SubmitNode(W64_FULL *F, HANDLE hContext, UINT Node)
+{
+    const W64_CONTEXT *C = (const W64_CONTEXT *)hContext;
+
+    if (C != NULL && C->Magic == W64_MAGIC_CONTEXT) {
+        Node = C->Node;
+    }
+    return NodeOf(F, Node);
+}
+
+/* a submission queued on its node (DISPATCH_LEVEL at most) and that node's worker woken */
+static NTSTATUS Enqueue(W64_FULL *F, W64_NODE *N, const W64_SUBMISSION *S)
+{
+    KIRQL OldIrql;
+    BOOLEAN Full;
+
+    KeAcquireSpinLock(&N->QueueLock, &OldIrql);
+    Full = (N->Count == W64_RING);
+    if (!Full) {
+        N->Ring[(N->Head + N->Count) % W64_RING] = *S;
+        N->Count++;
+        InterlockedExchange(&N->LastSubmitted, (LONG)S->Fence);
+    }
+    KeReleaseSpinLock(&N->QueueLock, OldIrql);
+    if (Full) {
+        TRACE_FEW("SUBX", S->Fence, __LINE__);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    InterlockedIncrement(&F->Cnt.Submit);
+    KeSetEvent(&N->WorkEvent, 0, FALSE);
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS APIENTRY W64SubmitCommand(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_SUBMITCOMMAND pSubmitCommand)
 {
     PWOA64_DISPLAY Dev = (PWOA64_DISPLAY)hAdapter;
     const DXGKARG_SUBMITCOMMAND *p = pSubmitCommand;
     W64_FULL *F = Dev->Full;
     W64_SUBMISSION S;
-    KIRQL OldIrql;
-    BOOLEAN Full;
 
     if (p == NULL || F == NULL) {
         return STATUS_INVALID_PARAMETER;
@@ -4820,6 +5415,7 @@ static NTSTATUS APIENTRY W64SubmitCommand(IN_CONST_HANDLE hAdapter, IN_CONST_PDX
     S.Start = p->DmaBufferSubmissionStartOffset;
     S.End = p->DmaBufferSubmissionEndOffset;
     S.Fence = p->SubmissionFenceId;
+    S.Queued = PerfNow();
     S.Flags = p->Flags.Value;
     S.Ctx = NULL;
     S.Index = 0;
@@ -4834,21 +5430,7 @@ static NTSTATUS APIENTRY W64SubmitCommand(IN_CONST_HANDLE hAdapter, IN_CONST_PDX
         }
     }
 
-    KeAcquireSpinLock(&F->QueueLock, &OldIrql);
-    Full = (F->Count == W64_RING);
-    if (!Full) {
-        F->Ring[(F->Head + F->Count) % W64_RING] = S;
-        F->Count++;
-        InterlockedExchange(&F->LastSubmitted, (LONG)S.Fence);
-    }
-    KeReleaseSpinLock(&F->QueueLock, OldIrql);
-    if (Full) {
-        TRACE_FEW("SUBX", S.Fence, __LINE__);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    InterlockedIncrement(&F->Cnt.Submit);
-    KeSetEvent(&F->WorkEvent, 0, FALSE);
-    return STATUS_SUCCESS;
+    return Enqueue(F, SubmitNode(F, p->hContext, p->NodeOrdinal), &S);
 }
 
 /* WDDMv2 with virtual addressing: what the scheduler submits for a context there. A buffer of our own making (paging,
@@ -4862,8 +5444,6 @@ static NTSTATUS APIENTRY W64SubmitCommandVirtual(IN_CONST_HANDLE hAdapter,
     W64_CONTEXT *C = p != NULL ? (W64_CONTEXT *)p->hContext : NULL;
     const W64_DMA_PRIV *Priv;
     W64_SUBMISSION S;
-    KIRQL OldIrql;
-    BOOLEAN Full;
 
     if (p == NULL || F == NULL) {
         return STATUS_INVALID_PARAMETER;
@@ -4874,6 +5454,7 @@ static NTSTATUS APIENTRY W64SubmitCommandVirtual(IN_CONST_HANDLE hAdapter,
     S.Start = 0;
     S.End = 0;
     S.Fence = p->SubmissionFenceId;
+    S.Queued = PerfNow();
     S.Flags = p->Flags.Value;
     S.Ctx = NULL;
     S.Index = 0;
@@ -4906,21 +5487,7 @@ static NTSTATUS APIENTRY W64SubmitCommandVirtual(IN_CONST_HANDLE hAdapter,
     } else {
         TRACE_FEW("SCMX", S.Fence, Priv != NULL ? Priv->Magic : 0);
     }
-    KeAcquireSpinLock(&F->QueueLock, &OldIrql);
-    Full = (F->Count == W64_RING);
-    if (!Full) {
-        F->Ring[(F->Head + F->Count) % W64_RING] = S;
-        F->Count++;
-        InterlockedExchange(&F->LastSubmitted, (LONG)S.Fence);
-    }
-    KeReleaseSpinLock(&F->QueueLock, OldIrql);
-    if (Full) {
-        TRACE_FEW("SUBX", S.Fence, __LINE__);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    InterlockedIncrement(&F->Cnt.Submit);
-    KeSetEvent(&F->WorkEvent, 0, FALSE);
-    return STATUS_SUCCESS;
+    return Enqueue(F, SubmitNode(F, p->hContext, p->NodeOrdinal), &S);
 }
 
 /* a submission the scheduler drops before it reached us. For a wait of the UMD (WDDMv2 protocol) the UMD's task is
@@ -5000,18 +5567,21 @@ static NTSTATUS APIENTRY W64PreemptCommand(IN_CONST_HANDLE hAdapter, IN_CONST_PD
 {
     PWOA64_DISPLAY Dev = (PWOA64_DISPLAY)hAdapter;
     W64_FULL *F = Dev->Full;
+    W64_NODE *N;
     KIRQL OldIrql;
 
     if (pPreemptCommand == NULL || F == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
     TRACE_FEW("PREE", pPreemptCommand->PreemptionFenceId, pPreemptCommand->NodeOrdinal);
-    KeAcquireSpinLock(&F->QueueLock, &OldIrql);
-    F->Preempt = *pPreemptCommand;
-    F->PreemptPending = TRUE;
-    KeReleaseSpinLock(&F->QueueLock, OldIrql);
+    N = NodeOf(F, pPreemptCommand->NodeOrdinal);
+    KeAcquireSpinLock(&N->QueueLock, &OldIrql);
+    N->Preempt = *pPreemptCommand;
+    N->PreemptPending = TRUE;
+    N->PreemptQpc = PerfNow();
+    KeReleaseSpinLock(&N->QueueLock, OldIrql);
     InterlockedIncrement(&F->Cnt.Preempt);
-    KeSetEvent(&F->WorkEvent, 0, FALSE);
+    KeSetEvent(&N->WorkEvent, 0, FALSE);
     return STATUS_SUCCESS;
 }
 
@@ -5022,31 +5592,41 @@ static NTSTATUS APIENTRY W64QueryCurrentFence(IN_CONST_HANDLE hAdapter, INOUT_PD
     if (pCurrentFence == NULL || Dev->Full == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-    pCurrentFence->CurrentFence = (UINT)Dev->Full->LastCompleted;
+    pCurrentFence->CurrentFence = (UINT)NodeOf(Dev->Full, pCurrentFence->NodeOrdinal)->LastCompleted;
     TRACE_FEW("QCFN", pCurrentFence->CurrentFence, 0);
     return STATUS_SUCCESS;
 }
 
-/* drop every queued submission and treat everything submitted as done (TDR); waits for a running packet */
-static VOID DrainQueue(W64_FULL *F)
+/* drop every queued submission of node N and treat everything submitted there as done (TDR); waits for a running
+   packet */
+static VOID DrainNode(W64_FULL *F, W64_NODE *N)
 {
     KIRQL OldIrql;
 
     /* a SYNC wait in progress gives up at its next slice instead of holding the reset */
-    InterlockedExchange(&F->AbortWait, 1);
-    ExAcquireFastMutex(&F->ExecMutex);
-    KeAcquireSpinLock(&F->QueueLock, &OldIrql);
-    F->Count = 0;
-    F->Head = 0;
-    F->PreemptPending = FALSE;
-    InterlockedExchange(&F->LastCompleted, F->LastSubmitted);
-    KeReleaseSpinLock(&F->QueueLock, OldIrql);
+    InterlockedExchange(&N->AbortWait, 1);
+    ExAcquireFastMutex(&N->ExecMutex);
+    KeAcquireSpinLock(&N->QueueLock, &OldIrql);
+    N->Count = 0;
+    N->Head = 0;
+    N->PreemptPending = FALSE;
+    InterlockedExchange(&N->LastCompleted, N->LastSubmitted);
+    KeReleaseSpinLock(&N->QueueLock, OldIrql);
     /* what was dropped never runs: let the UMD's waiting work go on */
     SyncDrop(F, NULL);
-    F->Stalled = NULL;
-    InterlockedExchange(&F->AbortWait, 0);
-    ExReleaseFastMutex(&F->ExecMutex);
+    N->Stalled = NULL;
+    InterlockedExchange(&N->AbortWait, 0);
+    ExReleaseFastMutex(&N->ExecMutex);
     InterlockedIncrement(&F->Cnt.Reset);
+}
+
+static VOID DrainQueue(W64_FULL *F)
+{
+    ULONG i;
+
+    for (i = 0; i < F->Nodes; i++) {
+        DrainNode(F, &F->Node[i]);
+    }
 }
 
 static NTSTATUS APIENTRY W64ResetFromTimeout(IN_CONST_HANDLE hAdapter)
@@ -5056,7 +5636,7 @@ static NTSTATUS APIENTRY W64ResetFromTimeout(IN_CONST_HANDLE hAdapter)
     if (Dev->Full == NULL) {
         return STATUS_SUCCESS;
     }
-    TRACE_FEW("RSTO", Dev->Full->LastSubmitted, Dev->Full->LastCompleted);
+    TRACE_FEW("RSTO", Dev->Full->Node[0].LastSubmitted, Dev->Full->Node[0].LastCompleted);
     DrainQueue(Dev->Full);
     return STATUS_SUCCESS;
 }
@@ -5077,7 +5657,8 @@ static NTSTATUS APIENTRY W64CollectDbgInfo(IN_CONST_HANDLE hAdapter, IN_CONST_PD
     }
     TRACE_FEW("CDBG", pCollectDbgInfo->Reason, pCollectDbgInfo->BufferSize);
     if (Dev->Full != NULL && pCollectDbgInfo->pBuffer != NULL && pCollectDbgInfo->BufferSize >= sizeof(gWddmDiag)) {
-        gWddmDiag[8] = ((ULONG64)(ULONG)Dev->Full->LastCompleted << 32) | (ULONG)Dev->Full->LastSubmitted;
+        gWddmDiag[8] = ((ULONG64)(ULONG)Dev->Full->Node[0].LastCompleted << 32) |
+                       (ULONG)Dev->Full->Node[0].LastSubmitted;
         RtlCopyMemory(pCollectDbgInfo->pBuffer, (const VOID *)gWddmDiag, sizeof(gWddmDiag));
     }
     return STATUS_SUCCESS;
@@ -5092,7 +5673,7 @@ static NTSTATUS APIENTRY W64QueryDependentEngineGroup(IN_CONST_HANDLE hAdapter,
         return STATUS_INVALID_PARAMETER;
     }
     TRACE_FEW("QDEG", pQueryDependentEngineGroup->NodeOrdinal, pQueryDependentEngineGroup->EngineOrdinal);
-    pQueryDependentEngineGroup->DependentNodeOrdinalMask = 1;
+    pQueryDependentEngineGroup->DependentNodeOrdinalMask = 1ull << (pQueryDependentEngineGroup->NodeOrdinal & 63);
     return STATUS_SUCCESS;
 }
 
@@ -5113,13 +5694,15 @@ static NTSTATUS APIENTRY W64QueryEngineStatus(IN_CONST_HANDLE hAdapter,
 static NTSTATUS APIENTRY W64ResetEngine(IN_CONST_HANDLE hAdapter, INOUT_PDXGKARG_RESETENGINE pResetEngine)
 {
     PWOA64_DISPLAY Dev = (PWOA64_DISPLAY)hAdapter;
+    W64_NODE *N;
 
     if (pResetEngine == NULL || Dev->Full == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-    pResetEngine->LastAbortedFenceId = (UINT)Dev->Full->LastSubmitted;
+    N = NodeOf(Dev->Full, pResetEngine->NodeOrdinal);
+    pResetEngine->LastAbortedFenceId = (UINT)N->LastSubmitted;
     TRACE_FEW("RSEN", pResetEngine->NodeOrdinal, pResetEngine->LastAbortedFenceId);
-    DrainQueue(Dev->Full);
+    DrainNode(Dev->Full, N);
     return STATUS_SUCCESS;
 }
 
@@ -5299,13 +5882,20 @@ static NTSTATUS APIENTRY W64Escape(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_E
         break;
     case W64_ESC_NODE:
         if (Size == W64_ESC_NODE_SIZE) {
-            ULONG NodeAffinity[2] = { 0, 1 };       /* our only node, engine 0 */
+            /* the node of the device the rasterizer's UMD makes next (engine 0): dwm's on node 0, the others' round
+               robin over the rest, as the system's software adapter places them */
+            ULONG NodeAffinity[2] = { 0, 1 }, n = Dev->Full->Nodes;
+
+            if (n > 1 && !PerfIsDwm(PsGetCurrentProcess())) {
+                NodeAffinity[0] = 1 + (ULONG)InterlockedIncrement(&Dev->Full->NextNode) % (n - 1);
+            }
             RtlCopyMemory(Buf + 8, NodeAffinity, sizeof(NodeAffinity));
             Status = STATUS_SUCCESS;
+            TRACE_FEW("ESC1", ((ULONG64)NodeAffinity[0] << 32) | Size, ProcessName8());
         } else {
             Status = STATUS_INVALID_PARAMETER;
+            TRACE_FEW("ESC1", Size, Status);
         }
-        TRACE_FEW("ESC1", Size, Status);
         break;
     case W64_ESC_REVISION:
         if (Size == W64_ESC_REVISION_SIZE) {
@@ -5543,6 +6133,9 @@ static NTSTATUS APIENTRY W64SetVidPnSourceAddress(IN_CONST_HANDLE hAdapter,
     F->Pending.Flags = p->Flags.Value;
     F->Pending.Valid = (A != NULL);
     F->Pending.Reference = !p->Flags.ModeChange && W64ReplaySourceAddress((PVOID)A);
+    F->Pending.Alloc = (PVOID)A;
+    F->Pending.PresentQpc = PerfPresentOf((PVOID)A);
+    F->Pending.SvaQpc = PerfNow();
     if (A != NULL) {
         F->Pending.Surf = A->Info.Surf;
     } else {

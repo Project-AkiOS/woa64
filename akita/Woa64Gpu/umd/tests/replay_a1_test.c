@@ -889,7 +889,7 @@ static const UCHAR *At(const LOADED *L, ULONG64 Va, ULONG64 Bytes, ULONG *Buf)
 }
 
 typedef struct WALK {
-    ULONG Idvs, Fragments, Checked, AttrBytes, UboBytes, IbBytes, TexRows, PatternTex, SurfTex, Zeroed;
+    ULONG Idvs, Fragments, Checked, AttrBytes, UboBytes, IbBytes, TexRows, PatternTex, SurfTex, BaseTex, Zeroed;
 } WALK;
 
 static ULONG64 Reg64(const ULONG *R, ULONG r)
@@ -1061,7 +1061,21 @@ static void CheckDraw(const W64U_CAPTURE *Cap, const W64RJ_A1INFO *Info, const L
                 continue;
             }
             pan_unpack((const struct mali_generic_plane_packed *)Pl, GENERIC_PLANE, v);
-            if (s != NULL && s->Status == W64C_S_SURFACE) {
+            if (s != NULL && s->Status == W64C_S_BASE) {
+                /* step B: the preload reads the base buffer, as the target: same size, rows of the target's pitch */
+                ULONG j, Bb = ~0u;
+                for (j = 0; j < L->V.H->Buffers; j++) {
+                    if (L->V.Buf[j].Flags == W64RJ_B_BASE) {
+                        Bb = j;
+                    }
+                }
+                CHECK(Bb != ~0u && v.pointer == L->Va[Bb] && u.width == L->V.H->TargetWidth &&
+                      u.height == L->V.H->TargetHeight && v.row_stride == L->V.H->TargetStride &&
+                      u.format == w64u_a1_texture_format(d->Srv[1][k].Format, &Bytes) && Di == 0 &&
+                      !(e->Flags & (W64RJ_D_PATTERN | W64RJ_D_SURFACE)), "draw %u: base texture %u: %ux%u stride %u",
+                      Di, k, (unsigned)u.width, (unsigned)u.height, (unsigned)v.row_stride);
+                w->BaseTex++;
+            } else if (s != NULL && s->Status == W64C_S_SURFACE) {
                 /* the miniport's copy of the surface (or the pass's pattern where it could not read it) */
                 ULONG x = 300 % s->W, yy = 300 / s->W + 7, Want = gSurfFail ?
                           w64rj_pattern(x, yy, s->W, s->H, Pass ? W64RJ_A1_SEED2 : W64RJ_A1_SEED1) :
@@ -1229,6 +1243,15 @@ static ULONG RunCapture(const char *Name, const W64U_CAPTURE *Cap, W64RJ_A1INFO 
     /* both targets: the sentinel until the GPU writes them */
     CHECK(((ULONG *)L.Cpu[L.V.H->TargetBuffer])[12345] == L.V.H->Sentinel &&
           ((ULONG *)L.Cpu[Info->Target2Buffer])[777] == L.V.H->Sentinel, "%s: sentinels", Name);
+    if (Cap->StepB) {
+        ULONG Pre = 0;
+        Cap = w64u_stepb_capture(Cap, &Pre);            /* (the draws as the build saw them: the preload first) */
+        CHECK(Cap != NULL && Pre == 1, "%s: step B capture", Name);
+        if (Cap == NULL) {
+            Unload(&L);
+            return 97;
+        }
+    }
     Walk(Cap, &L, &w);
     printf("%s: job %u bytes, %u buffers, %u relocations, %u records, stream %u instructions; %u of %u draws drawn "
            "(flags/why:", Name, Bytes, L.V.H->Buffers, L.V.H->Relocs, L.V.H->Records, L.V.H->StreamBytes / 8,
@@ -1782,17 +1805,26 @@ int main(int argc, char **argv)
     CHECK(Why == 0 && Info.Draw[0].Flags == (W64RJ_D_DRAWN | W64RJ_D_SURFACE), "surface fallback");
     FreeCapture(c);
 
-    /* the kept loop (UmdConfig KEEP): one pass where nothing stands in, the surface at its own pitch */
+    /* the kept loop (UmdConfig KEEP): this frame does not clear its target, so two passes still (r168: one pass
+       compared the pixels no draw touched as the pass's clear colour) */
     c = CaptureOfReport(&r, 3, &Found, &Unique);
     c->OnePass = 1;
     gSurfReads = 0;
-    Why = RunCapture("r152 with the surface, one pass", c, &Info, &Bytes);
-    CHECK(Why == 0 && Info.Passes == 1 && Info.Surfaces == 1 && gSurfReads == 1 &&
-          Info.Draw[0].Flags == (W64RJ_D_DRAWN | W64RJ_D_SURFACE), "one pass: why %u, %u passes, %u surfaces, %u "
-          "reads, draw 0 %x", Why, Info.Passes, Info.Surfaces, gSurfReads, Info.Draw[0].Flags);
+    Why = RunCapture("r152 with the surface, kept loop, no clear", c, &Info, &Bytes);
+    CHECK(Why == 0 && Info.Passes == 2 && Info.Surfaces == 1 && Info.Draw[0].Flags == (W64RJ_D_DRAWN | W64RJ_D_SURFACE),
+          "kept loop without a clear: why %u, %u passes, %u surfaces, draw 0 %x", Why, Info.Passes, Info.Surfaces,
+          Info.Draw[0].Flags);
+    /* step B: one pass, the preload first (from the base buffer), the surface at its own pitch, one sentinel fill */
+    c->StepB = 1;
+    gSurfReads = 0;
+    Why = RunCapture("r152 with the surface, step B", c, &Info, &Bytes);
+    CHECK(Why == 0 && Info.Passes == 1 && Info.Surfaces == 1 && gSurfReads == 1 && Info.Draws == c->Draws + 1 &&
+          Info.Draw[0].Flags == W64RJ_D_DRAWN && Info.Draw[1].Flags == (W64RJ_D_DRAWN | W64RJ_D_SURFACE),
+          "step B: why %u, %u passes, %u surfaces, %u reads, %u draws, draw 0 %x, draw 1 %x", Why, Info.Passes,
+          Info.Surfaces, gSurfReads, Info.Draws, Info.Draw[0].Flags, Info.Draw[1].Flags);
     {
         static UCHAR Job[W64U_REPLAY_BUF];
-        ULONG W2, n = w64u_replay_a1(c, Job, sizeof(Job), &W2), Surf = 0, Fills = 0;
+        ULONG W2, n = w64u_replay_a1(c, Job, sizeof(Job), &W2), Surf = 0, Fills = 0, Base = 0;
         W64RJ_VIEW V;
         if (n != 0 && w64rj_check(Job, n, &V) == 0) {
             const UCHAR *p = V.Rec;
@@ -1802,10 +1834,15 @@ int main(int argc, char **argv)
                 Fills += Rr->Type == W64RJ_R_FILL && Rr->A == W64RJ_P_WORD;
                 p += sizeof(*Rr) + (Rr->Type == W64RJ_R_DATA || Rr->Type == W64RJ_R_INFO ? ((Rr->Bytes + 7) & ~7u) : 0);
             }
+            for (i = 0; i < V.H->Buffers; i++) {
+                Base += V.Buf[i].Flags == W64RJ_B_BASE && V.Buf[i].Bytes == V.H->TargetStride * V.H->TargetHeight;
+            }
+            CHECK((V.H->Flags & (W64RJ_F_STEPB | W64RJ_F_CLEARS)) == W64RJ_F_STEPB, "step B: flags %x", V.H->Flags);
         }
-        CHECK(Surf == 1 && Fills == 1, "one pass: %u surface records at the surface's pitch, %u sentinel fills", Surf,
-              Fills);
+        CHECK(n != 0 && Surf == 1 && Fills == 1 && Base == 1, "step B: %u bytes, %u surface records at the surface's "
+              "pitch, %u sentinel fills, %u base buffers", n, Surf, Fills, Base);
     }
+    c->StepB = 0;
     if (getenv("W64UMD_BENCH") != NULL && atoi(getenv("W64UMD_BENCH")) > 0) {
         Bench(c, (ULONG)atoi(getenv("W64UMD_BENCH")));
     }

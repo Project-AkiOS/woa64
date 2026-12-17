@@ -69,6 +69,19 @@ extern BOOLEAN gFullWddm;
 extern ULONG   gWddmCaps;
 /* Parameters\UmdConfig: W64UMD_CFG_* handed to our user-mode driver (UMDRIVERPRIVATE), 0 when absent */
 extern ULONG   gUmdConfig;
+/*
+ * Parameters\SchedConfig (full mode): how submissions and the scanout are run. Absent: W64_SCHED_DEFAULT; 0: one
+ * node, the scanout on the worker that executes submissions, every block copied (the behaviour before it existed).
+ */
+extern ULONG   gSchedConfig;
+#define W64_SCHED_NODES         0x1u    /* several nodes, each with its own worker: dwm's devices on node 0, the
+                                           other processes' round robin on the rest (as the software adapter does) */
+#define W64_SCHED_SCAN_THREAD   0x2u    /* the scanout (copy to the panel, flip reports) on a thread of its own */
+#define W64_SCHED_SKIP_SAME     0x4u    /* the scanout skips 4-row blocks the panel already shows */
+#define W64_SCHED_BAND_PRIO     0x8u    /* the scanout's band helpers at the worker's priority (16), not 8 */
+#define W64_SCHED_DEFAULT       0xFu
+#define W64_SCHED_NODES_OF(c)   ((((c) >> 4) & 0xFu) == 0 ? 4u : (((c) >> 4) & 0xFu))   /* bits 4..7, 2..6 */
+#define W64_SCHED_BANDS_OF(c)   ((((c) >> 8) & 0xFu) == 0 ? 4u : (((c) >> 8) & 0xFu))   /* bits 8..11, 1..8 */
 
 /* framebuffer helpers of Woa64Display.c, for the full mode's scanout copy */
 VOID Woa64FbFill(PWOA64_DISPLAY Dev, ULONG Value);
@@ -99,6 +112,8 @@ NTSTATUS W64ReplayMark(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULONG6
 VOID     W64ReplayFlip(PVOID Alloc);
 BOOLEAN  W64ReplaySourceAddress(PVOID Alloc);
 VOID     W64ReplayScanout(const UCHAR *Va, ULONG Width, ULONG Height, ULONG Pitch, ULONG Bpp);
+/* step B (W64UMD_CFG_STEPB): the scanout worker, each whole flip it put on the panel (Alloc its allocation, a key) */
+VOID     W64ReplayBase(PVOID Alloc, const UCHAR *Va, ULONG Width, ULONG Height, ULONG Pitch, ULONG Bpp);
 /* cut 1: that flip is now on the panel, which has had PanelSeq writes (the scanout worker, after copying it) */
 VOID     W64ReplayOnPanel(LONG PanelSeq);
 /* the A2 follow-up: a process is going away (DxgkDdiDestroyProcess): no page of it stays locked by the replay */

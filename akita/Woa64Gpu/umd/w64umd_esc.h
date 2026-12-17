@@ -213,6 +213,12 @@ typedef struct W64UMD_JOB {
                                                also counted apart for the replays whose surfaces stayed the same from
                                                the mark to the frame's scanout and were read as they were then (a
                                                fair verdict while other processes draw) */
+#define W64UMD_CFG_STEPB        0x80000u    /* with LOOP and KEEP (step B, stage 1): the job draws its frame over the
+                                               earlier content of the frame's flip buffer (a preload draw from a copy
+                                               the scanout keeps of each flip buffer), and the scanout of that flip
+                                               puts the Mali's picture on the panel when it is ready in time and
+                                               within 1 of the rasterizer's; the rasterizer still draws every frame */
+#define W64UMD_CFG_STEPB_MARK   0x100000u   /* with STEPB: a green square at the panel's top right on Mali frames */
 /* N: bits 8..15 of UmdConfig, 0 = 30 */
 #define W64UMD_CFG_REPLAY_EVERY(c) ((((c) >> 8) & 0xFFu) != 0 ? (((c) >> 8) & 0xFFu) : 30u)
 
