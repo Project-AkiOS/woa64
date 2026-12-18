@@ -133,6 +133,8 @@ typedef struct _DEVICE_CONTEXT {
     FAST_MUTEX      CtlLock;           /* the controllers' state (Woa64ThermalCtl.h): both timers */
     PCALLBACK_OBJECT ChargeCb;         /* \Callback\Woa64Charge */
     PVOID           StopCbReg;         /* Woa64Battery's STOP, on the same object */
+    PCALLBACK_OBJECT BoostCb;          /* \Callback\Woa64Boost */
+    PVOID           BoostCbReg;
     volatile LONG   StopOnce;
     ULONG           CdvTraces;
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
@@ -661,9 +663,16 @@ VOID ThermTick(WDFTIMER Timer)
  * BIG no higher than its middle step; >= 85 C: every cluster; >= 92 C: every cluster at its lowest; lifted 5 C lower.
  * And Android's skin controllers' state per cluster (Woa64ThermalCtl.h: state n = n steps under the top), whichever
  * is lower; each look feeds the controllers what the cluster used (its step's power at its average busy share). At a
- * stop every cluster goes to its lowest step and the governor ends. Processors are matched to clusters by their MPIDR
+ * stop every cluster goes to its lowest step and the governor ends. While the screen moves (Woa64Display's messages on
+ * \Callback\Woa64Boost: the compositor shows one picture after the other) no cluster goes below Parameters\BoostShare
+ * percent of its top (default 80, 0: no such floor): drawing comes in bursts that a 500 ms average does not see (r184:
+ * 400 to 900 MHz while scrolling). The caps stay above the floor. The same messages raise the memory's clock (MIF, ACPM
+ * domain 0), which nobody else on Windows sets and the bootloader leaves at its least, 421 MHz (r188; drawing a
+ * 1440 x 3200 picture is bound by it): Parameters\BoostMifMhz (default 1716, 0: MIF left alone) while the screen moves,
+ * at once; back to the least only after MIF_DOWN_MS without a message (AkIOS: bursts of memory clock switches are to be
+ * avoided), and at once when the SoC is hot (level 2 and up). TMIF: MHz set, switches. Processors are matched to clusters by their MPIDR
  * (Aff1 = core 0-8), not by Windows' numbering. Traces: TCPU (core of each processor, a nibble each; count), TDVS
- * (clocks as the bootloader left them), TDVF (every 20 s: MHz L<<32|M<<16|B; changes<<32|level<<24|busiest shares),
+ * (clocks as the bootloader left them), TDVM (the memory's and the GPU's clocks, read only), TDVF (every 20 s: MHz L<<32|M<<16|B; changes<<32|level<<24 (bit 27: the floor is on)|busiest shares),
  * TDVX (given up: reads or sets failing).
  */
 #define WOA64_SYSREG(op0, op1, crn, crm, op2) \
@@ -704,6 +713,18 @@ static ULONG64 gWallRing[LOAD_WINDOW];
 static ULONG gRingAt, gRingFill;
 static LONG gHotLevel;
 static BOOLEAN gDvfsStarted, gDvfsOff;
+#define WOA64_BOOST_MSG     0x54534f4f42343657ULL       /* Woa64Boost's first argument; the second: for how many ms */
+#define BOOST_MAX_MS        1000
+static ULONG gBoostShare = 80;                          /* Parameters\BoostShare */
+static volatile LONG64 gBoostUntil;                     /* KeQueryInterruptTime's clock */
+static volatile LONG gBoosts;
+#define MIF_DOMAIN          0
+#define MIF_LEAST_MHZ       421
+#define MIF_TOP_MHZ         3744
+#define MIF_DOWN_MS         2000
+static ULONG gBoostMifMhz = 1716;                       /* Parameters\BoostMifMhz */
+static ULONG gMifNow, gMifSwitches, gMifFails;          /* MHz as last set (0: never touched) */
+static LONG64 gMifLowerSince;                           /* since when the least has been wanted (0: not) */
 static WOA64_PROC_PERF gPerf[MAXCPUS];
 static ULONG64 gRawA, gRawB;     /* bring-up: cpu 0 and 8 raw deltas (TDVR) */
 /* MHz packed (as TDVF), changes, failures, last level, looks, magic */
@@ -726,6 +747,19 @@ static ULONG DvfsGet(PDEVICE_CONTEXT Ctx, CLUSTER *C)
     Cmd[0] = C->Domain;
 
     return NT_SUCCESS(AcpmXfer(Ctx, DVFS_CHANNEL, Cmd)) ? Cmd[1] / 1000 : 0;
+}
+
+/* Bring-up, reads only: the clocks nobody on Windows sets, as ACPM reports them. TDVM: MIF (memory, domain 0) << 32 |
+   INT (1); G3D (8) << 32 | G3DL2 (7); MHz, 0 = no answer */
+static VOID DvfsOthers(PDEVICE_CONTEXT Ctx)
+{
+    CLUSTER D[4] = { { 0 }, { 1 }, { 8 }, { 7 } };
+    ULONG V[4], i;
+
+    for (i = 0; i < 4; i++) {
+        V[i] = DvfsGet(Ctx, &D[i]);
+    }
+    TRACE("TDVM", ((ULONG64)V[0] << 32) | V[1], ((ULONG64)V[2] << 32) | V[3]);
 }
 
 /* the level for a temperature: the highest threshold reached, kept while within Hyst of the one it is at */
@@ -822,6 +856,68 @@ static ULONG DvfsCap(const CLUSTER *C, ULONG Index, LONG Level)
     return Cap;
 }
 
+static BOOLEAN DvfsBoosted(VOID)
+{
+    return gBoostShare != 0 && (LONG64)KeQueryInterruptTime() < gBoostUntil;
+}
+
+/* Woa64Display: the screen is moving (DISPATCH_LEVEL at most). The first message of a movement brings the next look
+   forward; the others only keep the floor */
+static VOID BoostMsg(PVOID Context, PVOID Arg1, PVOID Arg2)
+{
+    PDEVICE_CONTEXT Ctx = (PDEVICE_CONTEXT)Context;
+    ULONG Ms = (ULONG)(ULONG_PTR)Arg2;
+    BOOLEAN Was = DvfsBoosted();
+
+    if ((ULONG64)(ULONG_PTR)Arg1 != WOA64_BOOST_MSG || gBoostShare == 0 || Ms == 0) {
+        return;
+    }
+    Ms = Ms > BOOST_MAX_MS ? BOOST_MAX_MS : Ms;
+    InterlockedExchange64(&gBoostUntil, (LONG64)KeQueryInterruptTime() + (LONG64)Ms * 10000);
+    if (!Was && gDvfsStarted && !gDvfsOff && !Ctx->Stopping) {
+        LONG N = InterlockedIncrement(&gBoosts);
+
+        if (N <= 3) {
+            TRACE("TBST", N, Ms);
+        }
+        WdfTimerStart(Ctx->DvfsTimer, 0);
+    }
+}
+
+/* the memory's clock: up at once while the screen moves, down after MIF_DOWN_MS, down at once when hot */
+static VOID DvfsMif(PDEVICE_CONTEXT Ctx, LONG Level)
+{
+    LONG64 Now = (LONG64)KeQueryInterruptTime();
+    ULONG Want = (DvfsBoosted() && Level < 2) ? gBoostMifMhz : MIF_LEAST_MHZ, Cmd[4] = { MIF_DOMAIN, 0, 0, 0 };
+
+    if (gBoostMifMhz == 0 || gMifFails >= 5 || (gMifNow == 0 && Want == MIF_LEAST_MHZ)) {
+        return;                     /* off, given up, or never raised: as the bootloader left it */
+    }
+    if (Want >= gMifNow || Level >= 2) {
+        gMifLowerSince = 0;
+    } else {
+        if (gMifLowerSince == 0) {
+            gMifLowerSince = Now;
+        }
+        if (Now - gMifLowerSince < (LONG64)MIF_DOWN_MS * 10000) {
+            return;
+        }
+    }
+    if (Want == gMifNow) {
+        return;
+    }
+    Cmd[1] = Want * 1000;
+    if (NT_SUCCESS(AcpmXfer(Ctx, DVFS_CHANNEL, Cmd))) {
+        gMifNow = Want;
+        gMifLowerSince = 0;
+        if (++gMifSwitches <= 8 || gMifSwitches % 50 == 0) {
+            TRACE("TMIF", Want, gMifSwitches);
+        }
+    } else if (++gMifFails >= 5) {
+        TRACE("TMIX", Want, gMifFails);
+    }
+}
+
 static VOID DvfsGovern(PDEVICE_CONTEXT Ctx, CLUSTER *C, LONG Share, ULONG Cap)
 {
     ULONG Want = 0, Target;
@@ -831,6 +927,9 @@ static VOID DvfsGovern(PDEVICE_CONTEXT Ctx, CLUSTER *C, LONG Share, ULONG Cap)
     }
     C->Share = Share;
     Target = (ULONG)C->Steps[C->NSteps - 1] * (ULONG)Share * 125 / 10000;
+    if (DvfsBoosted() && Target < (ULONG)C->Steps[C->NSteps - 1] * gBoostShare / 100) {
+        Target = (ULONG)C->Steps[C->NSteps - 1] * gBoostShare / 100;
+    }
     while (Want < C->NSteps - 1 && C->Steps[Want] < Target) {
         Want++;
     }
@@ -1142,6 +1241,9 @@ static VOID DvfsLook(PDEVICE_CONTEXT Ctx)
     for (i = 0; i < NCLUSTERS && !gDvfsOff; i++) {
         DvfsGovern(Ctx, &gClusters[i], Share[i], DvfsCap(&gClusters[i], i, Level));
     }
+    if (!gDvfsOff) {
+        DvfsMif(Ctx, Level);
+    }
     ExAcquireFastMutex(&Ctx->CtlLock);
     for (i = 0; i < NCLUSTERS; i++) {
         if (Avg[i] >= 0) {
@@ -1161,12 +1263,16 @@ static VOID DvfsLook(PDEVICE_CONTEXT Ctx)
     if (gLooks == 1501) {
         DvfsWho();
     }
+    if (gLooks == 5 || gLooks == 300 || gLooks == 600 || gLooks == 900 || gLooks == 1500) {
+        DvfsOthers(Ctx);
+    }
     if (gLooks == 50 || gLooks == 1500) {
         TRACE("TDVR", gRawA, gRawB);   /* cpu 0 busy<<32 | clock, cpu 8 busy<<32 | idle total; 100 ns, 500 ms */
     }
     if ((gLooks == 10 || gLooks % 200 == 0) && gDvfsTraces < 13) {
         gDvfsTraces++;
-        TRACE("TDVF", gDvfs[0], ((ULONG64)gChanges << 32) | ((ULONG64)(UCHAR)(Level | (W64tMaxSeverity(0) << 4)) << 24) |
+        TRACE("TDVF", gDvfs[0], ((ULONG64)gChanges << 32) | ((ULONG64)(UCHAR)(Level | (DvfsBoosted() ? 8 : 0) |
+              (W64tMaxSeverity(0) << 4)) << 24) |
               ((ULONG64)(UCHAR)gClusters[0].Share << 16) | ((ULONG64)(UCHAR)gClusters[1].Share << 8) |
               (UCHAR)gClusters[2].Share);
     }
@@ -1185,6 +1291,12 @@ VOID DvfsTick(WDFTIMER Timer)
                 if (DvfsSet(Ctx, &gClusters[i], gClusters[i].Steps[0])) {
                     gClusters[i].Now = 0;
                 }
+            }
+            if (gMifNow > MIF_LEAST_MHZ) {
+                ULONG Cmd[4] = { MIF_DOMAIN, MIF_LEAST_MHZ * 1000, 0, 0 };
+
+                (VOID)AcpmXfer(Ctx, DVFS_CHANNEL, Cmd);
+                gMifNow = MIF_LEAST_MHZ;
             }
             gDvfs[0] = DvfsPacked();
             TRACE("TDVZ", gDvfs[0], 0);
@@ -1233,6 +1345,22 @@ NTSTATUS ThermPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST T
         }
         TRACE("TCBK", ((ULONG64)(ULONG)Status << 32) | (ULONG)gTestShiftMc, (ULONG_PTR)Ctx->ChargeCb);
     }
+    if (Ctx->BoostCb == NULL) {
+        UNICODE_STRING Name;
+        OBJECT_ATTRIBUTES Oa;
+        NTSTATUS Status;
+
+        /* (permanent for the same reason; whichever driver comes first makes it) */
+        RtlInitUnicodeString(&Name, L"\\Callback\\Woa64Boost");
+        InitializeObjectAttributes(&Oa, &Name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE | OBJ_PERMANENT, NULL, NULL);
+        Status = ExCreateCallback(&Ctx->BoostCb, &Oa, TRUE, TRUE);
+        if (!NT_SUCCESS(Status)) {
+            Ctx->BoostCb = NULL;
+        } else {
+            Ctx->BoostCbReg = ExRegisterCallback(Ctx->BoostCb, BoostMsg, Ctx);
+        }
+        TRACE("TBCB", ((ULONG64)(ULONG)Status << 32) | gBoostShare, (ULONG_PTR)Ctx->BoostCbReg);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1244,6 +1372,14 @@ NTSTATUS ThermReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
     if (Ctx->StopCbReg != NULL) {
         ExUnregisterCallback(Ctx->StopCbReg);
         Ctx->StopCbReg = NULL;
+    }
+    if (Ctx->BoostCbReg != NULL) {
+        ExUnregisterCallback(Ctx->BoostCbReg);
+        Ctx->BoostCbReg = NULL;
+    }
+    if (Ctx->BoostCb != NULL) {
+        ObDereferenceObject(Ctx->BoostCb);
+        Ctx->BoostCb = NULL;
     }
     if (Ctx->ChargeCb != NULL) {
         ObDereferenceObject(Ctx->ChargeCb);
@@ -1327,6 +1463,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     NTSTATUS Status;
     DECLARE_CONST_UNICODE_STRING(Name, L"MonitorTrace");
     DECLARE_CONST_UNICODE_STRING(Shift, L"TestShiftC");
+    DECLARE_CONST_UNICODE_STRING(Boost, L"BoostShare");
+    DECLARE_CONST_UNICODE_STRING(BoostMif, L"BoostMifMhz");
 
     WDF_DRIVER_CONFIG_INIT(&Config, ThermDeviceAdd);
     Status = WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &Config, &Driver);
@@ -1340,6 +1478,14 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         Value = 0;
         if (NT_SUCCESS(WdfRegistryQueryULong(Key, &Shift, &Value)) && Value <= 30) {
             gTestShiftMc = (LONG)Value * 1000;      /* only ever hotter than real: never hides heat */
+        }
+        if (NT_SUCCESS(WdfRegistryQueryULong(Key, &Boost, &Value)) && Value <= 100) {
+            gBoostShare = Value;
+        }
+        Value = 0;
+        if (NT_SUCCESS(WdfRegistryQueryULong(Key, &BoostMif, &Value)) &&
+            (Value == 0 || (Value >= MIF_LEAST_MHZ && Value <= MIF_TOP_MHZ))) {
+            gBoostMifMhz = Value;
         }
         WdfRegistryClose(Key);
     }

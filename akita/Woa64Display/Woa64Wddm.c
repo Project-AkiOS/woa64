@@ -1840,6 +1840,34 @@ static BOOLEAN PerfIsDwm(PEPROCESS Process)
     return Name != NULL && Name[0] == 'd' && Name[1] == 'w' && Name[2] == 'm' && Name[3] == '.';
 }
 
+/*
+ * The screen is moving: dwm's flip came within BOOST_GAP_MS of its last one. Woa64Thermal then keeps the processors'
+ * clocks up for BOOST_MS (\Callback\Woa64Boost: the message, the time); a single new picture (the clock, a tile) does
+ * not ask for it.
+ */
+#define WOA64_BOOST_MSG     0x54534f4f42343657ULL
+#define BOOST_GAP_MS        250
+#define BOOST_MS            400
+static PCALLBACK_OBJECT gBoostCb;
+
+static VOID BoostOpen(VOID)
+{
+    UNICODE_STRING Name;
+    OBJECT_ATTRIBUTES Oa;
+    NTSTATUS Status;
+
+    if (gBoostCb != NULL) {
+        return;
+    }
+    RtlInitUnicodeString(&Name, L"\\Callback\\Woa64Boost");
+    InitializeObjectAttributes(&Oa, &Name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE | OBJ_PERMANENT, NULL, NULL);
+    Status = ExCreateCallback(&gBoostCb, &Oa, TRUE, TRUE);
+    if (!NT_SUCCESS(Status)) {
+        gBoostCb = NULL;
+    }
+    TRACE("FBST", Status, gBoostCb);
+}
+
 /* Present(flip) (PASSIVE_LEVEL, the presenting thread) */
 static VOID PerfPresent(PVOID Alloc)
 {
@@ -1858,7 +1886,12 @@ static VOID PerfPresent(PVOID Alloc)
     KeReleaseSpinLock(&gPerfLock, Old);
     if (PerfIsDwm(PsGetCurrentProcess())) {
         if (gPerfLastDwm != 0) {
-            PerfAdd(PERF_DWM_PRESENT, PerfUs(gPerfLastDwm, Now));
+            ULONG Gap = PerfUs(gPerfLastDwm, Now);
+
+            PerfAdd(PERF_DWM_PRESENT, Gap);
+            if (Gap < BOOST_GAP_MS * 1000 && gBoostCb != NULL) {
+                ExNotifyCallback(gBoostCb, (PVOID)(ULONG_PTR)WOA64_BOOST_MSG, (PVOID)(ULONG_PTR)BOOST_MS);
+            }
         }
         gPerfLastDwm = Now;
     }
@@ -3066,6 +3099,7 @@ NTSTATUS Woa64FullAdd(PWOA64_DISPLAY Dev)
     }
     RtlZeroMemory(F, sizeof(*F));
     F->Dev = Dev;
+    BoostOpen();
     F->Sched = gSchedConfig;
     F->Nodes = (F->Sched & W64_SCHED_NODES) ? min(max(W64_SCHED_NODES_OF(F->Sched), 2u), W64_NODES_MAX) : 1;
     F->Bands = min(max(W64_SCHED_BANDS_OF(F->Sched), 1u), W64_BANDS_MAX);

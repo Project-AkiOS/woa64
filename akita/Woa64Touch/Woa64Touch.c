@@ -812,9 +812,41 @@ static VOID MapPoint(PDEVICE_CONTEXT Ctx, ULONG X, ULONG Y, USHORT *Hx, USHORT *
     *Hy = (USHORT)Y;
 }
 
+/*
+ * A finger is on the screen: Woa64Thermal keeps the processors' and the memory's clocks up for TOUCH_BOOST_MS from
+ * each report (\Callback\Woa64Boost: the message, the time), so the first picture after a touch is not drawn at the
+ * idle clocks (r189: a third of a second for it). Woa64Display's messages carry on while pictures follow.
+ */
+#define WOA64_BOOST_MSG     0x54534f4f42343657ULL
+#define TOUCH_BOOST_MS      600
+static PCALLBACK_OBJECT gBoostCb;
+static BOOLEAN gBoostTried;
+
+static VOID TouchBoost(VOID)
+{
+    if (!gBoostTried && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        UNICODE_STRING Name;
+        OBJECT_ATTRIBUTES Oa;
+
+        gBoostTried = TRUE;
+        RtlInitUnicodeString(&Name, L"\\Callback\\Woa64Boost");
+        InitializeObjectAttributes(&Oa, &Name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE | OBJ_PERMANENT, NULL, NULL);
+        if (!NT_SUCCESS(ExCreateCallback(&gBoostCb, &Oa, TRUE, TRUE))) {
+            gBoostCb = NULL;
+        }
+    }
+    if (gBoostCb != NULL) {
+        ExNotifyCallback(gBoostCb, (PVOID)(ULONG_PTR)WOA64_BOOST_MSG, (PVOID)(ULONG_PTR)TOUCH_BOOST_MS);
+    }
+}
+
 static VOID GoodixReport(PDEVICE_CONTEXT Ctx, const UCHAR *Touches, ULONG Count)
 {
     ULONG i, id;
+
+    if (Count != 0) {
+        TouchBoost();
+    }
 
     for (id = 0; id < GOODIX_MAX_TOUCHES; id++) {
         Ctx->Contact[id].Seen = FALSE;
