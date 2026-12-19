@@ -240,6 +240,8 @@ NTSYSAPI NTSTATUS NTAPI ZwFreeVirtualMemory(_In_ HANDLE ProcessHandle, _Inout_ P
 #define W64_ESC_REVISION_SIZE   8u
 #define W64_ESC_CTX_REGISTER    4u
 #define W64_ESC_CTX_SIZE        0x20u
+#define W64_ESC_CTX_REGISTER2   7u      /* build 22000 on */
+#define W64_ESC_CTX2_SIZE       0x30u
 
 /* allocation data flags the UMD (or a kernel standard allocation of that format) sets */
 #define W64_UMF_KERNEL_PRIMARY  0x0001u
@@ -5963,9 +5965,19 @@ static NTSTATUS APIENTRY W64Escape(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_E
         Status = gWddmCaps != 1 ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
         TRACE_FEW("ESC6", Size, Status);
         break;
-    case 7:
-        Status = STATUS_NOT_SUPPORTED;
-        TRACE_ONCE("ESCW", Code, Size);
+    case W64_ESC_CTX_REGISTER2:
+        /* Windows 11's rasterizer registers a virtual context this way: escape 4's fields, answered with the length
+           of the command area the kernel side keeps for the context (+28), which the UMD maps its own one by */
+        if (Size == W64_ESC_CTX2_SIZE && p->hContext != NULL) {
+            Status = EscRegisterContext(p, Buf);
+            if (NT_SUCCESS(Status)) {
+                ULONG Length = PAGE_SIZE;
+                RtlCopyMemory(Buf + 0x28, &Length, sizeof(Length));
+            }
+        } else {
+            Status = STATUS_INVALID_PARAMETER;
+        }
+        TRACE_FEW("ESC7", *(ULONG64 *)(Buf + 0x10), ((ULONG64)*(ULONG *)(Buf + 0x18) << 32) | (ULONG)Status);
         break;
     default:
         Status = STATUS_NOT_SUPPORTED;
