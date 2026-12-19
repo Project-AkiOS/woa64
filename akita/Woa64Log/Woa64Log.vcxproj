@@ -13,7 +13,7 @@
   <PropertyGroup Label="Globals">
     <ProjectGuid>{5C2B8E14-6D3F-4A7B-9E01-2F8C4D6A1B73}</ProjectGuid>
     <RootNamespace>Woa64Log</RootNamespace>
-    <WindowsTargetPlatformVersion>10.0.16299.0</WindowsTargetPlatformVersion>
+    <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
     <Configuration Condition="'$(Configuration)' == ''">Release</Configuration>
     <Platform Condition="'$(Platform)' == ''">ARM64</Platform>
   </PropertyGroup>
@@ -35,7 +35,7 @@
     <OutDir>$(SolutionDir)build\$(Platform)\$(Configuration)\</OutDir>
     <IntDir>$(SolutionDir)build\obj\$(Platform)\$(Configuration)\$(ProjectName)\</IntDir>
     <TargetName>Woa64Log</TargetName>
-    <!-- the 16299 Inf2Cat has no ARM64 OS target; the driver is added to the offline image -->
+    <!-- the driver is added to the offline image -->
     <EnableInf2cat>false</EnableInf2cat>
   </PropertyGroup>
   <ItemDefinitionGroup>

@@ -571,7 +571,7 @@ static BOOLEAN FwFromVendor(VOID)
     }
     if (Size >= 0x14 && Size <= FW_MOST) {
         gFwSize = (ULONG)Size;
-        gFw = (UCHAR *)ExAllocatePoolWithTag(NonPagedPoolNx, gFwSize, POOL_TAG);
+        gFw = (UCHAR *)ExAllocatePool2 (POOL_FLAG_NON_PAGED, gFwSize, POOL_TAG);
         if (gFw != NULL) {
             IO_STATUS_BLOCK Io;
             LARGE_INTEGER At;
@@ -2052,7 +2052,7 @@ static NTSTATUS KiVmCreate(PVOID Device, W64CSF_VM **Vm)
 
     UNREFERENCED_PARAMETER(Device);
     *Vm = NULL;
-    C = (PGPU_CLIENT)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(GPU_CLIENT), POOL_TAG);
+    C = (PGPU_CLIENT)ExAllocatePool2 (POOL_FLAG_NON_PAGED, sizeof(GPU_CLIENT), POOL_TAG);
     if (C == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -2391,7 +2391,7 @@ VOID GpuIoctl(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLength, size_t InLen
             } else {
                 /* (METHOD_BUFFERED: one system buffer for both: the input copied out before the output is written) */
                 W64GPU_COMPUTE Copy = *J;
-                UCHAR *Shader = (UCHAR *)ExAllocatePoolWithTag(NonPagedPoolNx, Copy.ShaderBytes +
+                UCHAR *Shader = (UCHAR *)ExAllocatePool2 (POOL_FLAG_NON_PAGED, Copy.ShaderBytes +
                                                                Copy.PushQwords * 8 + Copy.InBytes + 8, POOL_TAG);
 
                 Status = WdfRequestRetrieveOutputBuffer(Request, sizeof(W64GPU_RESULT) + Copy.OutBytes, &OutBuf, NULL);

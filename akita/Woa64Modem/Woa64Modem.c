@@ -1182,7 +1182,7 @@ static NTSTATUS ReadWholeFile(PCWSTR Name, ULONG Least, ULONG Most, UCHAR **Data
         ZwClose(File);
         return STATUS_FILE_INVALID;
     }
-    Buffer = (UCHAR *)ExAllocatePoolWithTag(PagedPool, (SIZE_T)Bytes + 8, POOL_TAG);
+    Buffer = (UCHAR *)ExAllocatePool2 (POOL_FLAG_PAGED, (SIZE_T)Bytes + 8, POOL_TAG);
     if (Buffer == NULL) {
         ZwClose(File);
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -1676,7 +1676,7 @@ static BOOLEAN HandoverBuild(UCHAR *Block, ULONG *Found)
 
     *Found = 0;
     RtlZeroMemory(Block, IPC_HANDOVER_SIZE);
-    Q = (WOA64_FIRMWARE_TABLE_QUERY *)ExAllocatePoolWithTag(PagedPool, QuerySize, POOL_TAG);
+    Q = (WOA64_FIRMWARE_TABLE_QUERY *)ExAllocatePool2 (POOL_FLAG_PAGED, QuerySize, POOL_TAG);
     if (Q == NULL) {
         return FALSE;
     }
@@ -1762,7 +1762,7 @@ static NTSTATUS HandoverGet(UCHAR **Block, ULONG *Source)
 
     *Block = NULL;
     *Source = 0;
-    Built = (UCHAR *)ExAllocatePoolWithTag(PagedPool, IPC_HANDOVER_SIZE, POOL_TAG);
+    Built = (UCHAR *)ExAllocatePool2 (POOL_FLAG_PAGED, IPC_HANDOVER_SIZE, POOL_TAG);
     if (Built == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -1842,7 +1842,7 @@ static void FwProbe(void)
     if (M.FwSource == 0 || M.FwSize == 0) {
         return;
     }
-    Buffer = (UCHAR *)ExAllocatePoolWithTag(PagedPool, Step, POOL_TAG);
+    Buffer = (UCHAR *)ExAllocatePool2 (POOL_FLAG_PAGED, Step, POOL_TAG);
     if (Buffer == NULL) {
         return;
     }
@@ -2661,10 +2661,10 @@ static void ModemRun(void)
         return;
     }
     if (M.Frame == NULL) {
-        M.Frame = (UCHAR *)ExAllocatePoolWithTag(PagedPool, FRAME_HEADER + 16 + DOWNLOAD_CHUNK + 8, POOL_TAG);
-        M.Chunk = (UCHAR *)ExAllocatePoolWithTag(PagedPool, DOWNLOAD_CHUNK, POOL_TAG);
-        M.Payload = (UCHAR *)ExAllocatePoolWithTag(PagedPool, PAYLOAD_MOST, POOL_TAG);
-        M.Rfs.Data = (UCHAR *)ExAllocatePoolWithTag(PagedPool, RFS_MAX_FILE, POOL_TAG);
+        M.Frame = (UCHAR *)ExAllocatePool2 (POOL_FLAG_PAGED, FRAME_HEADER + 16 + DOWNLOAD_CHUNK + 8, POOL_TAG);
+        M.Chunk = (UCHAR *)ExAllocatePool2 (POOL_FLAG_PAGED, DOWNLOAD_CHUNK, POOL_TAG);
+        M.Payload = (UCHAR *)ExAllocatePool2 (POOL_FLAG_PAGED, PAYLOAD_MOST, POOL_TAG);
+        M.Rfs.Data = (UCHAR *)ExAllocatePool2 (POOL_FLAG_PAGED, RFS_MAX_FILE, POOL_TAG);
     }
     if (M.Frame == NULL || M.Chunk == NULL || M.Payload == NULL || M.Rfs.Data == NULL) {
         Failed(1, 1, 0);
@@ -2708,7 +2708,7 @@ static void ModemRun(void)
         Failed(1, (ULONG)Nt, 0);
         return;
     }
-    Boot = (UCHAR *)ExAllocatePoolWithTag(PagedPool, M.Toc[1].Size, POOL_TAG);
+    Boot = (UCHAR *)ExAllocatePool2 (POOL_FLAG_PAGED, M.Toc[1].Size, POOL_TAG);
     if (Boot == NULL || !NT_SUCCESS(FwRead(M.Toc[1].FileOffset, Boot, M.Toc[1].Size))) {
         if (Boot != NULL) {
             ExFreePoolWithTag(Boot, POOL_TAG);
@@ -3129,8 +3129,8 @@ NTSTATUS ModemPrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST T
     UNREFERENCED_PARAMETER(Translated);
     TRACE("MPRP", M.Steps, 0);
     if (M.Rx == NULL) {
-        M.Rx = (SLOT *)ExAllocatePoolWithTag(PagedPool, RX_SLOTS * sizeof(SLOT), POOL_TAG);
-        M.Tx = (SLOT *)ExAllocatePoolWithTag(PagedPool, TX_SLOTS * sizeof(SLOT), POOL_TAG);
+        M.Rx = (SLOT *)ExAllocatePool2 (POOL_FLAG_PAGED, RX_SLOTS * sizeof(SLOT), POOL_TAG);
+        M.Tx = (SLOT *)ExAllocatePool2 (POOL_FLAG_PAGED, TX_SLOTS * sizeof(SLOT), POOL_TAG);
     }
     if (M.Steps != 0) {
         (void)ModemStart(M.Steps);                  /* (a thread that could not start: the device does nothing) */

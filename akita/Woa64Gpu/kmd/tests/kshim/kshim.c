@@ -93,6 +93,20 @@ static int Fail(LONG *Countdown)
     return 0;
 }
 
+PVOID ExAllocatePoolWithTag(POOL_TYPE Type, SIZE_T Bytes, ULONG Tag);
+
+PVOID ExAllocatePool2(POOL_FLAGS Flags, SIZE_T Bytes, ULONG Tag)
+{
+    PVOID P = ExAllocatePoolWithTag(NonPagedPoolNx, Bytes, Tag);
+
+    (void)Flags;
+
+    if (P != NULL) {
+        memset(P, 0, Bytes);
+    }
+    return P;
+}
+
 PVOID ExAllocatePoolWithTag(POOL_TYPE Type, SIZE_T Bytes, ULONG Tag)
 {
     PVOID P;

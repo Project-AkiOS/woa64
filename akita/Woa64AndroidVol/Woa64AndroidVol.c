@@ -424,7 +424,7 @@ static ULONG LpAll(ULONG64 SuperOffset, ULONG64 SuperBytes)
     if (MetaMost < 256 || MetaMost > LP_METADATA_MOST) {
         return __LINE__;
     }
-    Meta = (UCHAR *)ExAllocatePoolWithTag(PagedPool, MetaMost, AV_TAG);
+    Meta = (UCHAR *)ExAllocatePool2 (POOL_FLAG_PAGED, MetaMost, AV_TAG);
     if (Meta == NULL) {
         return __LINE__;
     }
@@ -511,7 +511,7 @@ static BOOLEAN Scan(VOID)
 {
     const ULONG Bytes = (ULONG)FIELD_OFFSET(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry) +
                         LAYOUT_ENTRIES * (ULONG)sizeof(PARTITION_INFORMATION_EX);
-    DRIVE_LAYOUT_INFORMATION_EX *Layout = (DRIVE_LAYOUT_INFORMATION_EX *)ExAllocatePoolWithTag(PagedPool, Bytes, AV_TAG);
+    DRIVE_LAYOUT_INFORMATION_EX *Layout = (DRIVE_LAYOUT_INFORMATION_EX *)ExAllocatePool2 (POOL_FLAG_PAGED, Bytes, AV_TAG);
     BOOLEAN Done = FALSE;
     ULONG Disk, i, g;
 
@@ -676,7 +676,7 @@ static NTSTATUS StList(HANDLE Dir, PCWSTR Mask, ULONG *Count, ULONG *Dirs, UCHAR
 static VOID SelfTest(VOID)
 {
     const ULONG Bytes = 0x4000;
-    UCHAR *Buffer = (UCHAR *)ExAllocatePoolWithTag(PagedPool, Bytes, AV_TAG);
+    UCHAR *Buffer = (UCHAR *)ExAllocatePool2 (POOL_FLAG_PAGED, Bytes, AV_TAG);
     HANDLE Dir, File, Again, Section;
     IO_STATUS_BLOCK Io;
     NTSTATUS Status, S2;
@@ -817,7 +817,7 @@ static VOID Worker(PVOID Context)
     UNREFERENCED_PARAMETER(Context);
     LoadFs(L"Woa64Ext4");
     LoadFs(L"Woa64F2fs");
-    gBounce = (UCHAR *)ExAllocatePoolWithTag(NonPagedPoolNx, BOUNCE_BYTES, AV_TAG);
+    gBounce = (UCHAR *)ExAllocatePool2 (POOL_FLAG_NON_PAGED, BOUNCE_BYTES, AV_TAG);
     for (Try = 0; gBounce != NULL && Try < SCAN_TRIES; Try++) {
         if (Scan()) {
             break;

@@ -800,7 +800,7 @@ static NTSTATUS EscUmdChunk(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User)
         UMD_TRACE("UMDX", 4, Size);
         return STATUS_INVALID_PARAMETER;
     }
-    C = (W64UMD_CHUNK *)ExAllocatePoolWithTag(NonPagedPoolNx, Size, 'U46W');
+    C = (W64UMD_CHUNK *)ExAllocatePool2 (POOL_FLAG_NON_PAGED, Size, 'U46W');
     if (C == NULL) {
         return STATUS_NO_MEMORY;
     }
@@ -863,8 +863,8 @@ static NTSTATUS EscUmdChunk(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User)
         if (!Need) {
             break;
         }
-        Work = (UCHAR *)ExAllocatePoolWithTag(NonPagedPoolNx, W64UMD_REPORT_LIMIT, 'U46W');
-        Done = (UCHAR *)ExAllocatePoolWithTag(NonPagedPoolNx, W64UMD_REPORT_LIMIT, 'U46W');
+        Work = (UCHAR *)ExAllocatePool2 (POOL_FLAG_NON_PAGED, W64UMD_REPORT_LIMIT, 'U46W');
+        Done = (UCHAR *)ExAllocatePool2 (POOL_FLAG_NON_PAGED, W64UMD_REPORT_LIMIT, 'U46W');
         if (Work == NULL || Done == NULL) {
             Status = STATUS_NO_MEMORY;
             break;
@@ -922,7 +922,7 @@ static NTSTATUS EscUmdCensus(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User)
         UMD_TRACE("UMDX", 1, Size);
         return STATUS_INVALID_PARAMETER;
     }
-    C = (W64UMD_CENSUS *)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*C), 'U46W');
+    C = (W64UMD_CENSUS *)ExAllocatePool2 (POOL_FLAG_NON_PAGED, sizeof(*C), 'U46W');
     if (C == NULL) {
         return STATUS_NO_MEMORY;
     }
@@ -1055,7 +1055,7 @@ static BOOLEAN UmdFile(ULONG Dump)
     NTSTATUS Status;
     KIRQL Irql;
 
-    B = (UCHAR *)ExAllocatePoolWithTag(NonPagedPoolNx, Max, 'U46W');
+    B = (UCHAR *)ExAllocatePool2 (POOL_FLAG_NON_PAGED, Max, 'U46W');
     if (B == NULL) {
         UMD_TRACE("UMFW", ((ULONG64)Dump << 32) | (ULONG)STATUS_NO_MEMORY, 0);
         return FALSE;
@@ -1124,7 +1124,7 @@ static VOID DumpUmdCensus(BOOLEAN Final)
     KIRQL Irql;
 
     Detailed = !UmdFile(Final ? 2 : 1) && !Final;
-    P = (W64_UMD_SNAP *)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*P), 'U46W');
+    P = (W64_UMD_SNAP *)ExAllocatePool2 (POOL_FLAG_NON_PAGED, sizeof(*P), 'U46W');
     if (P == NULL) {
         return;
     }
@@ -1689,7 +1689,7 @@ static PUCHAR MapSegAs(W64_FULL *F, ULONG Seg, LONGLONG Addr, ULONG64 Size, W64_
     }
 
     /* an MDL describing those pages, mapped for the duration of one packet */
-    Mdl = (PMDL)ExAllocatePoolWithTag(NonPagedPoolNx, MmSizeOfMdl((PVOID)(ULONG_PTR)(Off & (PAGE_SIZE - 1)),
+    Mdl = (PMDL)ExAllocatePool2 (POOL_FLAG_NON_PAGED, MmSizeOfMdl((PVOID)(ULONG_PTR)(Off & (PAGE_SIZE - 1)),
                                                                   (SIZE_T)Size), WOA64_TAG);
     if (Mdl == NULL) {
         return NULL;
@@ -1951,7 +1951,7 @@ static VOID PerfWrite(VOID)
     RtlZeroMemory(gPerf[0], sizeof(gPerf[0]));
     gPerfPeriodQpc = Now;
     KeReleaseSpinLock(&gPerfLock, Old);
-    T = (CHAR *)ExAllocatePoolWithTag(PagedPool, Size, WOA64_TAG);
+    T = (CHAR *)ExAllocatePool2 (POOL_FLAG_PAGED, Size, WOA64_TAG);
     if (T == NULL) {
         return;
     }
@@ -3093,7 +3093,7 @@ NTSTATUS Woa64FullAdd(PWOA64_DISPLAY Dev)
     PHYSICAL_ADDRESS Low, High, Boundary;
     SIZE_T Size;
 
-    F = (W64_FULL *)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*F), WOA64_TAG);
+    F = (W64_FULL *)ExAllocatePool2 (POOL_FLAG_NON_PAGED, sizeof(*F), WOA64_TAG);
     if (F == NULL) {
         return STATUS_NO_MEMORY;
     }
@@ -3116,7 +3116,7 @@ NTSTATUS Woa64FullAdd(PWOA64_DISPLAY Dev)
             KeInitializeSpinLock(&N->QueueLock);
             ExInitializeFastMutex(&N->ExecMutex);
             KeInitializeEvent(&N->WorkEvent, SynchronizationEvent, FALSE);
-            N->Scratch = (PUCHAR)ExAllocatePoolWithTag(NonPagedPoolNx, W64_DMA_SIZE, WOA64_TAG);
+            N->Scratch = (PUCHAR)ExAllocatePool2 (POOL_FLAG_NON_PAGED, W64_DMA_SIZE, WOA64_TAG);
             if (N->Scratch == NULL) {
                 while (i-- > 0) {
                     ExFreePoolWithTag(F->Node[i].Scratch, WOA64_TAG);
@@ -3128,7 +3128,7 @@ NTSTATUS Woa64FullAdd(PWOA64_DISPLAY Dev)
     }
     ExInitializeFastMutex(&F->ScanLock);
     KeInitializeEvent(&F->ScanEvent, SynchronizationEvent, FALSE);
-    F->BlockHash = (ULONG64 *)ExAllocatePoolWithTag(NonPagedPoolNx, W64_BLOCKS_MAX * sizeof(ULONG64), WOA64_TAG);
+    F->BlockHash = (ULONG64 *)ExAllocatePool2 (POOL_FLAG_NON_PAGED, W64_BLOCKS_MAX * sizeof(ULONG64), WOA64_TAG);
     if (!gSysInit) {
         ExInitializeResourceLite(&gSysLock);
         InitializeListHead(&gSysList);
@@ -3139,7 +3139,7 @@ NTSTATUS Woa64FullAdd(PWOA64_DISPLAY Dev)
     KeInitializeDpc(&F->WakeDpc, W64WakeDpc, F);
 
     F->ApPages = W64_APERTURE_SIZE >> PAGE_SHIFT;
-    F->ApPfn = (PPFN_NUMBER)ExAllocatePoolWithTag(NonPagedPoolNx, (SIZE_T)F->ApPages * sizeof(PFN_NUMBER), WOA64_TAG);
+    F->ApPfn = (PPFN_NUMBER)ExAllocatePool2 (POOL_FLAG_NON_PAGED, (SIZE_T)F->ApPages * sizeof(PFN_NUMBER), WOA64_TAG);
     if (F->ApPfn == NULL) {
         FullFree(F);
         return STATUS_NO_MEMORY;
@@ -3676,7 +3676,7 @@ static NTSTATUS APIENTRY W64CreateDevice(IN_CONST_HANDLE hAdapter, INOUT_PDXGKAR
         return STATUS_INVALID_PARAMETER;
     }
     Flags = pCreateDevice->Flags.Value;      /* shares its storage with the obsolete pInfo: read it first */
-    D = (W64_DEVICE *)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*D), WOA64_TAG);
+    D = (W64_DEVICE *)ExAllocatePool2 (POOL_FLAG_NON_PAGED, sizeof(*D), WOA64_TAG);
     if (D == NULL) {
         return STATUS_NO_MEMORY;
     }
@@ -4016,7 +4016,7 @@ static NTSTATUS APIENTRY W64CreateAllocation(IN_CONST_HANDLE hAdapter,
             /* described by the software rasterizer UMD: lockable system memory behind the aperture */
             const W64_UM_ALLOC_DATA *U = (const W64_UM_ALLOC_DATA *)Ai->pPrivateDriverData;
 
-            A = (W64_ALLOC *)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*A), WOA64_TAG);
+            A = (W64_ALLOC *)ExAllocatePool2 (POOL_FLAG_NON_PAGED, sizeof(*A), WOA64_TAG);
             if (A == NULL) {
                 TRACE_FEW("CALX", STATUS_NO_MEMORY, __LINE__);
                 FreeAllocations(F, p, i);
@@ -4066,7 +4066,7 @@ static NTSTATUS APIENTRY W64CreateAllocation(IN_CONST_HANDLE hAdapter,
             FreeAllocations(F, p, i);
             return STATUS_INVALID_PARAMETER;
         }
-        A = (W64_ALLOC *)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*A), WOA64_TAG);
+        A = (W64_ALLOC *)ExAllocatePool2 (POOL_FLAG_NON_PAGED, sizeof(*A), WOA64_TAG);
         if (A == NULL) {
             TRACE_FEW("CALX", STATUS_NO_MEMORY, __LINE__);
             FreeAllocations(F, p, i);
@@ -4112,7 +4112,7 @@ static NTSTATUS APIENTRY W64CreateAllocation(IN_CONST_HANDLE hAdapter,
                   (I->Surf.Size << 8) | I->SegmentSet);
     }
     if (p->Flags.Resource && p->hResource == NULL) {
-        Res = (W64_RESOURCE *)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*Res), WOA64_TAG);
+        Res = (W64_RESOURCE *)ExAllocatePool2 (POOL_FLAG_NON_PAGED, sizeof(*Res), WOA64_TAG);
         if (Res == NULL) {
             TRACE_FEW("CALX", STATUS_NO_MEMORY, __LINE__);
             FreeAllocations(F, p, p->NumAllocations);
@@ -4600,7 +4600,7 @@ static NTSTATUS APIENTRY W64OpenAllocation(IN_CONST_HANDLE hDevice, IN_CONST_PDX
             Status = STATUS_INVALID_PARAMETER;
             break;
         }
-        O = (W64_OPENALLOC *)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*O), WOA64_TAG);
+        O = (W64_OPENALLOC *)ExAllocatePool2 (POOL_FLAG_NON_PAGED, sizeof(*O), WOA64_TAG);
         if (O == NULL) {
             Status = STATUS_NO_MEMORY;
             break;
@@ -4666,7 +4666,7 @@ static NTSTATUS APIENTRY W64CreateContext(IN_CONST_HANDLE hDevice, INOUT_PDXGKAR
                   STATUS_INVALID_PARAMETER);
         return STATUS_INVALID_PARAMETER;
     }
-    C = (W64_CONTEXT *)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*C), WOA64_TAG);
+    C = (W64_CONTEXT *)ExAllocatePool2 (POOL_FLAG_NON_PAGED, sizeof(*C), WOA64_TAG);
     if (C == NULL) {
         return STATUS_NO_MEMORY;
     }

@@ -78,6 +78,10 @@ typedef struct _MDL {
 } MDL, *PMDL;
 
 PVOID ExAllocatePoolWithTag(POOL_TYPE Type, SIZE_T Bytes, ULONG Tag);
+typedef ULONG64 POOL_FLAGS;
+#define POOL_FLAG_NON_PAGED 0x0000000000000040ULL
+#define POOL_FLAG_PAGED     0x0000000000000100ULL
+PVOID ExAllocatePool2(POOL_FLAGS Flags, SIZE_T Bytes, ULONG Tag);   /* zeroed, as the kernel's is */
 VOID ExFreePoolWithTag(PVOID P, ULONG Tag);
 VOID ExFreePool(PVOID P);
 #define RtlZeroMemory(d, n) memset((d), 0, (n))

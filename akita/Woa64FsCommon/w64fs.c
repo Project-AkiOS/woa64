@@ -327,13 +327,13 @@ static NTSTATUS Resolve(VCB *Vcb, char *Path, BOOLEAN FollowLast, W64FS_STAT *Ou
 
 static FCB *FcbNew(VCB *Vcb, const W64FS_STAT *St, const UNICODE_STRING *Path)
 {
-    FCB *Fcb = (FCB *)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(FCB), W64FS_TAG);
+    FCB *Fcb = (FCB *)ExAllocatePool2 (POOL_FLAG_NON_PAGED, sizeof(FCB), W64FS_TAG);
 
     if (Fcb == NULL) {
         return NULL;
     }
     RtlZeroMemory(Fcb, sizeof(*Fcb));
-    Fcb->Path.Buffer = (PWCH)ExAllocatePoolWithTag(PagedPool, Path->Length + sizeof(WCHAR), W64FS_TAG);
+    Fcb->Path.Buffer = (PWCH)ExAllocatePool2 (POOL_FLAG_PAGED, Path->Length + sizeof(WCHAR), W64FS_TAG);
     if (Fcb->Path.Buffer == NULL) {
         ExFreePoolWithTag(Fcb, W64FS_TAG);
         return NULL;
@@ -449,8 +449,8 @@ static NTSTATUS Create(VCB *Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
     /* the whole path from the root, in UTF-16 then UTF-8 */
     Base = RelFcb != NULL ? RelFcb->Path.Length : 0;
     Full.MaximumLength = (USHORT)min(0xfff0u, Base + sizeof(WCHAR) + Name.Length + sizeof(WCHAR));
-    Full.Buffer = (PWCH)ExAllocatePoolWithTag(PagedPool, Full.MaximumLength, W64FS_TAG);
-    Path = (char *)ExAllocatePoolWithTag(PagedPool, 2 * PATH_BYTES, W64FS_TAG);
+    Full.Buffer = (PWCH)ExAllocatePool2 (POOL_FLAG_PAGED, Full.MaximumLength, W64FS_TAG);
+    Path = (char *)ExAllocatePool2 (POOL_FLAG_PAGED, 2 * PATH_BYTES, W64FS_TAG);
     if (Full.Buffer == NULL || Path == NULL) {
         Status = STATUS_INSUFFICIENT_RESOURCES;
         goto Done;
@@ -580,7 +580,7 @@ static NTSTATUS Read(VCB *Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
         }
     } else {
         Buffer = NULL;                              /* the caller's own buffer: through a buffer of ours */
-        Temp = (UCHAR *)ExAllocatePoolWithTag(PagedPool, BOUNCE_BYTES, W64FS_TAG);
+        Temp = (UCHAR *)ExAllocatePool2 (POOL_FLAG_PAGED, BOUNCE_BYTES, W64FS_TAG);
         if (Temp == NULL) {
             return STATUS_INSUFFICIENT_RESOURCES;
         }
@@ -940,7 +940,7 @@ static int CollectFn(void *Ctx, const UCHAR *Name, ULONG NameLen, ULONG64 Ino, U
             C->Status = STATUS_INSUFFICIENT_RESOURCES;
             return 1;
         }
-        New = (UCHAR *)ExAllocatePoolWithTag(PagedPool, Bytes, W64FS_TAG);
+        New = (UCHAR *)ExAllocatePool2 (POOL_FLAG_PAGED, Bytes, W64FS_TAG);
         if (New == NULL) {
             C->Status = STATUS_INSUFFICIENT_RESOURCES;
             return 1;
@@ -1055,7 +1055,7 @@ static NTSTATUS QueryDirectory(VCB *Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
             ExFreePoolWithTag(Fcb->Pattern.Buffer, W64FS_TAG);
             RtlZeroMemory(&Fcb->Pattern, sizeof(Fcb->Pattern));
         }
-        Fcb->Pattern.Buffer = (PWCH)ExAllocatePoolWithTag(PagedPool, Want->Length, W64FS_TAG);
+        Fcb->Pattern.Buffer = (PWCH)ExAllocatePool2 (POOL_FLAG_PAGED, Want->Length, W64FS_TAG);
         if (Fcb->Pattern.Buffer == NULL) {
             return STATUS_INSUFFICIENT_RESOURCES;
         }
@@ -1064,7 +1064,7 @@ static NTSTATUS QueryDirectory(VCB *Vcb, PIRP Irp, PIO_STACK_LOCATION Sp)
     }
     Fcb->HasPattern = TRUE;
     Wild = Fcb->Pattern.Length == 0 || (Fcb->Pattern.Length == sizeof(WCHAR) && Fcb->Pattern.Buffer[0] == L'*');
-    Temp = (UCHAR *)ExAllocatePoolWithTag(PagedPool, max(Room, 64u), W64FS_TAG);
+    Temp = (UCHAR *)ExAllocatePool2 (POOL_FLAG_PAGED, max(Room, 64u), W64FS_TAG);
     if (Temp == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -1173,8 +1173,8 @@ static NTSTATUS Mount(PIO_STACK_LOCATION Sp)
     Vcb->SectorSize = Sector;
     Vcb->Bytes = (ULONG64)Length.Length.QuadPart & ~(ULONG64)(Sector - 1);
     KeInitializeGuardedMutex(&Vcb->Lock);
-    Vcb->Bounce = (UCHAR *)ExAllocatePoolWithTag(NonPagedPoolNx, BOUNCE_BYTES, W64FS_TAG);
-    Vcb->State = ExAllocatePoolWithTag(NonPagedPoolNx, gOps->StateBytes, W64FS_TAG);
+    Vcb->Bounce = (UCHAR *)ExAllocatePool2 (POOL_FLAG_NON_PAGED, BOUNCE_BYTES, W64FS_TAG);
+    Vcb->State = ExAllocatePool2 (POOL_FLAG_NON_PAGED, gOps->StateBytes, W64FS_TAG);
     if (Vcb->Bounce == NULL || Vcb->State == NULL) {
         Status = STATUS_INSUFFICIENT_RESOURCES;
         goto Fail;

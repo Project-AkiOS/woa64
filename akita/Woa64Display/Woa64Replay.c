@@ -768,7 +768,7 @@ static VOID W64SurfThread(PVOID Context)
             ULONG64 T0 = Us();
 
             /* the pages the mark locked */
-            S->Data = (UCHAR *)ExAllocatePoolWithTag(PagedPool, (SIZE_T)S->PinWidth * 4 * S->PinHeight, W64_RPL_TAG);
+            S->Data = (UCHAR *)ExAllocatePool2 (POOL_FLAG_PAGED, (SIZE_T)S->PinWidth * 4 * S->PinHeight, W64_RPL_TAG);
             if (S->Data != NULL && SurfPinRead(S->Km, S->Data, S->PinWidth * 4, S->PinWidth, S->PinHeight)) {
                 S->Width = S->PinWidth;
                 S->Height = S->PinHeight;
@@ -790,7 +790,7 @@ static VOID W64SurfThread(PVOID Context)
             S->Status = STATUS_NOT_SUPPORTED;
         }
         if (NT_SUCCESS(S->Status)) {
-            S->Data = (UCHAR *)ExAllocatePoolWithTag(PagedPool, (SIZE_T)D.Width * 4 * D.Height, W64_RPL_TAG);
+            S->Data = (UCHAR *)ExAllocatePool2 (POOL_FLAG_PAGED, (SIZE_T)D.Width * 4 * D.Height, W64_RPL_TAG);
             S->Status = S->Data != NULL ? W64SurfaceCopy(gSurfProcess, S->Km, S->Data, D.Width * 4, D.Width, D.Height)
                                         : STATUS_NO_MEMORY;
             if (NT_SUCCESS(S->Status)) {
@@ -970,7 +970,7 @@ VOID W64ReplayScanout(const UCHAR *Va, ULONG Width, ULONG Height, ULONG Pitch, U
     }
     SurfCrcTake(RPL_CRC_SCAN, FALSE, FALSE);            /* (the frame is on the panel: the rasterizer is done) */
     if (Va != NULL && Bpp == 4 && Width != 0 && Height != 0 && Width <= 8192 && Height <= 8192 && Pitch >= Width * 4) {
-        B = (UCHAR *)ExAllocatePoolWithTag(PagedPool, (SIZE_T)Width * 4 * Height, W64_RPL_TAG);
+        B = (UCHAR *)ExAllocatePool2 (POOL_FLAG_PAGED, (SIZE_T)Width * 4 * Height, W64_RPL_TAG);
         if (B != NULL) {
             for (y = 0; y < Height; y++) {
                 RtlCopyMemory(B + (SIZE_T)y * Width * 4, Va + (SIZE_T)y * Pitch, (SIZE_T)Width * 4);
@@ -1137,7 +1137,7 @@ VOID W64ReplayBase(PVOID Alloc, const UCHAR *Va, ULONG Width, ULONG Height, ULON
         *Stamp = 0;                             /* (the slot's size is the held copy's: nothing for this one) */
     } else {
         if (*Into == NULL) {
-            *Into = (UCHAR *)ExAllocatePoolWithTag(PagedPool, (SIZE_T)Width * 4 * Height, W64_RPL_TAG);
+            *Into = (UCHAR *)ExAllocatePool2 (POOL_FLAG_PAGED, (SIZE_T)Width * 4 * Height, W64_RPL_TAG);
         }
         if (*Into == NULL) {
             *Stamp = 0;
@@ -1423,15 +1423,15 @@ static ULONG RplA1(const W64RJ_HEADER *H, const W64RJ_A1INFO *I, const UCHAR *T1
     w64rj_tiles_of(H->TargetWidth, H->TargetHeight, &Tx, &Ty);
     W4 = H->TargetWidth / W64RJ_REDUCE;
     H4 = H->TargetHeight / W64RJ_REDUCE;
-    C = (W64RJ_COMPARE *)ExAllocatePoolWithTag(PagedPool, sizeof(*C), W64_RPL_TAG);
-    Th = (W64RJ_TILES_HEADER *)ExAllocatePoolWithTag(PagedPool, sizeof(*Th) + (SIZE_T)Tx * Ty * sizeof(W64RJ_TILE),
+    C = (W64RJ_COMPARE *)ExAllocatePool2 (POOL_FLAG_PAGED, sizeof(*C), W64_RPL_TAG);
+    Th = (W64RJ_TILES_HEADER *)ExAllocatePool2 (POOL_FLAG_PAGED, sizeof(*Th) + (SIZE_T)Tx * Ty * sizeof(W64RJ_TILE),
                                                      W64_RPL_TAG);
-    Gpu4 = (ULONG *)ExAllocatePoolWithTag(PagedPool, (SIZE_T)W4 * H4 * 4 + 4, W64_RPL_TAG);
-    Ref4 = (ULONG *)ExAllocatePoolWithTag(PagedPool, (SIZE_T)W4 * H4 * 4 + 4, W64_RPL_TAG);
-    Mask4 = (UCHAR *)ExAllocatePoolWithTag(PagedPool, (SIZE_T)W4 * H4 + 4, W64_RPL_TAG);
+    Gpu4 = (ULONG *)ExAllocatePool2 (POOL_FLAG_PAGED, (SIZE_T)W4 * H4 * 4 + 4, W64_RPL_TAG);
+    Ref4 = (ULONG *)ExAllocatePool2 (POOL_FLAG_PAGED, (SIZE_T)W4 * H4 * 4 + 4, W64_RPL_TAG);
+    Mask4 = (UCHAR *)ExAllocatePool2 (POOL_FLAG_PAGED, (SIZE_T)W4 * H4 + 4, W64_RPL_TAG);
     T.Size = 0x10000;
     T.At = 0;
-    T.Buf = (CHAR *)ExAllocatePoolWithTag(PagedPool, T.Size, W64_RPL_TAG);
+    T.Buf = (CHAR *)ExAllocatePool2 (POOL_FLAG_PAGED, T.Size, W64_RPL_TAG);
     if (C == NULL || Th == NULL || Gpu4 == NULL || Ref4 == NULL || Mask4 == NULL || T.Buf == NULL) {
         RPL_FAIL(RPLX_MEMORY, (SIZE_T)Tx * Ty);
         goto Out;
@@ -1777,7 +1777,7 @@ static BOOLEAN GpuImport(RPL_GPU *G, const W64RJ_RECORD *R, ULONG64 *Va, RPL_IMP
         Imp->Moves = 0;
         return TRUE;
     }
-    Pfn = (PFN_NUMBER *)ExAllocatePoolWithTag(NonPagedPoolNx, (SIZE_T)Most * sizeof(PFN_NUMBER), W64_RPL_TAG);
+    Pfn = (PFN_NUMBER *)ExAllocatePool2 (POOL_FLAG_NON_PAGED, (SIZE_T)Most * sizeof(PFN_NUMBER), W64_RPL_TAG);
     if (Pfn == NULL) {
         return FALSE;
     }
@@ -2256,7 +2256,7 @@ NTSTATUS W64ReplayEscape(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULON
         RPL_FAIL(RPLX_CHUNK, Size);
         return STATUS_INVALID_PARAMETER;
     }
-    C = (W64UMD_CHUNK *)ExAllocatePoolWithTag(NonPagedPoolNx, Size, W64_RPL_TAG);
+    C = (W64UMD_CHUNK *)ExAllocatePool2 (POOL_FLAG_NON_PAGED, Size, W64_RPL_TAG);
     if (C == NULL) {
         return STATUS_NO_MEMORY;
     }
@@ -2284,7 +2284,7 @@ NTSTATUS W64ReplayEscape(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULON
         return STATUS_SUCCESS;
     }
     if (C->Offset == 0 && gRplState == 0) {
-        Buf = (UCHAR *)ExAllocatePoolWithTag(NonPagedPoolNx, C->Total, W64_RPL_TAG);
+        Buf = (UCHAR *)ExAllocatePool2 (POOL_FLAG_NON_PAGED, C->Total, W64_RPL_TAG);
         if (Buf == NULL) {
             RPL_FAIL(RPLX_MEMORY, C->Total);
             ExFreePoolWithTag(C, W64_RPL_TAG);
@@ -2359,7 +2359,7 @@ static VOID LoopSummary(VOID)
 
     T.Size = 0x4000;
     T.At = 0;
-    T.Buf = (CHAR *)ExAllocatePoolWithTag(PagedPool, T.Size, W64_RPL_TAG);
+    T.Buf = (CHAR *)ExAllocatePool2 (POOL_FLAG_PAGED, T.Size, W64_RPL_TAG);
     if (T.Buf == NULL) {
         return;
     }
@@ -2697,8 +2697,8 @@ NTSTATUS W64ReplayJob(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULONG64
             Answer = W64UMD_JOB_BUSY;
         } else {
             Answer = W64UMD_JOB_ACCEPTED;
-            Buf = (UCHAR *)ExAllocatePoolWithTag(PagedPool, J.Bytes, W64_RPL_TAG);
-            Lj = (RPL_LOOPJOB *)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*Lj), W64_RPL_TAG);
+            Buf = (UCHAR *)ExAllocatePool2 (POOL_FLAG_PAGED, J.Bytes, W64_RPL_TAG);
+            Lj = (RPL_LOOPJOB *)ExAllocatePool2 (POOL_FLAG_NON_PAGED, sizeof(*Lj), W64_RPL_TAG);
             Status = Buf != NULL && Lj != NULL ? STATUS_SUCCESS : STATUS_NO_MEMORY;
             if (NT_SUCCESS(Status)) {
                 __try {

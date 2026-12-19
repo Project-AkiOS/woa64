@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- for every project here: Visual Studio 2022 (v143) with the 10.0.26100 SDK and WDK -->
+<Project>
+  <PropertyGroup>
+    <!-- the kit's API check of the built driver does not run for ARM64 binaries on this host -->
+    <ApiValidator_Enable>false</ApiValidator_Enable>
+  </PropertyGroup>
+</Project>

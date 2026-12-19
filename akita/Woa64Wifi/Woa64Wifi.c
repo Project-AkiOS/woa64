@@ -1030,7 +1030,7 @@ static NTSTATUS ReadWholeFile(PCWSTR Path, UCHAR **Data, ULONG *Size)
         Status = STATUS_FILE_INVALID;
     }
     if (NT_SUCCESS(Status)) {
-        Buffer = (UCHAR *)ExAllocatePoolWithTag(PagedPool, (SIZE_T)Info.EndOfFile.QuadPart + 8, POOL_TAG);
+        Buffer = (UCHAR *)ExAllocatePool2 (POOL_FLAG_PAGED, (SIZE_T)Info.EndOfFile.QuadPart + 8, POOL_TAG);
         if (Buffer == NULL) {
             Status = STATUS_INSUFFICIENT_RESOURCES;
         } else {
@@ -1285,7 +1285,7 @@ static void ChipSteps(void)
         Failed(3, Bad, 0);
         goto Done;
     }
-    Vars = (UCHAR *)ExAllocatePoolWithTag(PagedPool, NvSize + 8, POOL_TAG);
+    Vars = (UCHAR *)ExAllocatePool2 (POOL_FLAG_PAGED, NvSize + 8, POOL_TAG);
     if (Vars == NULL) {
         Failed(4, 0, 0);
         goto Done;

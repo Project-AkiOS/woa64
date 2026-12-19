@@ -1012,13 +1012,13 @@ static VOID DvfsTopScan(BOOLEAN Second)
     ULONG NP = 0, NT = 0, i, k;
 
     if (gTopProc == NULL) {
-        gTopProc = (TOP_ENTRY *)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(TOP_ENTRY) * 512, 'pT4W');
-        gTopThr = (TOP_ENTRY *)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(TOP_ENTRY) * TOP_MAXT, 'tT4W');
+        gTopProc = (TOP_ENTRY *)ExAllocatePool2 (POOL_FLAG_NON_PAGED, sizeof(TOP_ENTRY) * 512, 'pT4W');
+        gTopThr = (TOP_ENTRY *)ExAllocatePool2 (POOL_FLAG_NON_PAGED, sizeof(TOP_ENTRY) * TOP_MAXT, 'tT4W');
         if (gTopProc == NULL || gTopThr == NULL) {
             return;
         }
     }
-    Buf = (UCHAR *)ExAllocatePoolWithTag(PagedPool, Size, 'bT4W');
+    Buf = (UCHAR *)ExAllocatePool2 (POOL_FLAG_PAGED, Size, 'bT4W');
     if (Buf == NULL) {
         return;
     }
@@ -1183,7 +1183,7 @@ static VOID DvfsWho(VOID)
         if (gWhoKey[k] == 0 || !NT_SUCCESS(PsLookupThreadByThreadId((HANDLE)(ULONG_PTR)Tid, &Thread))) {
             continue;
         }
-        C = (CONTEXT *)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(CONTEXT), 'cT4W');
+        C = (CONTEXT *)ExAllocatePool2 (POOL_FLAG_NON_PAGED, sizeof(CONTEXT), 'cT4W');
         if (C != NULL) {
             RtlZeroMemory(C, sizeof(*C));
             C->ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;

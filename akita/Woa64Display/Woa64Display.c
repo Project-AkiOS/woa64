@@ -361,7 +361,7 @@ static NTSTATUS Woa64AddDevice(IN_CONST_PDEVICE_OBJECT PhysicalDeviceObject, OUT
     if (PhysicalDeviceObject == NULL || MiniportDeviceContext == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-    Dev = (PWOA64_DISPLAY)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(*Dev), WOA64_TAG);
+    Dev = (PWOA64_DISPLAY)ExAllocatePool2 (POOL_FLAG_NON_PAGED, sizeof(*Dev), WOA64_TAG);
     if (Dev == NULL) {
         return STATUS_NO_MEMORY;
     }
