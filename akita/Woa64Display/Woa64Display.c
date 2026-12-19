@@ -31,7 +31,7 @@ static ULONG   gPresents;
 BOOLEAN        gFullWddm;
 ULONG          gWddmCaps;
 ULONG          gUmdConfig;
-static ULONG   gOsBuild;               /* the running Windows' build number */
+ULONG   gOsBuild;                      /* the running Windows' build number */
 static ULONG   gScaledDesktop;         /* Parameters\ScaledDesktop: Windows 10 Mobile's 1440-wide desktop */
 static VOID    BuildEdid(PWOA64_DISPLAY Dev);
 ULONG          gSchedConfig = W64_SCHED_DEFAULT;

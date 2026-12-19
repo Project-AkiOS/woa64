@@ -37,6 +37,7 @@ VOID Woa64Trace(ULONG Tag, ULONG64 A, ULONG64 B);
 /* for DDIs dxgkrnl calls in tight loops: only the first few calls, the monitor forwards 200 traces in all */
 /* (a few more, from one budget for all sites, for calls made in processes other than the compositor and the system) */
 BOOLEAN W64TraceMore(VOID);
+extern ULONG gOsBuild;           /* the running Windows' build number */
 #define TRACE_FEW(t, a, b) do { static LONG n_; if (InterlockedIncrement(&n_) <= 4 || W64TraceMore()) TRACE(t, a, b); } while (0)
 /* once per call site */
 #define TRACE_ONCE(t, a, b) do { static LONG n_; if (InterlockedIncrement(&n_) == 1) TRACE(t, a, b); } while (0)

@@ -158,6 +158,10 @@
 
 NTKERNELAPI PCHAR PsGetProcessImageFileName(_In_ PEPROCESS Process);
 NTKERNELAPI NTSTATUS PsGetProcessExitStatus(_In_ PEPROCESS Process);
+/* attaching to a process (ntifs.h is not included here): the state is the kernel's own, kept as storage */
+typedef struct _W64_APC_STATE { ULONG64 Opaque[8]; } W64_APC_STATE;
+NTKERNELAPI VOID KeStackAttachProcess(PEPROCESS Process, W64_APC_STATE *ApcState);
+NTKERNELAPI VOID KeUnstackDetachProcess(W64_APC_STATE *ApcState);
 /* ntifs.h, which a miniport does not include */
 NTSYSAPI NTSTATUS NTAPI ZwAllocateVirtualMemory(_In_ HANDLE ProcessHandle, _Inout_ PVOID *BaseAddress,
                                                 _In_ ULONG_PTR ZeroBits, _Inout_ PSIZE_T RegionSize,
@@ -210,6 +214,9 @@ NTSYSAPI NTSTATUS NTAPI ZwFreeVirtualMemory(_In_ HANDLE ProcessHandle, _Inout_ P
 #define W64_UM_VERSION2         0x2000u                 /* UMDRIVERPRIVATE on WDDMv2, with flags bit 0 */
 #define W64_UM_PRIV2            0x118u                  /* what the UMD attaches to a submission there */
 #define W64_UM_PRIV2_INDEX      0x100u
+#define W64_UM_PRIV3            0x130u                  /* build 22000 on: no pairs, the events ride on the submission */
+#define W64_UM_PRIV3_START      0x120u                  /* handle of the event to set when the wait's turn comes */
+#define W64_UM_PRIV3_FINISH     0x128u                  /* handle of the event the UMD sets when its work is done */
 #define W64_DMA_PRIV2           0x130u                  /* DMA private data size of every context on WDDMv2 */
 #define W64_ESC_PAIRS           5u
 #define W64_ESC_PAIRS_SIZE      0x130u
@@ -501,6 +508,9 @@ typedef struct _W64_SUBMISSION {
     ULONG   Flags;
     struct _W64_CONTEXT *Ctx;       /* not NULL: no packets, the UMD's wait with event pair Index of this context */
     ULONG   Index;
+    PKEVENT EvStart;                /* either not NULL: the UMD's wait with events of this one submission (owned) */
+    PKEVENT EvFinish;
+    PEPROCESS EvProcess;            /* whose wait it is; compared and asked for its exit status only */
     LONGLONG Queued;                /* KeQueryPerformanceCounter at SubmitCommand (the display timers) */
 } W64_SUBMISSION;
 
@@ -712,11 +722,17 @@ static EXT_CALLBACK                             W64VsyncTimer;
 /* ---------------------------------------------------------------------------------------------------------------- */
 
 static volatile LONG gTraceMore = 600;
+/* a compositor that keeps coming back: its 6th and 30th device open a window in which every call is traced */
+static volatile LONG gDwmDevices;
+static volatile LONG64 gTraceWindowEnd;
 
 BOOLEAN W64TraceMore(VOID)
 {
     const CHAR *Name;
 
+    if (gTraceWindowEnd != 0 && KeQueryInterruptTime() < (ULONG64)gTraceWindowEnd) {
+        return TRUE;
+    }
     if (gTraceMore <= 0 || KeGetCurrentIrql() > APC_LEVEL) {
         return FALSE;
     }
@@ -2705,24 +2721,36 @@ static VOID ExecSync(W64_FULL *F, W64_NODE *N, const W64_PKT_SYNC *P)
 
 /* the UMD's wait of the WDDMv2 protocol: as ExecSync, with a pair the context registered. ExecMutex is held, which
    is what DestroyContext waits for before it lets the pairs go */
+static VOID ExecEventSync(W64_FULL *F, W64_NODE *N, PKEVENT Start, PKEVENT Finish, PEPROCESS Process, ULONG Index,
+                          UINT Fence);
+
 static VOID ExecCtxSync(W64_FULL *F, W64_NODE *N, const W64_SUBMISSION *Sub)
 {
     W64_CONTEXT *C = Sub->Ctx;
-    PKEVENT Start, Finish;
-    PEPROCESS Process;
-    LARGE_INTEGER Slice;
-    ULONG Waited = 0, Limit, Outcome = 0;
-    LONGLONG W0;
 
     if (C->Magic != W64_MAGIC_CONTEXT || Sub->Index >= (ULONG)C->Pairs || C->Device == NULL) {
         TRACE_FEW("WSYS", Sub->Index, C->Pairs);
         return;
     }
-    Start = C->Start[Sub->Index];
-    Finish = C->Finish[Sub->Index];
-    Process = C->Device->Process;
+    ExecEventSync(F, N, C->Start[Sub->Index], C->Finish[Sub->Index], C->Device->Process, Sub->Index, Sub->Fence);
+}
+
+/* set Start (if any), then wait for Finish (if any) in slices, giving up as ExecSync does */
+static VOID ExecEventSync(W64_FULL *F, W64_NODE *N, PKEVENT Start, PKEVENT Finish, PEPROCESS Process, ULONG Index,
+                          UINT Fence)
+{
+    LARGE_INTEGER Slice;
+    ULONG Waited = 0, Limit, Outcome = 0;
+    LONGLONG W0;
+
     W0 = PerfNow();
-    (VOID)KeSetEvent(Start, 0, FALSE);
+    if (Start != NULL) {
+        (VOID)KeSetEvent(Start, 0, FALSE);
+    }
+    if (Finish == NULL) {
+        InterlockedIncrement(&F->Cnt.Sync);
+        return;
+    }
     Limit = (Process == N->Stalled) ? W64_SYNC_STALLED_MS : W64_SYNC_LIMIT_MS;
     Slice.QuadPart = -(LONGLONG)W64_SYNC_SLICE_MS * 10000;
     for (;;) {
@@ -2749,7 +2777,34 @@ static VOID ExecCtxSync(W64_FULL *F, W64_NODE *N, const W64_SUBMISSION *Sub)
     }
     InterlockedIncrement(&F->Cnt.Sync);
     PerfAdd(PerfIsDwm(Process) ? PERF_SYNC_DWM : PERF_SYNC_OTHER, PerfUs(W0, PerfNow()));
-    TRACE_FEW("WSY2", ((ULONG64)Sub->Index << 32) | Sub->Fence, ((ULONG64)Waited << 32) | Outcome);
+    TRACE_FEW("WSY2", ((ULONG64)Index << 32) | Fence, ((ULONG64)Waited << 32) | Outcome);
+}
+
+/* the events of a submission are let go: its start event is set first, so a UMD task still waiting for its turn goes
+   on by itself. At DISPATCH_LEVEL or below */
+static VOID SubmissionRelease(W64_SUBMISSION *S)
+{
+    if (S->EvStart != NULL) {
+        (VOID)KeSetEvent(S->EvStart, 0, FALSE);
+        ObDereferenceObject(S->EvStart);
+        S->EvStart = NULL;
+    }
+    if (S->EvFinish != NULL) {
+        ObDereferenceObject(S->EvFinish);
+        S->EvFinish = NULL;
+    }
+}
+
+/* every queued submission of N is dropped; N->QueueLock is held */
+static VOID RingDrop(W64_NODE *N)
+{
+    ULONG i;
+
+    for (i = 0; i < N->Count; i++) {
+        SubmissionRelease(&N->Ring[(N->Head + i) % W64_RING]);
+    }
+    N->Count = 0;
+    N->Head = 0;
 }
 
 static VOID ExecSubmission(W64_FULL *F, W64_NODE *N, const W64_SUBMISSION *S)
@@ -2758,6 +2813,10 @@ static VOID ExecSubmission(W64_FULL *F, W64_NODE *N, const W64_SUBMISSION *S)
 
     if (S->Ctx != NULL) {
         ExecCtxSync(F, N, S);
+        return;
+    }
+    if (S->EvStart != NULL || S->EvFinish != NULL) {
+        ExecEventSync(F, N, S->EvStart, S->EvFinish, S->EvProcess, W64_PAIRS, S->Fence);
         return;
     }
     if (S->Base == NULL || S->End <= S->Start) {
@@ -2866,8 +2925,7 @@ static VOID HandlePreempt(W64_FULL *F, W64_NODE *N)
         Req = N->Preempt;
         Asked = N->PreemptQpc;
         N->PreemptPending = FALSE;
-        N->Count = 0;
-        N->Head = 0;
+        RingDrop(N);
         Have = TRUE;
     }
     KeReleaseSpinLock(&N->QueueLock, OldIrql);
@@ -2982,6 +3040,7 @@ static VOID W64Worker(PVOID Context)
                     PerfAdd(Dwm ? PERF_QUEUE_DWM : PERF_QUEUE_OTHER, PerfUs(S.Queued, E0));
                 }
                 ExecSubmission(F, N, &S);
+                SubmissionRelease(&S);
                 Busy = PerfUs(E0, PerfNow());
                 PerfAdd(PERF_BUSY, (ULONG)Busy);
                 if (N->Ordinal == 0 && F->Nodes > 1) {
@@ -3691,6 +3750,13 @@ static NTSTATUS APIENTRY W64CreateDevice(IN_CONST_HANDLE hAdapter, INOUT_PDXGKAR
     D->Process = PsGetCurrentProcess();
     ObReferenceObject(D->Process);
     pCreateDevice->hDevice = D;
+    if (PerfIsDwm(D->Process)) {
+        LONG n = InterlockedIncrement(&gDwmDevices);
+
+        if (n == 6 || n == 30) {
+            InterlockedExchange64(&gTraceWindowEnd, (LONG64)(KeQueryInterruptTime() + 15000000ull));
+        }
+    }
     TRACE_FEW("CDEV", Flags, ProcessName8());
     return STATUS_SUCCESS;
 }
@@ -3836,7 +3902,7 @@ static NTSTATUS APIENTRY W64GetStandardAllocationDriverData(IN_CONST_HANDLE hAda
     }
     if (p->pAllocationPrivateDriverData == NULL) {
         /* first pass: sizes only */
-        p->AllocationPrivateDriverDataSize = sizeof(W64_ALLOC_INFO);
+        p->AllocationPrivateDriverDataSize = max(sizeof(W64_ALLOC_INFO), sizeof(W64_UM_ALLOC_DATA));
         p->ResourcePrivateDriverDataSize = sizeof(W64_RES_INFO);
         TRACE_FEW("GSAD", (ULONG)p->StandardAllocationType << 16, 0);
         return STATUS_SUCCESS;
@@ -3848,7 +3914,49 @@ static NTSTATUS APIENTRY W64GetStandardAllocationDriverData(IN_CONST_HANDLE hAda
         return STATUS_INVALID_PARAMETER;
     }
     Status = DescribeStandard(Dev->Full, p, &Info);
-    if (NT_SUCCESS(Status)) {
+    if (NT_SUCCESS(Status) && gOsBuild >= 22000 && gWddmCaps != 1 &&
+        p->StandardAllocationType != D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE &&
+        p->AllocationPrivateDriverDataSize >= sizeof(W64_UM_ALLOC_DATA)) {
+        /* Windows 11's rasterizer opens these surfaces itself and reads its own description of them: a plain 2D
+           texture, as the system's software adapter writes it (CreateAllocation then takes it as a UMD allocation) */
+        W64_UM_ALLOC_DATA U;
+
+        RtlZeroMemory(&U, sizeof(U));
+        U.Dimension = 3;
+        U.Width = Info.Surf.Width;
+        U.Height = Info.Surf.Height;
+        U.Depth = 1;
+        U.DxgiFormat = Info.Format == D3DDDIFMT_A8R8G8B8 ? 87u : Info.Format == D3DDDIFMT_X8R8G8B8 ? 88u : 0u;
+        U.Pitch = Info.Surf.Pitch;
+        U.Size = (ULONG)Info.Surf.Size;
+        U.ArraySize = 1;
+        U.MipLevels = 1;
+        U.BindFlags = 0x28;             /* render target, shader resource */
+        U.SampleCount = 1;
+        switch (p->StandardAllocationType) {
+        case D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE:
+            U.Flags = 2;
+            break;
+        case D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE:
+            U.Flags = 4;
+            break;
+        default:
+            U.Flags = (Info.GdiType == D3DKMDT_GDISURFACE_TEXTURE_CROSSADAPTER ||
+                       Info.GdiType == D3DKMDT_GDISURFACE_TEXTURE_CPUVISIBLE_CROSSADAPTER) ? 0xA08u : 8u;
+            if (Info.GdiType == D3DKMDT_GDISURFACE_EXISTINGSYSMEM) {
+                U.Flags |= 0x20;
+            }
+            break;
+        }
+        RtlCopyMemory(p->pAllocationPrivateDriverData, &U, sizeof(U));
+        p->AllocationPrivateDriverDataSize = sizeof(U);
+        if (p->pResourcePrivateDriverData != NULL) {
+            W64_RES_INFO *R = (W64_RES_INFO *)p->pResourcePrivateDriverData;
+            R->Magic = W64_MAGIC_RESINFO;
+            R->Reserved = 0;
+            p->ResourcePrivateDriverDataSize = sizeof(W64_RES_INFO);
+        }
+    } else if (NT_SUCCESS(Status)) {
         RtlCopyMemory(p->pAllocationPrivateDriverData, &Info, sizeof(Info));
         p->AllocationPrivateDriverDataSize = sizeof(W64_ALLOC_INFO);
         if (p->pResourcePrivateDriverData != NULL) {
@@ -3867,6 +3975,9 @@ static NTSTATUS APIENTRY W64GetStandardAllocationDriverData(IN_CONST_HANDLE hAda
     Gdi = min(Info.GdiType, 31u);
     if ((InterlockedOr(&gGsatSeen[Std], (LONG)(1u << Gdi)) & (LONG)(1u << Gdi)) == 0) {
         TRACE("GSAT", (Std << 8) | Gdi, Status);
+        if (Std == (ULONG)D3DKMDT_STANDARDALLOCATION_GDISURFACE) {
+            InterlockedExchange64(&gTraceWindowEnd, (LONG64)(KeQueryInterruptTime() + 15000000ull));
+        }
     }
     return Status;
 }
@@ -4014,7 +4125,10 @@ static NTSTATUS APIENTRY W64CreateAllocation(IN_CONST_HANDLE hAdapter,
         W64_ALLOC *A;
         NTSTATUS Status;
 
-        if (Ai->pPrivateDriverData != NULL && Ai->PrivateDriverDataSize == W64_UM_ALLOC_DATA_SIZE) {
+        /* our own description is told by its magic (dxgkrnl passes the size the first pass of
+           GetStandardAllocationDriverData asked for, which is the larger of the two); a UMD's begins with a dimension */
+        if (Ai->pPrivateDriverData != NULL && Ai->PrivateDriverDataSize == W64_UM_ALLOC_DATA_SIZE &&
+            I->Magic != W64_MAGIC_ALLOCINFO) {
             /* described by the software rasterizer UMD: lockable system memory behind the aperture */
             const W64_UM_ALLOC_DATA *U = (const W64_UM_ALLOC_DATA *)Ai->pPrivateDriverData;
 
@@ -4062,7 +4176,7 @@ static NTSTATUS APIENTRY W64CreateAllocation(IN_CONST_HANDLE hAdapter,
         }
 
         /* else only what GetStandardAllocationDriverData described */
-        if (I == NULL || Ai->PrivateDriverDataSize != sizeof(W64_ALLOC_INFO) || I->Magic != W64_MAGIC_ALLOCINFO ||
+        if (I == NULL || Ai->PrivateDriverDataSize < sizeof(W64_ALLOC_INFO) || I->Magic != W64_MAGIC_ALLOCINFO ||
             I->Surf.Size == 0) {
             TRACE_FEW("CALX", ((ULONG64)Ai->PrivateDriverDataSize << 32) | (I != NULL ? I->Magic : 0), __LINE__);
             FreeAllocations(F, p, i);
@@ -5455,6 +5569,8 @@ static NTSTATUS APIENTRY W64SubmitCommand(IN_CONST_HANDLE hAdapter, IN_CONST_PDX
     S.Flags = p->Flags.Value;
     S.Ctx = NULL;
     S.Index = 0;
+    S.EvStart = S.EvFinish = NULL;
+    S.EvProcess = NULL;
     if (S.End > S.Start) {
         const W64_DMA_PRIV *Priv = (const W64_DMA_PRIV *)p->pDmaBufferPrivateData;
         if (Priv != NULL && p->DmaBufferPrivateDataSize >= sizeof(*Priv) && Priv->Magic == W64_MAGIC_PRIV &&
@@ -5467,6 +5583,38 @@ static NTSTATUS APIENTRY W64SubmitCommand(IN_CONST_HANDLE hAdapter, IN_CONST_PDX
     }
 
     return Enqueue(F, SubmitNode(F, p->hContext, p->NodeOrdinal), &S);
+}
+
+/* Windows 11's rasterizer names the events of its wait on the submission itself: two handles of the context's process,
+   either of which may be none. They are looked up attached to that process and belong to the submission from here */
+static VOID SubmitEvents(W64_CONTEXT *C, const UCHAR *Priv, W64_SUBMISSION *S)
+{
+    PEPROCESS Process = C->Device->Process;
+    W64_APC_STATE Apc;
+    ULONG64 hStart, hFinish;
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    RtlCopyMemory(&hStart, Priv + W64_UM_PRIV3_START, sizeof(hStart));
+    RtlCopyMemory(&hFinish, Priv + W64_UM_PRIV3_FINISH, sizeof(hFinish));
+    if (KeGetCurrentIrql() > APC_LEVEL || PsGetProcessExitStatus(Process) != STATUS_PENDING) {
+        TRACE_FEW("SCEX", S->Fence, KeGetCurrentIrql());
+        return;
+    }
+    KeStackAttachProcess(Process, &Apc);
+    if (hStart != 0) {
+        Status = ObReferenceObjectByHandle((HANDLE)(ULONG_PTR)hStart, EVENT_MODIFY_STATE, *ExEventObjectType, UserMode,
+                                           (PVOID *)&S->EvStart, NULL);
+    }
+    if (NT_SUCCESS(Status) && hFinish != 0) {
+        Status = ObReferenceObjectByHandle((HANDLE)(ULONG_PTR)hFinish, EVENT_MODIFY_STATE, *ExEventObjectType,
+                                           UserMode, (PVOID *)&S->EvFinish, NULL);
+    }
+    KeUnstackDetachProcess(&Apc);
+    if (!NT_SUCCESS(Status)) {
+        SubmissionRelease(S);
+    }
+    S->EvProcess = Process;
+    TRACE_FEW("SCEV", S->Fence, ((ULONG64)(ULONG)Status << 32) | (hStart != 0) | ((hFinish != 0) << 1));
 }
 
 /* WDDMv2 with virtual addressing: what the scheduler submits for a context there. A buffer of our own making (paging,
@@ -5494,6 +5642,8 @@ static NTSTATUS APIENTRY W64SubmitCommandVirtual(IN_CONST_HANDLE hAdapter,
     S.Flags = p->Flags.Value;
     S.Ctx = NULL;
     S.Index = 0;
+    S.EvStart = S.EvFinish = NULL;
+    S.EvProcess = NULL;
     Priv = (const W64_DMA_PRIV *)p->pDmaBufferPrivateData;
     if (C != NULL && C->Magic == W64_MAGIC_CONTEXT && C->UmVirtual && (p->Flags.Value & 3) == 0) {
         /* the UMD's own submission: no commands, an event pair to run its CPU work on our timeline */
@@ -5506,6 +5656,9 @@ static NTSTATUS APIENTRY W64SubmitCommandVirtual(IN_CONST_HANDLE hAdapter,
         if (Index < (ULONG)C->Pairs) {
             S.Ctx = C;
             S.Index = Index;
+        } else if (C->Pairs == 0 && Priv != NULL && p->DmaBufferPrivateDataSize >= W64_UM_PRIV3 &&
+                   C->Device != NULL && C->Device->Magic == W64_MAGIC_DEVICE) {
+            SubmitEvents(C, (const UCHAR *)Priv, &S);
         } else {
             LONG i = C->Pairs;
 
@@ -5523,7 +5676,14 @@ static NTSTATUS APIENTRY W64SubmitCommandVirtual(IN_CONST_HANDLE hAdapter,
     } else {
         TRACE_FEW("SCMX", S.Fence, Priv != NULL ? Priv->Magic : 0);
     }
-    return Enqueue(F, SubmitNode(F, p->hContext, p->NodeOrdinal), &S);
+    {
+        NTSTATUS Status = Enqueue(F, SubmitNode(F, p->hContext, p->NodeOrdinal), &S);
+
+        if (!NT_SUCCESS(Status)) {
+            SubmissionRelease(&S);
+        }
+        return Status;
+    }
 }
 
 /* a submission the scheduler drops before it reached us. For a wait of the UMD (WDDMv2 protocol) the UMD's task is
@@ -5643,8 +5803,7 @@ static VOID DrainNode(W64_FULL *F, W64_NODE *N)
     InterlockedExchange(&N->AbortWait, 1);
     ExAcquireFastMutex(&N->ExecMutex);
     KeAcquireSpinLock(&N->QueueLock, &OldIrql);
-    N->Count = 0;
-    N->Head = 0;
+    RingDrop(N);
     N->PreemptPending = FALSE;
     InterlockedExchange(&N->LastCompleted, N->LastSubmitted);
     KeReleaseSpinLock(&N->QueueLock, OldIrql);
