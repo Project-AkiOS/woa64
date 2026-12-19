@@ -31,6 +31,7 @@ static ULONG   gPresents;
 BOOLEAN        gFullWddm;
 ULONG          gWddmCaps;
 ULONG          gUmdConfig;
+static ULONG   gOsBuild;               /* the running Windows' build number */
 static ULONG   gScaledDesktop;         /* Parameters\ScaledDesktop: Windows 10 Mobile's 1440-wide desktop */
 static VOID    BuildEdid(PWOA64_DISPLAY Dev);
 ULONG          gSchedConfig = W64_SCHED_DEFAULT;
@@ -836,6 +837,12 @@ static NTSTATUS EnumPath(PWOA64_DISPLAY Dev, const DXGKARG_ENUMVIDPNCOFUNCMODALI
         if (Path->ContentTransformation.Rotation == D3DKMDT_VPPR_UNPINNED && Arg->EnumPivotType != D3DKMDT_EPT_ROTATION) {
             RtlZeroMemory(&Local.ContentTransformation.RotationSupport, sizeof(Local.ContentTransformation.RotationSupport));
             Local.ContentTransformation.RotationSupport.Identity = 1;
+            /* Windows 11's graphics kernel takes the path's support of a full adapter only with a rotation offset
+               named too (VIDEO_DXGKRNL_FATAL_ERROR 0x1c otherwise); the build of Windows 10 Mobile knows no such
+               bit there */
+            if (gOsBuild >= 22000) {
+                Local.ContentTransformation.RotationSupport.Offset0 = 1;
+            }
             Changed = TRUE;
         }
         if (Changed) {
@@ -1211,6 +1218,15 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
 
     (VOID)ReadParameter(RegistryPath, L"FullWddm", &FullWddm);
     (VOID)ReadParameter(RegistryPath, L"ScaledDesktop", &gScaledDesktop);
+    {
+        RTL_OSVERSIONINFOW Os;
+
+        RtlZeroMemory(&Os, sizeof(Os));
+        Os.dwOSVersionInfoSize = sizeof(Os);
+        if (NT_SUCCESS(RtlGetVersion(&Os))) {
+            gOsBuild = Os.dwBuildNumber;
+        }
+    }
     if (FullWddm != 0) {
         (VOID)ReadParameter(RegistryPath, L"WddmCaps", &WddmCaps);
         gWddmCaps = (WddmCaps == 1) ? 1 : 0;
