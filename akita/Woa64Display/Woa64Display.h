@@ -16,6 +16,7 @@
 #define FB_BPP            4
 
 /* the desktop of a panel SCALED_PANEL_WIDTH wide (4 desktop pixels on 3 panel pixels) */
+#define W64_EDID_BYTES     128
 #define DESK_WIDTH         1440
 #define DESK_HEIGHT        2560                     /* the shell's asset size; the desktop may be taller */
 #define SCALED_PANEL_WIDTH (DESK_WIDTH / 4 * 3)
@@ -52,6 +53,8 @@ typedef struct _WOA64_DISPLAY {
     ULONG                 Pitch;
     ULONG                 DeskWidth;      /* what Windows sees: the panel's size, or DESK_* when Scaled */
     ULONG                 DeskHeight;
+    BOOLEAN               HasEdid;        /* the panel is akita's: Edid describes the desktop on it */
+    UCHAR                 Edid[W64_EDID_BYTES];
     BOOLEAN               Scaled;
     BOOLEAN               BandsCleared;
     ULONG                 OffsetY;        /* first panel line of the scaled picture */

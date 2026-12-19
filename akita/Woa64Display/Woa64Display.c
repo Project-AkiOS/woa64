@@ -14,6 +14,10 @@
  * 1440 x 3200 on akita's 1080 x 2400, the whole panel (until r49 it was 1440 x 2560 shown as 1080 x 1920 between
  * two black bands of 240 lines). Any other panel gets its own size, unscaled.
  *
+ * That is Windows 10 Mobile's need, so it is a switch: Parameters\ScaledDesktop = 1. Without it (Windows 11) the mode
+ * is the panel's own, 1080 x 2400, and the monitor descriptor gives its physical size, from which Windows picks the
+ * scale of its UI.
+ *
  * With Parameters\FullWddm = 1 the same driver registers as a full WDDM miniport instead (Woa64Wddm.c): no GPU, no
  * user-mode driver, a CPU worker executes the DMA buffers and copies the primary into the framebuffer. The VidPN,
  * child, EDID, post-display and system-display code here serves both modes.
@@ -27,6 +31,8 @@ static ULONG   gPresents;
 BOOLEAN        gFullWddm;
 ULONG          gWddmCaps;
 ULONG          gUmdConfig;
+static ULONG   gScaledDesktop;         /* Parameters\ScaledDesktop: Windows 10 Mobile's 1440-wide desktop */
+static VOID    BuildEdid(PWOA64_DISPLAY Dev);
 ULONG          gSchedConfig = W64_SCHED_DEFAULT;
 
 /*
@@ -426,13 +432,17 @@ static NTSTATUS Woa64StartDevice(IN_CONST_PVOID MiniportDeviceContext, IN_PDXGK_
 
     Dev->DeskWidth = Dev->Width;
     Dev->DeskHeight = Dev->Height;
-    if (Dev->Width == SCALED_PANEL_WIDTH && Dev->Height >= SCALED_HEIGHT) {
+    if (gScaledDesktop && Dev->Width == SCALED_PANEL_WIDTH && Dev->Height >= SCALED_HEIGHT) {
         Dev->Scaled = TRUE;
         Dev->DeskWidth = DESK_WIDTH;
         Dev->DeskHeight = Dev->Height / 3 * 4;      /* the whole panel: 2400 lines -> 3200 */
         Dev->OffsetY = (Dev->Height - Dev->DeskHeight / 4 * 3) / 2;
     }
     TRACE("DESK", ((ULONG64)Dev->DeskWidth << 32) | Dev->DeskHeight, Dev->OffsetY);
+    Dev->HasEdid = (Dev->Width == SCALED_PANEL_WIDTH && Dev->Height >= SCALED_HEIGHT);
+    if (Dev->HasEdid) {
+        BuildEdid(Dev);
+    }
     Dev->FbSize = (SIZE_T)Dev->Pitch * Dev->Height;
     Dev->BandsCleared = FALSE;          /* a restart clears the bands again */
     Dev->Fb = (PUCHAR)MmMapIoSpaceEx(Dev->FbPhys, Dev->FbSize, PAGE_READWRITE | PAGE_WRITECOMBINE);
@@ -545,12 +555,13 @@ static NTSTATUS Woa64QueryChildStatus(IN_CONST_PVOID MiniportDeviceContext, INOU
 }
 
 /*
- * The monitor descriptor (EDID 1.4) of the scaled picture: 1440 x 3200 on 64 mm x 142 mm, the whole of akita's 6.1"
- * panel. Windows takes the physical size from it; without one it assumes a desktop monitor
+ * The monitor descriptor (EDID 1.4) of akita's 6.1" panel, 64 mm x 142 mm; the table is that of the scaled picture,
+ * 1440 x 3200, and BuildEdid makes the one of the mode in use from it. Windows takes the physical size from it;
+ * without one it assumes a desktop monitor
  * (96 dpi) and draws its UI at 100 %, a quarter of the size a phone of this resolution gets. Manufacturer "AKI",
  * one detailed timing (60 Hz), name "akita panel". Generated, checksum included.
  */
-static const UCHAR gScaledEdid[128] = {
+static const UCHAR gScaledEdid[W64_EDID_BYTES] = {
     0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x05, 0x69, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x24, 0x01, 0x04, 0x80, 0x06, 0x0E, 0x78, 0x02, 0xEE, 0x91, 0xA3, 0x54, 0x4C, 0x99, 0x26,
     0x0F, 0x50, 0x54, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
@@ -561,6 +572,26 @@ static const UCHAR gScaledEdid[128] = {
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3B,
 };
 
+/* the descriptor of the desktop's size: the detailed timing's active pixels and lines and its pixel clock (the
+   table's blanking, 160 pixels and 40 lines, at 60 Hz), and the checksum */
+static VOID BuildEdid(PWOA64_DISPLAY Dev)
+{
+    ULONG Clock = (Dev->DeskWidth + 160) * (Dev->DeskHeight + 40) * 60 / 10000, i;
+    UCHAR Sum = 0;
+
+    RtlCopyMemory(Dev->Edid, gScaledEdid, W64_EDID_BYTES);
+    Dev->Edid[54] = (UCHAR)Clock;
+    Dev->Edid[55] = (UCHAR)(Clock >> 8);
+    Dev->Edid[56] = (UCHAR)Dev->DeskWidth;
+    Dev->Edid[58] = (UCHAR)(((Dev->DeskWidth >> 8) << 4) | (Dev->Edid[58] & 0x0F));
+    Dev->Edid[59] = (UCHAR)Dev->DeskHeight;
+    Dev->Edid[61] = (UCHAR)(((Dev->DeskHeight >> 8) << 4) | (Dev->Edid[61] & 0x0F));
+    for (i = 0; i < W64_EDID_BYTES - 1; i++) {
+        Sum = (UCHAR)(Sum + Dev->Edid[i]);
+    }
+    Dev->Edid[W64_EDID_BYTES - 1] = (UCHAR)(0 - Sum);
+}
+
 static NTSTATUS Woa64QueryDeviceDescriptor(IN_CONST_PVOID MiniportDeviceContext, IN_ULONG ChildUid,
                                            INOUT_PDXGK_DEVICE_DESCRIPTOR DeviceDescriptor)
 {
@@ -568,14 +599,14 @@ static NTSTATUS Woa64QueryDeviceDescriptor(IN_CONST_PVOID MiniportDeviceContext,
     ULONG Length;
 
     TRACE("QDES", ChildUid, ((ULONG64)DeviceDescriptor->DescriptorOffset << 32) | DeviceDescriptor->DescriptorLength);
-    if (!Dev->Scaled) {
+    if (!Dev->HasEdid) {
         return STATUS_MONITOR_NO_DESCRIPTOR;
     }
-    if (DeviceDescriptor->DescriptorOffset >= sizeof(gScaledEdid)) {
+    if (DeviceDescriptor->DescriptorOffset >= W64_EDID_BYTES) {
         return STATUS_MONITOR_NO_MORE_DESCRIPTOR_DATA;
     }
-    Length = min(DeviceDescriptor->DescriptorLength, (ULONG)sizeof(gScaledEdid) - DeviceDescriptor->DescriptorOffset);
-    RtlCopyMemory(DeviceDescriptor->DescriptorBuffer, gScaledEdid + DeviceDescriptor->DescriptorOffset, Length);
+    Length = min(DeviceDescriptor->DescriptorLength, (ULONG)W64_EDID_BYTES - DeviceDescriptor->DescriptorOffset);
+    RtlCopyMemory(DeviceDescriptor->DescriptorBuffer, Dev->Edid + DeviceDescriptor->DescriptorOffset, Length);
     return STATUS_SUCCESS;
 }
 
@@ -1179,6 +1210,7 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     TRACE("DENT", 0, 0);
 
     (VOID)ReadParameter(RegistryPath, L"FullWddm", &FullWddm);
+    (VOID)ReadParameter(RegistryPath, L"ScaledDesktop", &gScaledDesktop);
     if (FullWddm != 0) {
         (VOID)ReadParameter(RegistryPath, L"WddmCaps", &WddmCaps);
         gWddmCaps = (WddmCaps == 1) ? 1 : 0;
