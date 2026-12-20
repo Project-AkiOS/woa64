@@ -43,6 +43,7 @@ __declspec(noreturn) void w64gpucc_fatal(const char *file, int line, int kind);
 #define IFACE_WDDM2_0       0x000B0020u
 #define IFACE_WDDM2_1       0x000B0022u
 #define IFACE_WDDM2_2       0x000B0023u
+#define IFACE_WDDM2_6       0x000B002Du     /* Windows 11: the 2.2 table plus two entries at its end */
 #define IFACE_LEVEL9        0x00090003u     /* the rasterizer's level-9 table: the 2.2 table plus 10 entries */
 #define LEVEL9_TABLE_BYTES  0x5C0u
 #define DESTROY_SLOT        (offsetof(D3DWDDM2_2DDI_DEVICEFUNCS, pfnDestroyDevice) / sizeof(void *))
@@ -723,6 +724,7 @@ static ULONG DeviceTableSlots(ULONG Interface, ULONG Version)
     case IFACE_WDDM2_0: return ((Version >> 16) < 9 ? 0x538u : (ULONG)sizeof(D3DWDDM2_0DDI_DEVICEFUNCS)) / sizeof(void *);
     case IFACE_WDDM2_1: return sizeof(D3DWDDM2_1DDI_DEVICEFUNCS) / sizeof(void *);
     case IFACE_WDDM2_2: return sizeof(D3DWDDM2_2DDI_DEVICEFUNCS) / sizeof(void *);
+    case IFACE_WDDM2_6: return sizeof(D3DWDDM2_2DDI_DEVICEFUNCS) / sizeof(void *) + 2;    /* our SDK lacks the type */
     case IFACE_LEVEL9:  return LEVEL9_TABLE_BYTES / sizeof(void *);
     default:            return 0;
     }

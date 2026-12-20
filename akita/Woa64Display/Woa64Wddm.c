@@ -3920,7 +3920,29 @@ static NTSTATUS APIENTRY W64GetStandardAllocationDriverData(IN_CONST_HANDLE hAda
         /* Windows 11's rasterizer opens these surfaces itself and reads its own description of them: a plain 2D
            texture, as the system's software adapter writes it (CreateAllocation then takes it as a UMD allocation) */
         W64_UM_ALLOC_DATA U;
+        ULONG Bytes = Info.Surf.Bpp != 0 ? Info.Surf.Bpp : 4;
+        ULONG Pitch = (Info.Surf.Width * Bytes + 3) & ~3u;
+        ULONG64 Size = (ULONG64)Pitch * Info.Surf.Height;
 
+        /* the rasterizer lays a surface out from its width and format alone, and GDI draws into it with the pitch
+           handed back here: both must be the rasterizer's own rules, per kind of surface */
+        if (p->StandardAllocationType == D3DKMDT_STANDARDALLOCATION_GDISURFACE) {
+            if (Info.GdiType == D3DKMDT_GDISURFACE_TEXTURE || Info.GdiType == D3DKMDT_GDISURFACE_TEXTURE_CPUVISIBLE) {
+                Pitch = (((Info.Surf.Width + 1) & ~1u) * Bytes + 3) & ~3u;
+                Size = ((ULONG64)Pitch * ((Info.Surf.Height + 1) & ~1u) + 15) & ~15ull;
+            } else if (Info.GdiType == D3DKMDT_GDISURFACE_TEXTURE_CROSSADAPTER ||
+                       Info.GdiType == D3DKMDT_GDISURFACE_TEXTURE_CPUVISIBLE_CROSSADAPTER) {
+                Pitch = (Pitch + 127) & ~127u;
+                Size = (ULONG64)Pitch * ((Info.Surf.Height + 3) & ~3u);
+            }
+            p->pCreateGdiSurfaceData->Pitch = Pitch;
+        } else if (p->StandardAllocationType == D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE) {
+            p->pCreateShadowSurfaceData->Pitch = Pitch;
+        } else {
+            p->pCreateStagingSurfaceData->Pitch = Pitch;
+        }
+        Info.Surf.Pitch = Pitch;
+        Info.Surf.Size = Size;
         RtlZeroMemory(&U, sizeof(U));
         U.Dimension = 3;
         U.Width = Info.Surf.Width;
