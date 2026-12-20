@@ -547,7 +547,7 @@ Done:
 #define A1_SENTINEL     0x55555555u
 #define A1_DRAW_ROOM    0x3000u         /* D bytes a draw may need at most */
 #define A1_RELOC_ROOM   160u
-#define A1_SURFS        2u              /* surfaces of other processes a job reads (A2), each a buffer per pass */
+#define A1_SURFS        4u              /* surfaces of other processes a job reads (A2), each a buffer per pass */
 
 /* D3D10_DDI_BLEND / D3D10_DDI_BLEND_OP numbering */
 enum { BL_ZERO = 1, BL_ONE, BL_SRC_COLOR, BL_INV_SRC_COLOR, BL_SRC_ALPHA, BL_INV_SRC_ALPHA, BL_DEST_ALPHA,
@@ -783,6 +783,17 @@ ULONG w64u_a1_texture_format(ULONG Dxgi, ULONG *Bytes)
     }
 }
 
+/* the texture a view of a surface the miniport reads is: an A8_UNORM surface comes as B8G8R8A8 pixels 0, 0, 0, A (what
+   an A8 view samples), anything else as it is */
+static ULONG SurfTexFormat(const W64C_SNAP *s, ULONG View, ULONG *Bytes)
+{
+    if (s != NULL && s->Status == W64C_S_SURFACE && s->Format == 65 && (View == 65 || View == 0)) {
+        *Bytes = 4;
+        return FMT(MALI_RGBA8_UNORM, MALI_RGB_COMPONENT_ORDER_BGRA, 0);
+    }
+    return w64u_a1_texture_format(View, Bytes);
+}
+
 ULONG w64u_a1_attribute_format(ULONG Dxgi, ULONG *Bytes)
 {
     switch (Dxgi) {
@@ -798,6 +809,8 @@ ULONG w64u_a1_attribute_format(ULONG Dxgi, ULONG *Bytes)
     case 11: *Bytes = 8; return FMT(MALI_RGBA16_UNORM, MALI_RGB_COMPONENT_ORDER_RGBA, 0);
     case 34: *Bytes = 4; return FMT(MALI_RG16F, MALI_RGB_COMPONENT_ORDER_RGB1, 0);
     case 35: *Bytes = 4; return FMT(MALI_RG16_UNORM, MALI_RGB_COMPONENT_ORDER_RGB1, 0);
+    case 36: *Bytes = 4; return FMT(MALI_RG16UI, MALI_RGB_COMPONENT_ORDER_RGB1, 0);      /* R16G16_UINT */
+    case 38: *Bytes = 4; return FMT(MALI_RG16I, MALI_RGB_COMPONENT_ORDER_RGB1, 0);       /* R16G16_SINT */
     case 42: *Bytes = 4; return FMT(MALI_R32UI, MALI_RGB_COMPONENT_ORDER_RGB1, 0);
     case 49: *Bytes = 2; return FMT(MALI_RG8_UNORM, MALI_RGB_COMPONENT_ORDER_RGB1, 0);
     default: *Bytes = 0; return 0;
@@ -1361,7 +1374,7 @@ static ULONG Plan(A1 *a, ULONG i, ULONG *Flags)
         }
         if (s != NULL && s->Status == W64C_S_SURFACE) {
             /* another process's surface: the miniport reads it (A2), else a pattern */
-            if (w64u_a1_texture_format(v->Format, &Bytes) != 0 && Bytes == 4 && SurfOf(a, s) >= 0) {
+            if (SurfTexFormat(s, v->Format, &Bytes) != 0 && Bytes == 4 && SurfOf(a, s) >= 0) {
                 *Flags |= W64RJ_D_SURFACE;
             } else {
                 *Flags |= W64RJ_D_PATTERN;
@@ -1665,7 +1678,7 @@ static void Emit(A1 *a, ULONG i, ULONG *Flags, DRAWOUT *o)
         for (k = 0; k < Nt; k++) {
             const W64C_VIEW *v = &d->Srv[1][k];
             const W64C_SNAP *s = SnapOf(a, v->Snap);
-            ULONG Bytes = 0, Fmt = s != NULL ? w64u_a1_texture_format(v->Format, &Bytes) : 0, Tw, Th, Pitch, Clump;
+            ULONG Bytes = 0, Fmt = s != NULL ? SurfTexFormat(s, v->Format, &Bytes) : 0, Tw, Th, Pitch, Clump;
             int Real = Known(s) && Fmt != 0 && s->Dim == 3 && Where(a, v->Snap, 0, 1, &At);
             int Sf = Fmt != 0 && Bytes == 4 ? SurfOf(a, s) : -1;
             ULONG Target = a->Sb;

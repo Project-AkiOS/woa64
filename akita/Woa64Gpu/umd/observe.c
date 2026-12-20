@@ -819,7 +819,7 @@ static void OpenResource(void *hDev, const W64D_OPENRESOURCE *a, const void *h)
 
     if (gShadowOn && gO.Describe != NULL && a != NULL && a->NumAllocations >= 1 && a->pOpenAllocationInfo != NULL) {
         Km = a->pOpenAllocationInfo[0];
-        if (Km == 0 || gO.Describe(hDev, Km, &W, &H, &Fmt, &Pitch) != 0 || w64c_format_bytes(Fmt) != 4 || W == 0 || H == 0 ||
+        if (Km == 0 || gO.Describe(hDev, Km, &W, &H, &Fmt, &Pitch) != 0 || (w64c_format_bytes(Fmt) != 4 && Fmt != 65) || W == 0 || H == 0 ||
             W > 0xFFFF || H > 0xFFFF) {
             Km = 0;
         }

@@ -618,7 +618,7 @@ static int Describe(void *hDevice, ULONG Km, ULONG *Width, ULONG *Height, ULONG 
     S.Size = sizeof(S);
     S.Km = Km;
     S.Status = -1;                                      /* left so by a miniport that does not know the escape */
-    if (FAILED(EscapeCb(&Rec, &S, sizeof(S))) || S.Status != 0 || S.Bpp != 4) {
+    if (FAILED(EscapeCb(&Rec, &S, sizeof(S))) || S.Status != 0 || (S.Bpp != 4 && S.Bpp != 1)) {
         return -1;
     }
     *Width = S.Width;

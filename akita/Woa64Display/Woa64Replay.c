@@ -216,7 +216,7 @@ typedef struct _RPL_SURF {
        copy, the job's direct read and the mapping in place read them, under gPinLock shared */
     PMDL        Pin;
     const UCHAR *PinVa;                 /* its system mapping (made with the lock) */
-    ULONG       PinWidth, PinHeight, PinPitch;
+    ULONG       PinWidth, PinHeight, PinPitch, PinBpp;  /* PinBpp 1: an A8 texture, read as 0, 0, 0, A pixels */
     NTSTATUS    PinStatus;              /* of the lock (STATUS_PENDING: no address sent) */
     /* its content's CRC at the points of the cycle (RPL_CRC_*; RplCrc over Width * 4 bytes a row), when each was
        taken (us after the mark) and how long it took; bit k of CrcHave: point k taken */
@@ -430,12 +430,12 @@ static NTSTATUS SurfPin(RPL_SURF *S, ULONG64 Va)
     if (!NT_SUCCESS(Status)) {
         return Status;
     }
-    if (D.Bpp != 4 || D.Width == 0 || D.Height == 0 || D.Width > 8192 || D.Height > 8192 || D.Pitch < D.Width * 4 ||
-        (D.Pitch & 3) != 0) {
+    if ((D.Bpp != 4 && D.Bpp != 1) || D.Width == 0 || D.Height == 0 || D.Width > 8192 || D.Height > 8192 ||
+        D.Pitch < D.Width * D.Bpp || (D.Bpp == 4 && (D.Pitch & 3) != 0)) {
         return STATUS_NOT_SUPPORTED;
     }
-    Bytes = (ULONG64)D.Pitch * (D.Height - 1) + (ULONG64)D.Width * 4;
-    if (Va == 0 || (Va & 3) != 0 || Bytes > ((ULONG64)W64CSF_IMPORT_MOST << PAGE_SHIFT) - PAGE_SIZE ||
+    Bytes = (ULONG64)D.Pitch * (D.Height - 1) + (ULONG64)D.Width * D.Bpp;
+    if (Va == 0 || (D.Bpp == 4 && (Va & 3) != 0) || Bytes > ((ULONG64)W64CSF_IMPORT_MOST << PAGE_SHIFT) - PAGE_SIZE ||
         Va + Bytes < Va || Va + Bytes > (ULONG64)(ULONG_PTR)MmUserProbeAddress) {
         return STATUS_INVALID_ADDRESS;
     }
@@ -460,6 +460,7 @@ static NTSTATUS SurfPin(RPL_SURF *S, ULONG64 Va)
     S->PinWidth = D.Width;
     S->PinHeight = D.Height;
     S->PinPitch = D.Pitch;
+    S->PinBpp = D.Bpp;
     InterlockedIncrement(&gPins);
     return STATUS_SUCCESS;
 }
@@ -493,6 +494,20 @@ static VOID PinRelease(VOID)
     KeLeaveCriticalRegion();
 }
 
+/* a row of a surface as 32-bit pixels (Bpp 1: an A8 texture's row) */
+static VOID RplRow(UCHAR *Dst, const UCHAR *Src, ULONG Width, ULONG Bpp)
+{
+    ULONG x;
+
+    if (Bpp == 4) {
+        RtlCopyMemory(Dst, Src, (SIZE_T)Width * 4);
+        return;
+    }
+    for (x = 0; x < Width; x++) {
+        ((ULONG UNALIGNED *)Dst)[x] = (ULONG)Src[x] << 24;
+    }
+}
+
 /* a pinned surface read into Dst (Pitch bytes a row); FALSE: not pinned (gPinLock held shared) */
 static BOOLEAN SurfPinRead(ULONG Km, UCHAR *Dst, ULONG Pitch, ULONG Width, ULONG Height)
 {
@@ -504,12 +519,13 @@ static BOOLEAN SurfPinRead(ULONG Km, UCHAR *Dst, ULONG Pitch, ULONG Width, ULONG
         return FALSE;
     }
     for (y = 0; y < Height; y++) {
-        RtlCopyMemory(Dst + (SIZE_T)y * Pitch, Va + (SIZE_T)y * S->PinPitch, (SIZE_T)Width * 4);
+        RplRow(Dst + (SIZE_T)y * Pitch, Va + (SIZE_T)y * S->PinPitch, Width, S->PinBpp);
     }
     return TRUE;
 }
 
 static ULONG RplCrc(const UCHAR *P, ULONG Pitch, ULONG Width, ULONG Height);
+static ULONG RplCrcPin(const RPL_SURF *S);
 
 /* each pinned surface's content at point Which (RPL_CRC_*), once. Held: the caller holds gPinLock shared; else it is
    taken shared here, waiting only if Wait (a present or the scanout worker must not wait for a job) */
@@ -533,7 +549,7 @@ static VOID SurfCrcTake(ULONG Which, BOOLEAN Held, BOOLEAN Wait)
 
         if (S->Pin != NULL && S->PinVa != NULL && !(S->CrcHave & (1L << Which))) {
             T0 = Us();
-            S->Crc[Which] = RplCrc(S->PinVa, S->PinPitch, S->PinWidth, S->PinHeight);
+            S->Crc[Which] = RplCrcPin(S);
             S->CrcAt[Which] = (ULONG)(T0 - gRefMarkUs);
             S->CrcCost[Which] = (ULONG)(Us() - T0);
             KeMemoryBarrier();
@@ -796,7 +812,7 @@ static VOID W64SurfThread(PVOID Context)
             continue;
         }
         S->Status = W64SurfaceDescribe(gSurfProcess, S->Km, &D);
-        if (NT_SUCCESS(S->Status) && (D.Bpp != 4 || D.Width == 0 || D.Height == 0 || D.Width > 8192 ||
+        if (NT_SUCCESS(S->Status) && ((D.Bpp != 4 && D.Bpp != 1) || D.Width == 0 || D.Height == 0 || D.Width > 8192 ||
                                       D.Height > 8192)) {
             S->Status = STATUS_NOT_SUPPORTED;
         }
@@ -1390,6 +1406,28 @@ static ULONG RplCrc(const UCHAR *P, ULONG Pitch, ULONG Width, ULONG Height)
     return Crc;
 }
 
+/* a pinned surface's CRC, as RplCrc of its copy (32-bit pixels) gives it */
+static ULONG RplCrcPin(const RPL_SURF *S)
+{
+    ULONG Row[64], x, y, k, n, Crc = 0;
+
+    if (S->PinBpp == 4) {
+        return RplCrc(S->PinVa, S->PinPitch, S->PinWidth, S->PinHeight);
+    }
+    for (y = 0; y < S->PinHeight; y++) {
+        const UCHAR *P = S->PinVa + (SIZE_T)y * S->PinPitch;
+
+        for (x = 0; x < S->PinWidth; x += n) {
+            n = S->PinWidth - x < ARRAYSIZE(Row) ? S->PinWidth - x : ARRAYSIZE(Row);
+            for (k = 0; k < n; k++) {
+                Row[k] = (ULONG)P[x + k] << 24;
+            }
+            Crc = w64rj_crc32(Crc, (const UCHAR *)Row, (ULONG64)n * 4);
+        }
+    }
+    return Crc;
+}
+
 static VOID SayCounts(RPL_TEXT *T, const W64RJ_COUNTS *N)
 {
     Say(T, "compared %u exact %u near %u different %u (max %u) tainted %u unwritten %u alpha %u\r\n", N->Compared,
@@ -1771,7 +1809,7 @@ static BOOLEAN GpuImport(RPL_GPU *G, const W64RJ_RECORD *R, ULONG64 *Va, RPL_IMP
     S = SurfPinned(R->A, R->B, R->C, &PinVa);
     if (S != NULL) {
         Pages = (ULONG)ADDRESS_AND_SIZE_TO_SPAN_PAGES(MmGetMdlVirtualAddress(S->Pin), MmGetMdlByteCount(S->Pin));
-        if (S->PinPitch != R->D || Pages > W64CSF_IMPORT_MOST) {
+        if (S->PinBpp != 4 || S->PinPitch != R->D || Pages > W64CSF_IMPORT_MOST) {
             return FALSE;                           /* (the job's texture has another pitch) */
         }
         ULONG64 Tc = Us();

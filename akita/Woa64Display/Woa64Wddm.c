@@ -332,6 +332,7 @@ typedef struct _W64_ALLOC {         /* DXGK_ALLOCATIONINFO.hAllocation */
     ULONG           DxgiFormat;
     ULONG           Rotation;
     ULONG           Samples;
+    BOOLEAN         Alpha8;         /* a plain 2D A8_UNORM texture (the replay reads it as 0, 0, 0, A pixels) */
     /* W64_SEG_SYSTEM: the mapping made when the memory manager announced the allocation's pages */
     LIST_ENTRY      SysLink;
     PMDL            SysMdl;
@@ -4123,6 +4124,7 @@ static NTSTATUS DescribeUmAlloc(const W64_UM_ALLOC_DATA *U, W64_ALLOC *A)
     A->UmFlags = U->Flags;
     A->DxgiFormat = U->DxgiFormat;
     A->Samples = U->SampleCount != 0 ? U->SampleCount : 1;
+    A->Alpha8 = U->Dimension == 3 && U->SampleCount <= 1 && U->DxgiFormat == 65;
     A->Rotation = D3DDDI_ROTATION_IDENTITY;
     if (U->Flags & (W64_UMF_PRIMARY | W64_UMF_KERNEL_PRIMARY)) {
         A->Info.VidPnSourceId = U->VidPnSourceId;
@@ -4364,6 +4366,7 @@ typedef struct _W64_OPENED {
     LONGLONG    ApAddr;
     LONGLONG    MemAt;              /* segment address + 1, 0: not in the memory segment */
     LONG        Moves;
+    BOOLEAN     Alpha8;
 } W64_OPENED;
 
 static BOOLEAN OpenedFind(PEPROCESS Process, ULONG Km, W64_OPENED *Out)
@@ -4388,6 +4391,7 @@ static BOOLEAN OpenedFind(PEPROCESS Process, ULONG Km, W64_OPENED *Out)
             Out->SysMdl = O->Alloc->SysMdl;
             Out->ApAddr = O->Alloc->ApAddr;
             Out->MemAt = O->Alloc->MemAt;
+            Out->Alpha8 = O->Alloc->Alpha8;
             Found = TRUE;
             break;
         }
@@ -4433,21 +4437,52 @@ static BOOLEAN OpenedStill(PEPROCESS Process, ULONG Km, const W64_OPENED *O)
     return OpenedFind(Process, Km, &Again) && Again.A == O->A && Again.Moves == O->Moves;
 }
 
+/* bytes a pixel of an opened allocation the replay may read: 4; 1, an A8 texture (read as 32-bit pixels 0, 0, 0, A,
+   what a view of it samples); 0: not readable */
+static ULONG OpenedBytes(const W64_OPENED *O)
+{
+    if (SurfUsable(&O->Surf)) {
+        return 4;
+    }
+    if (O->Alpha8 && O->Surf.Width != 0 && O->Surf.Height != 0 && O->Surf.Width <= W64_MAX_DIM &&
+        O->Surf.Height <= W64_MAX_DIM && O->Surf.Pitch >= O->Surf.Width &&
+        (ULONG64)O->Surf.Pitch * (O->Surf.Height - 1) + O->Surf.Width <= O->Surf.Size) {
+        return 1;
+    }
+    return 0;
+}
+
+/* a row of the allocation as 32-bit pixels */
+static VOID SurfRow(UCHAR *Dst, const UCHAR *Src, ULONG Width, ULONG Bytes)
+{
+    ULONG x;
+
+    if (Bytes == 4) {
+        RtlCopyMemory(Dst, Src, (SIZE_T)Width * 4);
+        return;
+    }
+    for (x = 0; x < Width; x++) {
+        ((ULONG UNALIGNED *)Dst)[x] = (ULONG)Src[x] << 24;
+    }
+}
+
 NTSTATUS W64SurfaceDescribe(PEPROCESS Process, ULONG Km, W64_SURFACE_DESC *Out)
 {
     W64_OPENED O;
+    ULONG Bytes;
 
     RtlZeroMemory(Out, sizeof(*Out));
     if (!OpenedFind(Process, Km, &O)) {
         return STATUS_NOT_FOUND;
     }
-    if (!SurfUsable(&O.Surf)) {
+    Bytes = OpenedBytes(&O);
+    if (Bytes == 0) {
         return STATUS_NOT_SUPPORTED;
     }
     Out->Width = O.Surf.Width;
     Out->Height = O.Surf.Height;
     Out->Pitch = O.Surf.Pitch;
-    Out->Bpp = O.Surf.Bpp;
+    Out->Bpp = Bytes;
     Out->Format = O.Format;
     Out->Segment = OpenedSeg(&O);
     return STATUS_SUCCESS;
@@ -4482,7 +4517,7 @@ static BOOLEAN ApStill(W64_FULL *F, const W64_MAP *M, LONGLONG Addr)
 
 #define W64_SURF_BATCH_BYTES    (1024u * 1024u)     /* system memory: gSysLock held for this much copying at most */
 
-/* Width x Height 32-bit pixels of the allocation into Dst (rows of DstPitch bytes); PASSIVE_LEVEL.
+/* Width x Height pixels of the allocation into Dst as 32-bit pixels (rows of DstPitch bytes); PASSIVE_LEVEL.
  * System memory: in batches of about 1 MiB of rows, gSysLock (shared) taken for each batch only, and the allocation
  * found again before each (not moved, or the copy fails): an allocation created or destroyed meanwhile waits for one
  * batch, not the whole surface. The aperture: mapped once (no lock is held), its pages checked after. The memory
@@ -4493,13 +4528,14 @@ NTSTATUS W64SurfaceCopy(PEPROCESS Process, ULONG Km, UCHAR *Dst, ULONG DstPitch,
     W64_OPENED O;
     W64_MAP M;
     PUCHAR Va;
-    ULONG y, y0, Rows, Seg;
+    ULONG y, y0, Rows, Seg, Bytes;
     BOOLEAN Ok;
 
     if (!OpenedFind(Process, Km, &O)) {
         return STATUS_NOT_FOUND;
     }
-    if (!SurfUsable(&O.Surf) || O.Surf.Width != Width || O.Surf.Height != Height || DstPitch < Width * 4) {
+    Bytes = OpenedBytes(&O);
+    if (Bytes == 0 || O.Surf.Width != Width || O.Surf.Height != Height || DstPitch < Width * 4) {
         return STATUS_NOT_SUPPORTED;
     }
     Seg = OpenedSeg(&O);
@@ -4516,16 +4552,16 @@ NTSTATUS W64SurfaceCopy(PEPROCESS Process, ULONG Km, UCHAR *Dst, ULONG DstPitch,
             }
             if (Seg == W64_SEG_SYSTEM) {
                 Va = MapSeg(O.F, W64_SEG_SYSTEM, (LONGLONG)(ULONG_PTR)(O.SysVa + (SIZE_T)y0 * O.Surf.Pitch),
-                            (ULONG64)O.Surf.Pitch * (n - 1) + (ULONG64)Width * 4, &M);
+                            (ULONG64)O.Surf.Pitch * (n - 1) + (ULONG64)Width * Bytes, &M);
             } else {
                 Va = MapSeg(O.F, W64_SEG_MEMORY, O.MemAt - 1 + (LONGLONG)y0 * O.Surf.Pitch,
-                            (ULONG64)O.Surf.Pitch * (n - 1) + (ULONG64)Width * 4, &M);
+                            (ULONG64)O.Surf.Pitch * (n - 1) + (ULONG64)Width * Bytes, &M);
             }
             if (Va == NULL) {
                 return STATUS_INVALID_ADDRESS;
             }
             for (y = 0; y < n; y++) {
-                RtlCopyMemory(Dst + (SIZE_T)(y0 + y) * DstPitch, Va + (SIZE_T)y * O.Surf.Pitch, (SIZE_T)Width * 4);
+                SurfRow(Dst + (SIZE_T)(y0 + y) * DstPitch, Va + (SIZE_T)y * O.Surf.Pitch, Width, Bytes);
             }
             UnmapSeg(&M);
         }
@@ -4539,7 +4575,7 @@ NTSTATUS W64SurfaceCopy(PEPROCESS Process, ULONG Km, UCHAR *Dst, ULONG DstPitch,
         return STATUS_INVALID_ADDRESS;
     }
     for (y = 0; y < Height; y++) {
-        RtlCopyMemory(Dst + (SIZE_T)y * DstPitch, Va + (SIZE_T)y * O.Surf.Pitch, (SIZE_T)Width * 4);
+        SurfRow(Dst + (SIZE_T)y * DstPitch, Va + (SIZE_T)y * O.Surf.Pitch, Width, Bytes);
     }
     Ok = ApStill(O.F, &M, O.ApAddr) && OpenedStill(Process, Km, &O);
     UnmapSeg(&M);
