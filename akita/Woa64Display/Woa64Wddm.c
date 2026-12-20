@@ -1948,7 +1948,8 @@ static VOID PerfSay(CHAR *T, SIZE_T Size, SIZE_T *At, const CHAR *Format, ...)
 /* the worker, every W64_DUMP_PERIOD: the file, then a new period */
 static VOID PerfWrite(VOID)
 {
-    static const WCHAR Path[] = L"\\??\\C:\\Data\\Woa64Perf.txt";
+    static const WCHAR *const Paths[2] = { L"\\??\\C:\\Data\\Woa64Perf.txt", L"\\SystemRoot\\Woa64Perf.txt" };
+    ULONG Try;
     W64_PERF_RANGE Copy[2][PERF_RANGES];
     LONGLONG Now = PerfNow(), Period = gPerfPeriodQpc;
     UNICODE_STRING U;
@@ -1991,12 +1992,16 @@ static VOID PerfWrite(VOID)
             PerfSay(T, Size, &At, "\r\n");
         }
     }
-    RtlInitUnicodeString(&U, Path);
-    InitializeObjectAttributes(&Oa, &U, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
-    if (NT_SUCCESS(ZwCreateFile(&h, GENERIC_WRITE | SYNCHRONIZE, &Oa, &Io, NULL, FILE_ATTRIBUTE_NORMAL, 0,
-                                FILE_OVERWRITE_IF, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0))) {
-        (VOID)ZwWriteFile(h, NULL, NULL, NULL, &Io, T, (ULONG)At, NULL, NULL);
-        ZwClose(h);
+    for (Try = 0; Try < 2; Try++) {     /* the phone's data root, else the Windows directory */
+        RtlInitUnicodeString(&U, Paths[Try]);
+        InitializeObjectAttributes(&Oa, &U, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+        if (NT_SUCCESS(ZwCreateFile(&h, GENERIC_WRITE | SYNCHRONIZE, &Oa, &Io, NULL, FILE_ATTRIBUTE_NORMAL, 0,
+                                    FILE_OVERWRITE_IF, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL,
+                                    0))) {
+            (VOID)ZwWriteFile(h, NULL, NULL, NULL, &Io, T, (ULONG)At, NULL, NULL);
+            ZwClose(h);
+            break;
+        }
     }
     ExFreePoolWithTag(T, WOA64_TAG);
 }

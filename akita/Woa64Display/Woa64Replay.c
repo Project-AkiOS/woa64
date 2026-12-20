@@ -317,31 +317,42 @@ static ULONG64 Us(VOID)
     return (ULONG64)KeQueryInterruptTime() / 10;
 }
 
-/* \??\C:\Data\Woa64Replay-<Name>.<Ext> */
+/* C:\Data\Woa64Replay-<Name>.<Ext> (the phone's data root), else the Windows directory */
 static NTSTATUS RplWrite(const WCHAR *Name, const WCHAR *Ext, const VOID *Data, ULONG Size)
 {
-    static const WCHAR Prefix[] = L"\\??\\C:\\Data\\Woa64Replay-";
+    static const WCHAR *const Prefixes[2] = { L"\\??\\C:\\Data\\Woa64Replay-", L"\\SystemRoot\\Woa64Replay-" };
+    static LONG First;                  /* the prefix that worked last */
     WCHAR Path[80];
     UNICODE_STRING U;
     OBJECT_ATTRIBUTES Oa;
     IO_STATUS_BLOCK Io;
     HANDLE h;
-    NTSTATUS Status;
-    ULONG n = ARRAYSIZE(Prefix) - 1, i;
+    NTSTATUS Status = STATUS_UNSUCCESSFUL;
+    ULONG n, i, t, Which;
 
-    RtlCopyMemory(Path, Prefix, n * sizeof(WCHAR));
-    for (i = 0; Name[i] != 0 && n < ARRAYSIZE(Path) - 24; i++) {
-        Path[n++] = Name[i];
+    for (t = 0; t < 2; t++) {
+        Which = ((ULONG)First + t) & 1;
+        for (n = 0; Prefixes[Which][n] != 0; n++) {
+            Path[n] = Prefixes[Which][n];
+        }
+        for (i = 0; Name[i] != 0 && n < ARRAYSIZE(Path) - 24; i++) {
+            Path[n++] = Name[i];
+        }
+        Path[n++] = L'.';
+        for (i = 0; Ext[i] != 0 && n < ARRAYSIZE(Path) - 1; i++) {
+            Path[n++] = Ext[i];
+        }
+        Path[n] = 0;
+        RtlInitUnicodeString(&U, Path);
+        InitializeObjectAttributes(&Oa, &U, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+        Status = ZwCreateFile(&h, GENERIC_WRITE | SYNCHRONIZE, &Oa, &Io, NULL, FILE_ATTRIBUTE_NORMAL, 0,
+                              FILE_OVERWRITE_IF, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE |
+                              FILE_WRITE_THROUGH, NULL, 0);
+        if (NT_SUCCESS(Status)) {
+            InterlockedExchange(&First, (LONG)Which);
+            break;
+        }
     }
-    Path[n++] = L'.';
-    for (i = 0; Ext[i] != 0 && n < ARRAYSIZE(Path) - 1; i++) {
-        Path[n++] = Ext[i];
-    }
-    Path[n] = 0;
-    RtlInitUnicodeString(&U, Path);
-    InitializeObjectAttributes(&Oa, &U, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
-    Status = ZwCreateFile(&h, GENERIC_WRITE | SYNCHRONIZE, &Oa, &Io, NULL, FILE_ATTRIBUTE_NORMAL, 0, FILE_OVERWRITE_IF,
-                          FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE | FILE_WRITE_THROUGH, NULL, 0);
     if (!NT_SUCCESS(Status)) {
         return Status;
     }

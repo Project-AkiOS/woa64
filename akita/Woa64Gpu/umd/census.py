@@ -16,7 +16,10 @@ import zlib
 KITS = '/mnt/c/Program Files (x86)/Windows Kits/10/Include/10.0.16299.0/um/'
 HEADER_VERSION = 12                     # D3D11DDI_MINOR_HEADER_VERSION of the 16299 headers
 TABLES = {0x000B0010: ('D3DWDDM1_3DDI_DEVICEFUNCS', 164), 0x000B0020: ('D3DWDDM2_0DDI_DEVICEFUNCS', 168),
-          0x000B0022: ('D3DWDDM2_1DDI_DEVICEFUNCS', 170), 0x000B0023: ('D3DWDDM2_2DDI_DEVICEFUNCS', 174)}
+          0x000B0022: ('D3DWDDM2_1DDI_DEVICEFUNCS', 170), 0x000B0023: ('D3DWDDM2_2DDI_DEVICEFUNCS', 174),
+          0x000B002D: ('D3DWDDM2_6DDI_DEVICEFUNCS', 0)}     # Windows 11; count 0: the longest definition
+KITS_W11 = KITS.replace('10.0.16299.0', '10.0.26100.0')
+HEADER_VERSION_W11 = 25
 ADAPTER = ['CalcPrivateDeviceSize', 'CreateDevice', 'CloseAdapter', 'GetSupportedVersions', 'GetCaps', 'OpenAdapter10_2']
 
 
@@ -52,7 +55,16 @@ def members(path, name):
 def device_names(interface):
     if interface not in TABLES:
         return None
+    global HEADER_VERSION
     name, n = TABLES[interface]
+    if n == 0:
+        old, HEADER_VERSION = HEADER_VERSION, HEADER_VERSION_W11
+        try:
+            cands = members(KITS_W11 + 'd3d10umddi.h', name)
+        except OSError:
+            cands = []
+        HEADER_VERSION = old
+        return max(cands, key=len) if cands else None
     for cand in members(KITS + 'd3d10umddi.h', name):
         if len(cand) == n:
             return cand
