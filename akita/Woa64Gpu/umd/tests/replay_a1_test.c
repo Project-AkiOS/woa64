@@ -1835,7 +1835,7 @@ int main(int argc, char **argv)
                 p += sizeof(*Rr) + (Rr->Type == W64RJ_R_DATA || Rr->Type == W64RJ_R_INFO ? ((Rr->Bytes + 7) & ~7u) : 0);
             }
             for (i = 0; i < V.H->Buffers; i++) {
-                Base += V.Buf[i].Flags == W64RJ_B_BASE && V.Buf[i].Bytes == V.H->TargetStride * V.H->TargetHeight;
+                Base += V.Buf[i].Flags == W64RJ_B_BASE && V.Buf[i].Bytes == W64RJ_BASE_STRIDE(V.H->TargetWidth) * V.H->TargetHeight;
             }
             CHECK((V.H->Flags & (W64RJ_F_STEPB | W64RJ_F_CLEARS)) == W64RJ_F_STEPB, "step B: flags %x", V.H->Flags);
         }

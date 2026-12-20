@@ -1353,7 +1353,7 @@ static ULONG Plan(A1 *a, ULONG i, ULONG *Flags)
         v = &d->Srv[1][k];
         s = SnapOf(a, v->Snap);
         if (s != NULL && s->Status == W64C_S_BASE) {
-            if (!a->Preload || w64u_a1_texture_format(v->Format, &Bytes) == 0 || Bytes != 4 || (a->W * 4) % 64 != 0 ||
+            if (!a->Preload || w64u_a1_texture_format(v->Format, &Bytes) == 0 || Bytes != 4 ||
                 s->W != a->W || s->H != a->H) {
                 return W64RJ_W_STAGE;
             }
@@ -1677,7 +1677,7 @@ static void Emit(A1 *a, ULONG i, ULONG *Flags, DRAWOUT *o)
                 if (s != NULL && s->Status == W64C_S_BASE && Fmt != 0) {
                     Tw = a->W;                          /* the base buffer, as the target */
                     Th = a->H;
-                    Pitch = a->W * 4;
+                    Pitch = W64RJ_BASE_STRIDE(a->W);
                     Target = a->Bb;
                     At = 0;
                 } else if (Sf >= 0) {
@@ -1831,7 +1831,9 @@ static void Stream(A1 *a, CS *c, ULONG i, ULONG Pass, const DRAWOUT *o, ULONG Ti
     if (r == NULL || !r->FrontCCW) {
         Dcd0 |= 1u << 16;               /* D3D's clockwise front is anticlockwise in the tiler's y-down space */
     }
-    if (r == NULL || r->Cull == 3) {
+    if (a->Preload && i == 0) {
+        /* the preload covers the target whichever way its triangle winds: nothing culled */
+    } else if (r == NULL || r->Cull == 3) {
         Dcd0 |= 1u << 18;               /* the default state culls the back */
     } else if (r->Cull == 2) {
         Dcd0 |= 1u << 17;
@@ -2205,7 +2207,7 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
     /* step B: one pass (no second target); the base buffer when the first draw preloads */
     a->T2 = Cap->StepB ? a->T1 : RjbBuffer(&a->B, a->W * a->H * 4, 0);
     if (a->Preload) {
-        a->Bb = RjbBuffer(&a->B, a->W * a->H * 4, W64RJ_B_BASE);
+        a->Bb = RjbBuffer(&a->B, W64RJ_BASE_STRIDE(a->W) * a->H, W64RJ_B_BASE);
     }
 
     /* phase 1: what is drawn, and the clear (a clear of the target before its first draw is the passes' clear) */

@@ -1978,7 +1978,7 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
     O->StepB = (H->Flags & W64RJ_F_STEPB) != 0;
     O->Clears = O->StepB && Bb == ~0u && (H->Flags & W64RJ_F_CLEARS) != 0;
     if (Bb != ~0u && (!Keep || !STEPB_ON() || A1 == NULL || !O->StepB ||
-                      V.Buf[Bb].Bytes < H->TargetStride * H->TargetHeight)) {
+                      V.Buf[Bb].Bytes < W64RJ_BASE_STRIDE(H->TargetWidth) * H->TargetHeight)) {
         O->SbWhy = RPL_SB_NO_BUFFER;            /* (a base only the step B loop fills) */
         Res.Stage = -W64RJ_S_BUFFERS;
         Res.Status = STATUS_NOT_SUPPORTED;
@@ -2061,7 +2061,7 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
     /* step B: the target's earlier content, from the copy of its frame's flip buffer (none: the job is not run, its
        picture could not be right) */
     if (Bb != ~0u) {
-        O->SbWhy = BaseBind(H->Frame, Cpu[Bb], H->TargetWidth, H->TargetHeight, H->TargetStride, O);
+        O->SbWhy = BaseBind(H->Frame, Cpu[Bb], H->TargetWidth, H->TargetHeight, W64RJ_BASE_STRIDE(H->TargetWidth), O);
         if (O->SbWhy != RPL_SB_BOUND) {
             Res.Stage = -W64RJ_S_BUFFERS;
             Res.Status = STATUS_NOT_FOUND;

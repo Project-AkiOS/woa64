@@ -101,6 +101,9 @@ typedef struct W64RJ_BUFFER {
     ULONG   Flags;                      /* W64RJ_B_* */
 } W64RJ_BUFFER;
 #define W64RJ_B_EXECUTE         1u
+/* the base buffer's row bytes for a target of w pixels (texture rows are 64-byte aligned; the target's own rows,
+   TargetStride, are not) */
+#define W64RJ_BASE_STRIDE(w)    (((w) * 4u + 63u) & ~63u)
 #define W64RJ_B_BASE            2u      /* step B: no content of its own; the miniport binds the earlier content of the
                                            frame's flip buffer here (the preload draw reads it), rows of
                                            TargetStride bytes, TargetWidth x TargetHeight */
