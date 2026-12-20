@@ -2329,6 +2329,7 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
     W64RJ_HEADER H;
     CS c;
     DRAWOUT *Do = NULL;
+    ULONG Whole;
     ULONG Bytes = 0, i, k, Fbd[2], Tiler[2], Heap, Samples, Zsd, Tls, Stream_, Clear[2], Last = W64C_NONE, Pa;
     ULONG Fmt = 0, Drawn = 0, Main = 0, Seen = 0, *Wd, NPass = 2, Order[A1_OFFS], Inits = 0;
     int Srgb = 0, Cleared = 0;
@@ -2629,6 +2630,25 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
     }
     a->D.At = Stream_ + c.N * 8;
 
+    /* the whole frame: every draw and clear into the target is the job's, and nothing stood in */
+    Whole = (Cap->Cut != 0 ? W64RJ_NW_CUT : 0) | (a->Missing != 0 ? W64RJ_NW_MISSING : 0) |
+            (a->Info.Draws != Cap->Draws ? W64RJ_NW_LISTED : 0);
+    for (i = 0; i < a->Info.Draws; i++) {
+        /* (a->Patterns also counts the slots a shader names and nothing is bound to: not a stand-in) */
+        if (a->Info.Draw[i].Flags & W64RJ_D_PATTERN) {
+            Whole |= W64RJ_NW_PATTERN;
+        }
+    }
+    for (i = 0; i < a->Info.Draws && i < Cap->Draws && !(Whole & W64RJ_NW_DRAW); i++) {
+        const W64C_DRAW *d = &Cap->Draw[i];
+
+        if (d->RtId == a->Rt && d->Kind <= W64UMD_E_CLEAR_RTV &&
+            !(a->Info.Draw[i].Flags & (W64RJ_D_DRAWN | W64RJ_D_CLEAR))) {
+            Whole |= W64RJ_NW_DRAW | (ULONG)(a->Info.Draw[i].Flags >> 8) << 8;     /* (with its reason) */
+        }
+    }
+    a->Info.Reserved = Whole;
+    Whole = Whole == 0;
     a->Info.Magic = W64RJ_A1_MAGIC;
     a->Info.Size = sizeof(a->Info);
     a->Info.Target2Buffer = NPass == 2 ? a->T2 : a->T1;
@@ -2672,7 +2692,9 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
         }
     }
     /* (step B too: a pixel neither preloaded nor drawn stays the sentinel, and the comparison refuses the frame) */
-    RjbFill(&a->B, a->T1, 0, a->W * a->H * 4, W64RJ_P_WORD, 0, 0, 0, A1_SENTINEL);
+    if (!Cap->Direct) {
+        RjbFill(&a->B, a->T1, 0, a->W * a->H * 4, W64RJ_P_WORD, 0, 0, 0, A1_SENTINEL);
+    }
     if (NPass == 2) {
         RjbFill(&a->B, a->T2, 0, a->W * a->H * 4, W64RJ_P_WORD, 0, 0, 0, A1_SENTINEL);
     }
@@ -2691,7 +2713,8 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
 
     memset(&H, 0, sizeof(H));
     H.Kind = W64RJ_KIND_A1;
-    H.Flags = (a->Patterns ? W64RJ_F_PATTERN : 0) | (a->Missing ? W64RJ_F_MISSING : 0) |
+    H.Flags = (Whole ? W64RJ_F_WHOLE : 0) |
+              (a->Patterns ? W64RJ_F_PATTERN : 0) | (a->Missing ? W64RJ_F_MISSING : 0) |
               (Drawn < Cap->Draws + Cap->Cut ? W64RJ_F_CUT : 0) | (Cap->StepB ? W64RJ_F_STEPB : 0) |
               (Cap->StepB && !a->Preload ? W64RJ_F_CLEARS : 0);
     H.StreamBuffer = a->Db;

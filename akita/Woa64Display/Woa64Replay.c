@@ -373,10 +373,36 @@ static const WCHAR *KindName(ULONG Kind)
 /* a marked frame: its reference (step A1) and the surfaces of other processes it read (step A2)                    */
 
 /* FALSE: another thread is initialising right now (the caller says busy) */
+#define STEPB_ALL   (W64UMD_CFG_STEPB | W64UMD_CFG_REPLAY_LOOP | W64UMD_CFG_REPLAY_KEEP)
+#define STEPB_ON()  ((gUmdConfig & STEPB_ALL) == STEPB_ALL && !(gUmdConfig & W64UMD_CFG_NO_REPLAY))
+
+#define DIRECT_ON() (STEPB_ON() && (gUmdConfig & W64UMD_CFG_DIRECT) != 0)
+
+/* the direct path's first cut (W64UMD_CFG_DIRECT): the marked frame's job, sent from its present, publishes its
+   target when the whole frame is in it; the scanout of that frame's flip waits a little and shows it */
+#define DIR_NONE        0
+#define DIR_FLYING      1               /* its job was accepted */
+#define DIR_READY       2               /* the target is the frame's picture */
+#define DIR_NOT         3               /* the job failed, or was not the whole frame */
+#define DIR_WAIT_MS     40
+static struct {
+    KEVENT          Lock;               /* the target: the job writes it, the scanout reads it (set: free) */
+    KEVENT          Done;
+    volatile LONG   State;
+    ULONG           Frame;
+    const UCHAR    *Target;
+    ULONG           Width, Height, Stride;
+    ULONG64         SentUs;
+    ULONG           Armed, Shown, NotWhole, Failed, TimedOut, Other, Runs;
+    W64RJ_RANGE     WaitUs, ReadyMs;    /* the scanout's wait; the job's escape to its picture ready */
+} gDir;
+
 static BOOLEAN CycleInit(VOID)
 {
     if (InterlockedCompareExchange(&gCycleInit, 1, 0) == 0) {
         KeInitializeEvent(&gRefDone, NotificationEvent, FALSE);
+        KeInitializeEvent(&gDir.Done, NotificationEvent, FALSE);
+        KeInitializeEvent(&gDir.Lock, SynchronizationEvent, TRUE);
         KeInitializeEvent(&gSurfDone, NotificationEvent, TRUE);
         ExInitializeFastMutex(&gCycleLock);
         (VOID)ExInitializeResourceLite(&gPinLock);
@@ -996,7 +1022,8 @@ VOID W64ReplayScanout(const UCHAR *Va, ULONG Width, ULONG Height, ULONG Pitch, U
         return;
     }
     SurfCrcTake(RPL_CRC_SCAN, FALSE, FALSE);            /* (the frame is on the panel: the rasterizer is done) */
-    if (Va != NULL && Bpp == 4 && Width != 0 && Height != 0 && Width <= 8192 && Height <= 8192 && Pitch >= Width * 4) {
+    if (!DIRECT_ON() &&                             /* (the direct path compares nothing) */
+        Va != NULL && Bpp == 4 && Width != 0 && Height != 0 && Width <= 8192 && Height <= 8192 && Pitch >= Width * 4) {
         B = (UCHAR *)ExAllocatePool2 (POOL_FLAG_PAGED, (SIZE_T)Width * 4 * Height, W64_RPL_TAG);
         if (B != NULL) {
             for (y = 0; y < Height; y++) {
@@ -1033,9 +1060,6 @@ VOID W64ReplayOnPanel(LONG PanelSeq)
 /* (Next), which becomes the copy when the hold ends, so the buffer's newest picture is always kept. A wrong base     */
 /* (a flip the worker skipped, the rasterizer still drawing) only makes the comparison refuse the frame.            */
 /* ---------------------------------------------------------------------------------------------------------------- */
-
-#define STEPB_ALL   (W64UMD_CFG_STEPB | W64UMD_CFG_REPLAY_LOOP | W64UMD_CFG_REPLAY_KEEP)
-#define STEPB_ON()  ((gUmdConfig & STEPB_ALL) == STEPB_ALL && !(gUmdConfig & W64UMD_CFG_NO_REPLAY))
 
 #define RPL_BASES       3u
 #define BASE_IDLE       0
@@ -1092,6 +1116,49 @@ static struct {
 static ULONG SbBucket(ULONG Ms)
 {
     return Ms < 8 ? 0 : Ms < 16 ? 1 : Ms < 33 ? 2 : Ms < 50 ? 3 : Ms < 100 ? 4 : 5;
+}
+
+/* the scanout worker (PASSIVE_LEVEL), about to put the marked frame's flip on the panel: TRUE with the Mali's picture
+   of that frame (Width x Height, rows of *Stride bytes), to be let go with W64DirectEnd once it is on the panel */
+BOOLEAN W64DirectBegin(ULONG Width, ULONG Height, const UCHAR **Va, ULONG *Stride)
+{
+    LARGE_INTEGER Wait, Zero = { 0 };
+    ULONG64 T0 = Us();
+
+    if (!DIRECT_ON() || gCycleInit != 2 || gDir.State == DIR_NONE) {
+        return FALSE;
+    }
+    if (gDir.State == DIR_FLYING) {
+        Wait.QuadPart = -10000ll * DIR_WAIT_MS;
+        (VOID)KeWaitForSingleObject(&gDir.Done, Executive, KernelMode, FALSE, &Wait);
+    }
+    w64rj_range_add(&gDir.WaitUs, (ULONG)(Us() - T0));
+    /* (a job still running keeps the lock: never waited for here) */
+    if (gDir.State != DIR_READY || gDir.Frame != gRefFrame ||
+        KeWaitForSingleObject(&gDir.Lock, Executive, KernelMode, FALSE, &Zero) != STATUS_SUCCESS) {
+        if (gDir.State == DIR_FLYING) {
+            gDir.TimedOut++;
+        } else if (gDir.State != DIR_NOT) {
+            gDir.Other++;
+        }
+        return FALSE;
+    }
+    if (gDir.State == DIR_READY && gDir.Frame == gRefFrame && gDir.Target != NULL && gDir.Width == Width &&
+        gDir.Height == Height) {
+        *Va = gDir.Target;
+        *Stride = gDir.Stride;
+        gDir.Shown++;
+        return TRUE;                            /* (the lock held: the next job waits) */
+    }
+    gDir.Other++;
+    KeSetEvent(&gDir.Lock, 0, FALSE);
+    return FALSE;
+}
+
+VOID W64DirectEnd(VOID)
+{
+    InterlockedExchange(&gDir.State, DIR_NONE);
+    KeSetEvent(&gDir.Lock, 0, FALSE);
 }
 
 /* the scanout worker (PASSIVE_LEVEL), every whole flip it puts on the panel while step B is on: Va its pixels */
@@ -1906,6 +1973,9 @@ static VOID RplShow(const W64RJ_HEADER *H, const UCHAR *Target, const W64RJ_RESU
                ((ULONG64)S.WriteUs << 32) | S.ReadUs);
 }
 
+static ULONG gNotWhole[5], gNotWholeWhy[16];    /* by W64RJ_NW_* bit; NW_DRAW by the draw's reason */
+static ULONG gWholeJobs[2];             /* the loop's jobs: [1] with W64RJ_F_WHOLE (the whole frame is the job's) */
+
 static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
 {
     RPL_GPU *G, Own;
@@ -1927,6 +1997,7 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
     const W64RJ_A1INFO *A1 = NULL;
     BOOLEAN Keep = Loop && (gUmdConfig & W64UMD_CFG_REPLAY_KEEP) != 0, Failed = FALSE, Pinned = FALSE;
     BOOLEAN Snap = Keep && (gUmdConfig & W64UMD_CFG_REPLAY_SNAP) != 0;
+    BOOLEAN Direct = Keep && DIRECT_ON() && Bytes >= sizeof(*H) && gDir.State == DIR_FLYING && gDir.Frame == H->Frame;
     ULONG64 Tq;
     RPL_READ Rd;
     ULONG i, Files = 0, TargetBytes = 0, Verdict = 0, Bb = ~0u;
@@ -1948,6 +2019,10 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
     RtlZeroMemory(&Own, sizeof(Own));
     RtlZeroMemory(&Rd, sizeof(Rd));
     G = Keep ? &gKeep : &Own;
+    if (Direct) {
+        (VOID)KeWaitForSingleObject(&gDir.Lock, Executive, KernelMode, FALSE, NULL);    /* (the scanout may still
+                                                                                           read the last target) */
+    }
     O->Kept = Keep;
     O->Snap = Snap;
     O->Passes = 2;
@@ -1978,6 +2053,15 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
         O->SurfWanted = O->Passes * A1->Surfaces;
     }
     Res.Stage = W64RJ_S_CHECKED;
+    if (Loop && A1 != NULL) {
+        gWholeJobs[(H->Flags & W64RJ_F_WHOLE) != 0]++;
+        for (i = 0; i < 5; i++) {
+            gNotWhole[i] += (A1->Reserved >> i) & 1;
+        }
+        if (A1->Reserved & W64RJ_NW_DRAW) {
+            gNotWholeWhy[(A1->Reserved >> 8) & 15]++;
+        }
+    }
 
     /* Woa64Gpu's kernel interface and our address space (kept ones as they are) */
     Tq = Us();
@@ -2200,7 +2284,9 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
     if (Cpu[H->TargetBuffer] != NULL) {
         w64csf_cache_sync(&G->If, Cpu[H->TargetBuffer], TargetBytes);
         Target = Cpu[H->TargetBuffer];
-        w64rj_stats(H, Target, &Res);
+        if (!Direct) {
+            w64rj_stats(H, Target, &Res);
+        }
         if (!Loop) {
             RPL_TRACE("RPLC", ((ULONG64)Res.TargetCrc << 32) | Res.Expected, ((ULONG64)Res.Clear << 32) | Res.Other);
         }
@@ -2219,6 +2305,26 @@ Done:
         PinRelease();
     }
     Tp = Us();
+    if (Direct) {
+        /* the direct path: the target is the frame's picture, or the rasterizer's stays; nothing is compared */
+        BOOLEAN Ok = !Failed && Res.Stage == W64RJ_S_DONE && Target != NULL && (H->Flags & W64RJ_F_WHOLE) != 0;
+
+        gDir.Target = Target;
+        gDir.Width = H->TargetWidth;
+        gDir.Height = H->TargetHeight;
+        gDir.Stride = H->TargetStride;
+        if (Ok) {
+            w64rj_range_add(&gDir.ReadyMs, (ULONG)((Us() - gDir.SentUs) / 1000));
+        } else if (Failed || Res.Stage != W64RJ_S_DONE) {
+            gDir.Failed++;
+        } else {
+            gDir.NotWhole++;
+        }
+        InterlockedExchange(&gDir.State, Ok ? DIR_READY : DIR_NOT);
+        KeSetEvent(&gDir.Lock, 0, FALSE);
+        KeSetEvent(&gDir.Done, 0, FALSE);
+        Res.Pass = 0;
+    } else {
     Res.Pass = Target != NULL ? w64rj_passed(H, &Res) : 0;
     if (A1 != NULL && Target != NULL && (Target2 != NULL || A1->Target2Buffer == H->TargetBuffer)) {
         Verdict = RplA1(H, A1, Target, Target2 != NULL ? Target2 : Target, &Res, &Files, Loop, O);
@@ -2227,6 +2333,7 @@ Done:
         Res.Reserved[1] = (ULONG)gRefState;
     } else if (A1 != NULL) {
         Res.Pass = 0;
+    }
     }
     O->CmpUs = (ULONG)(Us() - Tp);
     O->Stage = Res.Stage;
@@ -2254,7 +2361,7 @@ Done:
                   ((ULONG64)After.Restarts << 32) | After.HeapGrows);
     }
     /* cut 1: a complete, verified replay on the panel, once (while its frame's flip is still what it shows) */
-    if (Target != NULL && Keep && !Failed && (gUmdConfig & W64UMD_CFG_REPLAY_SHOW)) {
+    if (Target != NULL && Keep && !Failed && !Direct && (gUmdConfig & W64UMD_CFG_REPLAY_SHOW)) {
         RplShow(H, Target, &Res, O, Verdict, Rd.Marked);
     }
     /* the targets were read in place: the buffers go only now, with the run, or (KEEP) after a failure */
@@ -2461,6 +2568,24 @@ static VOID LoopSummary(VOID)
         static const CHAR *const Buckets[SB_HIST] = { "<8", "<16", "<33", "<50", "<100", ">=100" };
         const W64RJ_RANGE *R;
 
+        Say(&T, "whole frames (every draw into the target in the job, nothing standing in): %u of %u jobs\r\n",
+            gWholeJobs[1], gWholeJobs[0] + gWholeJobs[1]);
+        Say(&T, "  not whole: draws left out %u, a texture stood in %u, a buffer unknown %u, events not listed %u, a "
+            "draw into the target not drawn %u (by reason", gNotWhole[0], gNotWhole[1], gNotWhole[2], gNotWhole[3],
+            gNotWhole[4]);
+        for (i = 0; i < 16; i++) {
+            if (gNotWholeWhy[i] != 0) {
+                Say(&T, " %u: %u", i, gNotWholeWhy[i]);
+            }
+        }
+        Say(&T, ")\r\n");
+        if (DIRECT_ON()) {
+            Say(&T, "direct: jobs %u; the Mali's picture on the panel %u, not the whole frame %u, failed %u, not ready "
+                "in %u ms %u, other %u; scanout wait us min/avg/max %u/%u/%u; escape to ready ms %u/%u/%u\r\n",
+                gDir.Armed, gDir.Shown, gDir.NotWhole, gDir.Failed, DIR_WAIT_MS, gDir.TimedOut, gDir.Other,
+                gDir.WaitUs.N ? gDir.WaitUs.Min : 0, w64rj_range_avg(&gDir.WaitUs), gDir.WaitUs.Max,
+                gDir.ReadyMs.N ? gDir.ReadyMs.Min : 0, w64rj_range_avg(&gDir.ReadyMs), gDir.ReadyMs.Max);
+        }
         Say(&T, "step B (stage 1%s): dwm flips %u; by the Mali on the panel %u, by the rasterizer %u\r\n",
             (gUmdConfig & W64UMD_CFG_STEPB_MARK) ? ", marked green" : "", gSb.Flips, gSb.Shown,
             gSb.Flips - gSb.Shown);
@@ -2672,7 +2797,8 @@ static VOID W64LoopThread(PVOID Context)
         InterlockedExchange(&gLoopStop, (LONG)Stop);
         LOOP_TRACE("RPLZ", ((ULONG64)Stop << 32) | gLoop.Replays, ((ULONG64)(ULONG)O.JobStatus << 32) | O.Fault);
         LoopSummary();
-    } else if (gLoop.Replays == 1 || gLoop.Replays % 10 == 0) {
+    } else if (DIRECT_ON() ? (++gDir.Runs == 5 || gDir.Runs % 20 == 0) :
+                             (gLoop.Replays == 1 || gLoop.Replays % 10 == 0)) {
         if (gLoop.Replays % 10 == 0) {
             LOOP_TRACE("RPLL", ((ULONG64)gLoop.Replays << 32) | gLoop.Verdict[2],
                        ((ULONG64)(gLoop.Verdict[1] + gLoop.Verdict[0]) << 32) | gLoop.WorstDifferent);
@@ -2746,6 +2872,14 @@ NTSTATUS W64ReplayJob(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULONG64
             Answer = W64UMD_JOB_BUSY;
         } else {
             Answer = W64UMD_JOB_ACCEPTED;
+            if (DIRECT_ON()) {
+                /* (from the frame's present, before its flip: the scanout of that flip waits for this job) */
+                gDir.Frame = J.Frame;
+                gDir.SentUs = Us();
+                gDir.Armed++;
+                KeClearEvent(&gDir.Done);
+                InterlockedExchange(&gDir.State, DIR_FLYING);
+            }
             Buf = (UCHAR *)ExAllocatePool2 (POOL_FLAG_PAGED, J.Bytes, W64_RPL_TAG);
             Lj = (RPL_LOOPJOB *)ExAllocatePool2 (POOL_FLAG_NON_PAGED, sizeof(*Lj), W64_RPL_TAG);
             Status = Buf != NULL && Lj != NULL ? STATUS_SUCCESS : STATUS_NO_MEMORY;
@@ -2785,6 +2919,10 @@ NTSTATUS W64ReplayJob(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULONG64
                 }
                 (VOID)CycleReset(FALSE);
                 InterlockedExchange(&gLoopBusy, 0);
+                if (DIRECT_ON()) {
+                    InterlockedExchange(&gDir.State, DIR_NOT);  /* (no job runs for it) */
+                    KeSetEvent(&gDir.Done, 0, FALSE);
+                }
             }
         }
     }

@@ -534,6 +534,23 @@ static ULONG Build(const struct W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG 
     return Bytes;
 }
 
+/* the direct path: the present waits for the compile thread to build its frame's job */
+static HANDLE gBuilt;
+
+static void BuiltSet(void)
+{
+    if (gBuilt != NULL) {
+        SetEvent(gBuilt);
+    }
+}
+
+static void BuiltWait(ULONG Ms)
+{
+    if (gBuilt != NULL) {
+        (void)WaitForSingleObject(gBuilt, Ms);
+    }
+}
+
 /*
  * An opened shared surface's address in this process (0: none): our own lock of it, as the rasterizer makes its own
  * (pfnLockCb, flags DonotWait | IgnoreSync: what its LockKmMemoryStatic passes for a lock it does not keep). Such a
@@ -946,6 +963,11 @@ static void SetUp(const D3D10DDIARG_OPENADAPTER *a)
             O.Build = Build;
             O.Mark = Mark;
             O.Describe = Describe;
+            if (gConfig & W64UMD_CFG_DIRECT) {
+                gBuilt = CreateEventW(NULL, FALSE, FALSE, NULL);
+                O.BuiltSet = BuiltSet;
+                O.BuiltWait = BuiltWait;
+            }
             gTlsKm = TlsAlloc();
             if (gTlsKm != TLS_OUT_OF_INDEXES) {
                 gNoteAllocs = TRUE;

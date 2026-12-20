@@ -2255,7 +2255,21 @@ static VOID ScanoutFull(W64_FULL *F)
         TRACE_FEW("WSKP", F->Cur.Seg, ((ULONG64)F->Cur.Surf.Width << 32) | F->Cur.Surf.Height);
         return;
     }
-    ScanoutBands(F, Va, &F->Cur.Surf);
+    {
+        const UCHAR *Mali = NULL;
+        ULONG Stride = 0;
+
+        if (Reference && F->Cur.Surf.Bpp == 4 &&
+            W64DirectBegin(F->Cur.Surf.Width, F->Cur.Surf.Height, &Mali, &Stride)) {
+            W64_SURF S = F->Cur.Surf;           /* the direct path: this frame as the Mali drew it */
+
+            S.Pitch = Stride;
+            ScanoutBands(F, Mali, &S);
+            W64DirectEnd();
+        } else {
+            ScanoutBands(F, Va, &F->Cur.Surf);
+        }
+    }
     /* step B: what this flip buffer holds now is the base of the next frame dwm draws into it */
     W64ReplayBase(F->Cur.Alloc, Va, F->Cur.Surf.Width, F->Cur.Surf.Height, F->Cur.Surf.Pitch, F->Cur.Surf.Bpp);
     UnmapSeg(&M);

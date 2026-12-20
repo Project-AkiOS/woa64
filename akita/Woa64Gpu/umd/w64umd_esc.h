@@ -219,6 +219,11 @@ typedef struct W64UMD_JOB {
                                                puts the Mali's picture on the panel when it is ready in time and
                                                within 1 of the rasterizer's; the rasterizer still draws every frame */
 #define W64UMD_CFG_STEPB_MARK   0x100000u   /* with STEPB: a green square at the panel's top right on Mali frames */
+#define W64UMD_CFG_DIRECT       0x200000u   /* with STEPB (the direct path's first cut): the job is built and sent
+                                               from its frame's present, not compared, and the scanout of that
+                                               frame's flip waits a little for it and shows the Mali's picture when
+                                               the whole frame was drawn by the job (W64RJ_F_WHOLE); otherwise the
+                                               rasterizer's, as ever */
 /* N: bits 8..15 of UmdConfig, 0 = 30 */
 #define W64UMD_CFG_REPLAY_EVERY(c) ((((c) >> 8) & 0xFFu) != 0 ? (((c) >> 8) & 0xFFu) : 30u)
 

@@ -155,7 +155,7 @@ static ULONG            gCompileUsTotal, gCompileUsMax;
 static ULONG            gRp, gRpWhy, gRpBytes, gRpTold;
 static void            *gRpJob;
 /* B0: every gEvery frames, the whole boot */
-static int              gLoop;
+static int              gLoop, gDirect;  /* gDirect: the job is built and sent from its frame's present */
 static ULONG            gEvery, gRpNext, gRpFrame, gRpCaptUs, gRpBuildUs, gRpSendUs, gLoopSent, gLoopAnswer;
 static ULONG64          gCaptUs;
 
@@ -209,6 +209,8 @@ void w64u_observe_init(const W64U_OBS_PLATFORM *Platform)
     gRetain = gShadowOn;
     gLoop = gShadowOn && gO.SendJob != NULL && (gO.Config & W64UMD_CFG_REPLAY_LOOP) != 0;
     gEvery = W64UMD_CFG_REPLAY_EVERY(gO.Config);
+    gDirect = gLoop && (gO.Config & (W64UMD_CFG_DIRECT | W64UMD_CFG_STEPB | W64UMD_CFG_REPLAY_KEEP)) ==
+                       (W64UMD_CFG_DIRECT | W64UMD_CFG_STEPB | W64UMD_CFG_REPLAY_KEEP);
     w64u_unlock();
 }
 
@@ -1243,6 +1245,9 @@ static void BuildReplay(void)
     }
     __atomic_store_n(&gDirty, 1, __ATOMIC_RELAXED);     /* the next call sends a census, and with it the job */
     w64u_unlock();
+    if (gDirect && gO.BuiltSet != NULL) {
+        gO.BuiltSet();                                  /* (its present waits for this) */
+    }
     if (Bytes == 0 && Buf != NULL) {
         gO.Free(Buf);
     }
@@ -1799,6 +1804,7 @@ static void CaptureEnd(void *hDev)
     }
     c->Frame = gFrames - 1;
     c->OnePass = (gO.Config & W64UMD_CFG_REPLAY_KEEP) != 0;
+    c->Direct = gDirect;
     c->StepB = (gO.Config & (W64UMD_CFG_STEPB | W64UMD_CFG_REPLAY_LOOP | W64UMD_CFG_REPLAY_KEEP)) ==
                (W64UMD_CFG_STEPB | W64UMD_CFG_REPLAY_LOOP | W64UMD_CFG_REPLAY_KEEP);
     c->Shadows = gShadowCount;
@@ -1905,6 +1911,15 @@ static void Present(void *hDev)
         if (gCapt != NULL) {
             gCaptUs += Now() - t;
             gCapt->CaptureUs = (ULONG)gCaptUs;
+        }
+        if (gDirect && gRp == W64U_RP_ARMED && gO.BuiltWait != NULL) {
+            /* the direct path: the compile thread builds the job now (after the frame's shaders), this present
+               waits for it and sends it below; the lock is not held meanwhile (the builder takes it) */
+            gObsHeld = 0;
+            w64u_unlock();
+            gO.BuiltWait(100);
+            w64u_lock();
+            gObsHeld = 1;
         }
     }
     if (gLoop && (gRp == W64U_RP_READY || gRp == W64U_RP_FAILED)) {

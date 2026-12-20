@@ -94,6 +94,7 @@ typedef struct W64U_CAPTURE {
     ULONG   Shadows, ShadowBytes, ShadowsRefused;   /* the shadows when it was taken */
     ULONG   CaptureUs;                  /* its own time on the present path (draws, clears, the present) */
     ULONG   OnePass;                    /* the job may draw once where nothing stands in (W64UMD_CFG_REPLAY_KEEP) */
+    ULONG   Direct;                     /* W64UMD_CFG_DIRECT: nothing compares the target (no sentinel fill) */
     ULONG   StepB;                      /* W64UMD_CFG_STEPB: one pass, the target preloaded from the base buffer */
     W64C_DRAW Draw[W64C_DRAWS];
     W64C_SNAP Snap[W64C_SNAPS];

@@ -37,6 +37,14 @@
 #define W64RJ_F_EXACT           0x08u   /* every pixel must be ClearColour or an expected colour */
 #define W64RJ_F_STEPB           0x10u   /* step B: one pass; its first draw copies the base
                                            buffer (W64RJ_B_BASE) into it unless the frame clears it first */
+#define W64RJ_F_WHOLE           0x40u   /* every draw and clear of the frame into its target is in the job, nothing
+                                           stands in: the target is the frame's picture (but for copies into it) */
+/* W64RJ_A1INFO.Reserved: why the job is not W64RJ_F_WHOLE (0: it is) */
+#define W64RJ_NW_CUT            0x01u   /* the capture left draws out */
+#define W64RJ_NW_PATTERN        0x02u   /* a texture stood in */
+#define W64RJ_NW_MISSING        0x04u   /* a buffer's content was not known */
+#define W64RJ_NW_LISTED         0x08u   /* not every event is listed */
+#define W64RJ_NW_DRAW           0x10u   /* a draw or clear into the target is not in the job (bits 8..15: its reason) */
 #define W64RJ_F_CLEARS          0x20u   /* step B: the frame clears its target before drawing (no base needed) */
 
 /* Relocation targets beyond the buffers */

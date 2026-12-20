@@ -149,6 +149,10 @@ typedef struct W64U_OBS_PLATFORM {
        (0 before; W64U_KM_NONE: it made several); NULL: no more. Called before the rasterizer's CreateResource, and
        with NULL from the thread's next call */
     void    (*KmNote)(ULONG *Km);
+    /* optional (the direct path): the compile thread built the armed frame's job (or failed to); the present waits
+       for that, at most Ms */
+    void    (*BuiltSet)(void);
+    void    (*BuiltWait)(ULONG Ms);
     /* step B0, optional (Config W64UMD_CFG_REPLAY_LOOP): a job (or Bytes 0 and Why) to the miniport, from a present
        under the lock; returns its W64UMD_JOB_* answer */
     LONG    (*SendJob)(void *hDevice, const void *Job, ULONG Bytes, ULONG Why, ULONG Frame, ULONG CaptureUs,
