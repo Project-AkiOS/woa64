@@ -294,7 +294,27 @@ typedef struct _RPL_IMPORT {
     ULONG64 GpuVa;
     ULONG   Km;
     LONG    Moves;
+    BOOLEAN Kept;                               /* gKeepMap's: stays mapped after the job */
 } RPL_IMPORT;
+
+/*
+ * The pinned surfaces' mappings, kept across jobs (gKeep's address space only; used by the one job at a time).
+ * A surface's pages are locked again at every mark; when they are the same pages as last time the Mali's mapping
+ * of them is still right and is used as it is (w11-132: mapping the surfaces anew took most of a job's time).
+ * Between marks the pages are not held and the mapping may point at pages that went elsewhere: nothing reads
+ * through it then, and an entry whose pages differ at its next use is dropped. Read-only mappings.
+ */
+#define RPL_KEEPMAP_MOST    16
+
+typedef struct _RPL_KEEPMAP {
+    ULONG       Km, Pages;
+    ULONG64     GpuVa;
+    PFN_NUMBER *Pfn;                            /* (NULL: free) */
+    ULONG       Used;
+} RPL_KEEPMAP;
+
+static RPL_KEEPMAP  gKeepMap[RPL_KEEPMAP_MOST];
+static ULONG        gKeepMapUse, gKeepMapHits, gKeepMapMisses;
 
 /* what the job's SURFACE records are filled from */
 typedef struct _RPL_READ {
@@ -703,9 +723,28 @@ static VOID PinTimerDpc(PKDPC Dpc, PVOID Context, PVOID A1, PVOID A2)
     }
 }
 
+NTKERNELAPI NTSTATUS PsGetProcessExitStatus(_In_ PEPROCESS Process);
+
 static VOID ProcessNotify(HANDLE ParentId, HANDLE ProcessId, BOOLEAN Create)
 {
     UNREFERENCED_PARAMETER(ParentId);
+    if (!Create && ProcessId == gSurfProcessId) {
+        /* the marking process (the compositor) ends: with what status, at which frame, in whose thread */
+        static volatile LONG Once;
+        ULONG X[8] = { 0 };
+
+        X[0] = (ULONG)PsGetProcessExitStatus(PsGetCurrentProcess());
+        X[1] = gRefFrame;
+        X[2] = (ULONG)(Us() / 1000);
+        X[3] = (ULONG)gDir.State;
+        X[4] = gDir.Frame;
+        X[5] = gDir.Runs;
+        X[6] = (ULONG)(ULONG_PTR)ProcessId;
+        X[7] = (ULONG)gLoopBusy;
+        if (InterlockedIncrement(&Once) == 1) {
+            (VOID)RplWrite(L"B0-exit", L"bin", X, sizeof(X));
+        }
+    }
     if (!Create && gPins != 0 && ProcessId == gSurfProcessId) {
         (VOID)SurfUnpin(TRUE);
     }
@@ -1787,8 +1826,68 @@ static NTSTATUS GpuOpen(RPL_GPU *G, W64GPU_INFO *Info, LONG *Why)
 }
 
 /* everything given back (the address space takes its buffers, heap and imports with it) */
+static VOID KeepMapDrop(RPL_GPU *G, RPL_KEEPMAP *K)
+{
+    if (K->Pfn != NULL) {
+        (VOID)w64csf_bo_free(&G->If, G->Vm, K->GpuVa);
+        ExFreePoolWithTag(K->Pfn, W64_RPL_TAG);
+        K->Pfn = NULL;
+    }
+}
+
+/* the kept mapping of these pages (made now if there is none): its GPU address, 0: none (the caller maps) */
+static ULONG64 KeepMapFind(RPL_GPU *G, ULONG Km, const PFN_NUMBER *Pfn, ULONG Pages)
+{
+    RPL_KEEPMAP *K, *Old = &gKeepMap[0];
+    W64CSF_BO B = { 0 };
+    ULONG i;
+
+    if (G != &gKeep || G->Vm == NULL) {
+        return 0;
+    }
+    for (i = 0; i < RPL_KEEPMAP_MOST; i++) {
+        K = &gKeepMap[i];
+        if (K->Pfn != NULL && K->Km == Km) {
+            if (K->Pages == Pages && RtlCompareMemory(K->Pfn, Pfn, (SIZE_T)Pages * sizeof(*Pfn)) ==
+                                     (SIZE_T)Pages * sizeof(*Pfn)) {
+                K->Used = ++gKeepMapUse;
+                gKeepMapHits++;
+                return K->GpuVa;
+            }
+            KeepMapDrop(G, K);                  /* (other pages under the same handle) */
+        }
+        if (Old->Pfn != NULL && (K->Pfn == NULL || K->Used < Old->Used)) {
+            Old = K;
+        }
+    }
+    gKeepMapMisses++;
+    KeepMapDrop(G, Old);
+    Old->Pfn = (PFN_NUMBER *)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)Pages * sizeof(*Pfn), W64_RPL_TAG);
+    if (Old->Pfn == NULL) {
+        return 0;
+    }
+    if (!NT_SUCCESS(w64csf_bo_import(&G->If, G->Vm, (PFN_NUMBER *)Pfn, Pages, W64CSF_BO_READONLY, &B))) {
+        ExFreePoolWithTag(Old->Pfn, W64_RPL_TAG);
+        Old->Pfn = NULL;
+        return 0;
+    }
+    RtlCopyMemory(Old->Pfn, Pfn, (SIZE_T)Pages * sizeof(*Pfn));
+    Old->Km = Km;
+    Old->Pages = Pages;
+    Old->GpuVa = B.GpuVa;
+    Old->Used = ++gKeepMapUse;
+    return B.GpuVa;
+}
+
 static VOID GpuClose(RPL_GPU *G)
 {
+    if (G == &gKeep && G->Vm != NULL) {
+        ULONG i;
+
+        for (i = 0; i < RPL_KEEPMAP_MOST; i++) {
+            KeepMapDrop(G, &gKeepMap[i]);
+        }
+    }
     if (G->Vm != NULL) {
         w64csf_vm_destroy(&G->If, G->Vm);
     }
@@ -1883,6 +1982,16 @@ static BOOLEAN GpuImport(RPL_GPU *G, const W64RJ_RECORD *R, ULONG64 *Va, RPL_IMP
 
         RplClean(&G->If, (PVOID)PinVa, MmGetMdlByteCount(S->Pin));     /* what the process wrote, to memory */
         *CleanUs += (ULONG)(Us() - Tc);
+        B.GpuVa = KeepMapFind(G, R->A, MmGetMdlPfnArray(S->Pin), Pages);
+        if (B.GpuVa != 0) {
+            *Va = B.GpuVa + MmGetMdlByteOffset(S->Pin);
+            Imp->GpuVa = B.GpuVa;
+            Imp->Km = 0;
+            Imp->Moves = 0;
+            Imp->Kept = TRUE;
+            return TRUE;
+        }
+        Imp->Kept = FALSE;
         Status = w64csf_bo_import(&G->If, G->Vm, MmGetMdlPfnArray(S->Pin), Pages, W64CSF_BO_READONLY, &B);
         if (!NT_SUCCESS(Status)) {
             return FALSE;
@@ -1910,6 +2019,7 @@ static BOOLEAN GpuImport(RPL_GPU *G, const W64RJ_RECORD *R, ULONG64 *Va, RPL_IMP
     }
     *Va = B.GpuVa + Offset;
     Imp->GpuVa = B.GpuVa;
+    Imp->Kept = FALSE;
     Imp->Km = R->A;
     Imp->Moves = Moves;
     return TRUE;
@@ -2299,7 +2409,9 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
 Done:
     /* the imports go with each job (the pins with the cycle); the rest after the comparison */
     for (i = 0; i < NImp; i++) {
-        (VOID)w64csf_bo_free(&G->If, G->Vm, Imp[i].GpuVa);
+        if (!Imp[i].Kept) {
+            (VOID)w64csf_bo_free(&G->If, G->Vm, Imp[i].GpuVa);
+        }
     }
     if (Pinned) {
         PinRelease();
@@ -2568,6 +2680,7 @@ static VOID LoopSummary(VOID)
         static const CHAR *const Buckets[SB_HIST] = { "<8", "<16", "<33", "<50", "<100", ">=100" };
         const W64RJ_RANGE *R;
 
+        Say(&T, "surface mappings kept across jobs: used again %u, made %u\r\n", gKeepMapHits, gKeepMapMisses);
         Say(&T, "whole frames (every draw into the target in the job, nothing standing in): %u of %u jobs\r\n",
             gWholeJobs[1], gWholeJobs[0] + gWholeJobs[1]);
         Say(&T, "  not whole: draws left out %u, a texture stood in %u, a buffer unknown %u, events not listed %u, a "
