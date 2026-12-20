@@ -1828,8 +1828,8 @@ static void Stream(A1 *a, CS *c, ULONG i, ULONG Pass, const DRAWOUT *o, ULONG Ti
             (Indexed(d) && d->Topology == 5 ? 1u << 19 : 0) | (o->SpdVar != 0 ? 1u << 18 : 0);
     Cs(c, CS_MOVE32(56, Flags));
     Dcd0 = 1u << 23 | 1u << 26;
-    if (r == NULL || !r->FrontCCW) {
-        Dcd0 |= 1u << 16;               /* D3D's clockwise front is anticlockwise in the tiler's y-down space */
+    if (r != NULL && r->FrontCCW) {
+        Dcd0 |= 1u << 16;               /* the front face's winding, as D3D names it */
     }
     if (a->Preload && i == 0) {
         /* the preload covers the target whichever way its triangle winds: nothing culled */
