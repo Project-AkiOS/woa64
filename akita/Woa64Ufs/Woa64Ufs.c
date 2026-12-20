@@ -955,7 +955,13 @@ DriverEntry (
 {
     HW_INITIALIZATION_DATA  Init;
 
-    gTrace = W64uReadMonitorTrace ((PUNICODE_STRING)RegistryPath);
+    //
+    // The copy of this driver the crash dump stack loads is entered at high IRQL with no driver object: no registry there.
+    //
+    if (DriverObject != NULL) {
+        gTrace = W64uReadMonitorTrace ((PUNICODE_STRING)RegistryPath);
+    }
+
     TRACE ("UENT", 0, 0);
     RtlZeroMemory (&Init, sizeof (Init));
     Init.HwInitializationDataSize = sizeof (HW_INITIALIZATION_DATA);
