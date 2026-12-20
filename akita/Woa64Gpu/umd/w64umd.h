@@ -117,6 +117,8 @@ typedef struct W64U_CRESULT {
     char    Message[60];
 } W64U_CRESULT;
 
+#define W64U_KM_NONE    0xFFFFFFFFu
+
 typedef struct W64U_OBS_PLATFORM {
     ULONG   Config;                 /* W64UMD_CFG_* */
     ULONG64 (*Micros)(void);
@@ -143,6 +145,10 @@ typedef struct W64U_OBS_PLATFORM {
     /* step A2, optional: what the miniport knows of an allocation the process opened (OpenResource, under the
        lock); 0: described (Format: DXGI_FORMAT, 32-bit pixels only; Pitch: bytes a row) */
     int     (*Describe)(void *hDevice, ULONG Km, ULONG *Width, ULONG *Height, ULONG *Format, ULONG *Pitch);
+    /* optional: from now the kernel handle of the one allocation the rasterizer makes on this thread goes to *Km
+       (0 before; W64U_KM_NONE: it made several); NULL: no more. Called before the rasterizer's CreateResource, and
+       with NULL from the thread's next call */
+    void    (*KmNote)(ULONG *Km);
     /* step B0, optional (Config W64UMD_CFG_REPLAY_LOOP): a job (or Bytes 0 and Why) to the miniport, from a present
        under the lock; returns its W64UMD_JOB_* answer */
     LONG    (*SendJob)(void *hDevice, const void *Job, ULONG Bytes, ULONG Why, ULONG Frame, ULONG CaptureUs,

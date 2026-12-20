@@ -59,6 +59,8 @@ typedef struct OBJ {
     ULONG   Info;                       /* as W64UMD_OBJECT.Info */
     ULONG   Extra;
     ULONG   Pitch;                      /* an opened surface's (the miniport's), 0: not known */
+    ULONG   Km;                         /* a created resource's one allocation (its kernel handle), 0: not known */
+    UCHAR   KmState;                    /* of Km: 0 not asked, 1 the miniport reads it (Pitch), 2 it does not */
     ULONG   NextFree;
 } OBJ;
 
@@ -800,6 +802,9 @@ static void CreateResource(const W64D_CREATERESOURCE *a, const void *h)
         o->Info = a->BindFlags;
         o->Extra = ((ULONG)r.Usage << 24) | ((ULONG)r.Samples << 16) | ((ULONG)Clamp8(a->MipLevels) << 8) |
                    Clamp8(a->ArraySize);
+        if (gO.KmNote != NULL) {
+            gO.KmNote(&o->Km);          /* (the rasterizer's CreateResource follows) */
+        }
         ShadowCreate((ULONG)(o - gObj), a, W, H);
     }
 }
@@ -1625,6 +1630,7 @@ static ULONG Snap(ULONG Id)
     p->H = s != NULL ? s->H : o->Hgt;
     p->Bind = o->Info;
     p->Status = W64C_S_UNKNOWN;
+    p->Shape = o->Dim != 0xFF ? o->Extra & 0xFFFFFFu : 0;    /* (CreateResource's samples, mips, array size) */
     if (o->Dim == 0xFF && o->Extra != 0) {
         p->Status = W64C_S_SURFACE;                     /* the miniport reads it (step A2) */
         p->Km = o->Extra;
@@ -1741,6 +1747,29 @@ static void CaptureClear(const void *hRtv, const float *Colour)
     w->Vb[0].Snap = w->Ib = W64C_NONE;
 }
 
+/* a copy, update or discard into resource or view h: kept when the resource is one the GPU writes (no shadow follows
+   it, so nothing else tells the replay its content changed), with its format and size; Rects: a discard's (0: all) */
+static void CaptureWrite(UCHAR Kind, const void *h, ULONG Rects)
+{
+    OBJ *o = Find(h);
+    W64C_DRAW *w;
+
+    if (o != NULL && o->Kind >= K_SRV && o->Kind <= K_UAV) {
+        o = ObjById(o->Info);
+    }
+    if (o == NULL || o->Kind != K_RES || o->Dim == 0xFF || !(o->Info & BIND_GPU_WRITES) ||
+        (w = CaptureNext()) == NULL) {
+        return;
+    }
+    w->Kind = Kind;
+    w->RtId = o->Id;
+    w->RtFormat = o->Format;
+    w->RtW = o->W;
+    w->RtH = o->Hgt;
+    w->A = Rects;
+    w->Vb[0].Snap = w->Ib = W64C_NONE;
+}
+
 static void CaptureFree(void)
 {
     ULONG i;
@@ -1789,7 +1818,37 @@ static void CaptureEnd(void *hDev)
         ShadowsOff();                   /* the snapshots hold what the job needs */
     }
     gRp = W64U_RP_ARMED;
-    /* the surfaces of other processes the frame read, for the miniport to copy now (step A2) */
+    /* a texture of this device the frame read and nothing in it wrote, its content not followed (a target drawn in
+       an earlier frame): the miniport reads its allocation as it reads a surface of another process */
+    for (i = 0; i < c->Snaps; i++) {
+        W64C_SNAP *p = &c->Snap[i];
+        OBJ *o = p->Status == W64C_S_UNKNOWN ? ObjById(p->Id) : NULL;
+        ULONG W = 0, H = 0, Fmt = 0, Pitch = 0;
+
+        if (o == NULL || o->Kind != K_RES || o->Dim != 3 || o->Km == 0 || o->Km == W64U_KM_NONE || o->KmState == 2 ||
+            p->Shape != W64C_SHAPE_ONE || gO.Describe == NULL) {
+            continue;
+        }
+        for (k = 0; k < c->Draws && c->Draw[k].RtId != p->Id; k++) {
+        }
+        if (k != c->Draws) {
+            continue;
+        }
+        if (o->KmState == 0) {
+            o->KmState = 2;
+            if (gO.Describe(hDev, o->Km, &W, &H, &Fmt, &Pitch) == 0 && w64c_format_bytes(Fmt) == 4 &&
+                Fmt == o->Format && W == o->W && H == o->Hgt) {
+                o->KmState = 1;
+                o->Pitch = Pitch;
+            }
+        }
+        if (o->KmState == 1) {
+            p->Status = W64C_S_SURFACE;
+            p->Km = o->Km;
+            p->Pitch = o->Pitch;
+        }
+    }
+    /* the surfaces the frame read, for the miniport to copy now (step A2) */
     for (i = 0; i < c->Snaps; i++) {
         if (c->Snap[i].Status != W64C_S_SURFACE) {
             continue;
@@ -2005,6 +2064,9 @@ static void ObserveDevice(ULONG s, const ULONG64 *Args)
     STATE *st;
     ULONG i, n;
 
+    if (gO.KmNote != NULL) {
+        gO.KmNote(NULL);                /* (a CreateResource of this thread is over) */
+    }
     switch (s) {
     /* creation */
     case W64D_CREATE_RESOURCE:
@@ -2219,12 +2281,18 @@ static void ObserveDevice(ULONG s, const ULONG64 *Args)
         break;
     case W64D_COPY:
         Event(hDev, W64UMD_E_COPY, IdOf(A(1), NULL), IdOf(A(2), NULL), 0, 0);
+        if (gRp == W64U_RP_CAPTURING && gCaptDev == hDev) {
+            CaptureWrite(W64UMD_E_COPY, A(1), 0);
+        }
         if (gShadowOn) {
             ShadowCopy(Args, 0);
         }
         break;
     case W64D_COPY_REGION:
         Event(hDev, W64UMD_E_COPY_REGION, IdOf(A(1), NULL), IdOf(A(6), NULL), U(2), U(7));
+        if (gRp == W64U_RP_CAPTURING && gCaptDev == hDev) {
+            CaptureWrite(W64UMD_E_COPY_REGION, A(1), 0);
+        }
         if (gShadowOn) {
             ShadowCopy(Args, 1);
         }
@@ -2232,6 +2300,9 @@ static void ObserveDevice(ULONG s, const ULONG64 *Args)
     case 0:                                         /* DefaultConstantBufferUpdateSubresourceUP */
     case W64D_UPDATE_UP:
         Event(hDev, W64UMD_E_UPDATE, IdOf(A(1), NULL), U(2), s, 0);
+        if (gRp == W64U_RP_CAPTURING && gCaptDev == hDev) {
+            CaptureWrite(W64UMD_E_UPDATE, A(1), 0);
+        }
         if (gShadowOn) {
             ShadowUpdate(Args);
         }
@@ -2253,6 +2324,9 @@ static void ObserveDevice(ULONG s, const ULONG64 *Args)
         break;
     case W64D_DISCARD:
         Event(hDev, W64UMD_E_DISCARD, IdOf(A(2), NULL), U(1), 0, 0);
+        if (gRp == W64U_RP_CAPTURING && gCaptDev == hDev) {
+            CaptureWrite(W64UMD_E_DISCARD, A(2), A(3) != NULL ? U(4) : 0);
+        }
         break;
     default:
         break;

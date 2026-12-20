@@ -888,9 +888,55 @@ static const UCHAR *At(const LOADED *L, ULONG64 Va, ULONG64 Bytes, ULONG *Buf)
     return NULL;
 }
 
+#define WALK_OFFS 16
+
 typedef struct WALK {
     ULONG Idvs, Fragments, Checked, AttrBytes, UboBytes, IbBytes, TexRows, PatternTex, SurfTex, BaseTex, Zeroed;
+    /* the other targets' passes met so far: the resource, its buffer and rows in each pass, the draws drawn there */
+    ULONG OffId[WALK_OFFS], OffStride[WALK_OFFS], NOff, OffPasses, OffTex, OffFilled;
+    ULONG64 OffVa[2][WALK_OFFS], OffSet[2][WALK_OFFS];
 } WALK;
+
+static ULONG Rgba8Of(const float *f)
+{
+    ULONG v = 0, k;
+
+    for (k = 0; k < 4; k++) {
+        float x = f[k] < 0 ? 0 : f[k] > 1 ? 1 : f[k];
+        v |= (ULONG)(x * 255.0f + 0.5f) << (8 * k);
+    }
+    return v;
+}
+
+/* the first content of resource Id the frame gave it before event Before: 1 a clear (*Rgba, R in the low byte), 2 a
+   whole discard (0), 0 neither (a draw, a copy, nothing) */
+static int InitOf(const W64U_CAPTURE *Cap, ULONG Id, ULONG Before, ULONG *Rgba)
+{
+    ULONG m;
+
+    *Rgba = 0;
+    for (m = 0; m < Before && m < Cap->Draws; m++) {
+        const W64C_DRAW *d = &Cap->Draw[m];
+        if (d->RtId != Id || (d->Kind <= W64UMD_E_DRAW_INSTANCED && d->Rtvs == 0)) {
+            continue;
+        }
+        if (d->Kind == W64UMD_E_CLEAR_RTV) {
+            *Rgba = Rgba8Of(d->BlendFactor);
+            return 1;
+        }
+        return d->Kind == W64UMD_E_DISCARD && d->A == 0 ? 2 : 0;
+    }
+    return 0;
+}
+
+static ULONG WalkOff(WALK *w, ULONG Id)
+{
+    ULONG j;
+
+    for (j = 0; j < w->NOff && w->OffId[j] != Id; j++) {
+    }
+    return j;
+}
 
 static ULONG64 Reg64(const ULONG *R, ULONG r)
 {
@@ -930,6 +976,21 @@ static const UCHAR *BufferAt(const LOADED *L, ULONG64 Desc, ULONG Off, ULONG Byt
         *Size = u.size;
         return At(L, u.address + Off, Bytes, NULL);
     }
+}
+
+/* the buffer at Va when it is one of another target's (a snapshot s's size, 64-byte rows), else ~0u */
+static ULONG OffBuffer(const LOADED *L, ULONG64 Va, const W64C_SNAP *s)
+{
+    const W64RJ_A1INFO *Info = (const W64RJ_A1INFO *)L->V.Info;
+    ULONG b;
+
+    for (b = 0; b < L->V.H->Buffers; b++) {
+        if (L->Va[b] == Va && b != L->V.H->TargetBuffer && b != Info->Target2Buffer && L->V.Buf[b].Flags == 0 &&
+            L->V.Buf[b].Bytes == ((s->W * 4 + 63) & ~63u) * s->H) {
+            return b;
+        }
+    }
+    return ~0u;
 }
 
 static void CheckDraw(const W64U_CAPTURE *Cap, const W64RJ_A1INFO *Info, const LOADED *L, const ULONG *R, ULONG Di,
@@ -1062,7 +1123,8 @@ static void CheckDraw(const W64U_CAPTURE *Cap, const W64RJ_A1INFO *Info, const L
             }
             pan_unpack((const struct mali_generic_plane_packed *)Pl, GENERIC_PLANE, v);
             if (s != NULL && s->Status == W64C_S_BASE) {
-                /* step B: the preload reads the base buffer, as the target: same size, rows of the target's pitch */
+                /* step B: the preload reads the base buffer, as the target: same size, rows of the base's pitch (the
+                   target's, 64-byte aligned: W64RJ_BASE_STRIDE) */
                 ULONG j, Bb = ~0u;
                 for (j = 0; j < L->V.H->Buffers; j++) {
                     if (L->V.Buf[j].Flags == W64RJ_B_BASE) {
@@ -1070,7 +1132,7 @@ static void CheckDraw(const W64U_CAPTURE *Cap, const W64RJ_A1INFO *Info, const L
                     }
                 }
                 CHECK(Bb != ~0u && v.pointer == L->Va[Bb] && u.width == L->V.H->TargetWidth &&
-                      u.height == L->V.H->TargetHeight && v.row_stride == L->V.H->TargetStride &&
+                      u.height == L->V.H->TargetHeight && v.row_stride == W64RJ_BASE_STRIDE(L->V.H->TargetWidth) &&
                       u.format == w64u_a1_texture_format(d->Srv[1][k].Format, &Bytes) && Di == 0 &&
                       !(e->Flags & (W64RJ_D_PATTERN | W64RJ_D_SURFACE)), "draw %u: base texture %u: %ux%u stride %u",
                       Di, k, (unsigned)u.width, (unsigned)u.height, (unsigned)v.row_stride);
@@ -1088,6 +1150,48 @@ static void CheckDraw(const W64U_CAPTURE *Cap, const W64RJ_A1INFO *Info, const L
                 CHECK((e->Flags & W64RJ_D_SURFACE) && !(e->Flags & W64RJ_D_PATTERN), "draw %u: surface flags %x", Di,
                       e->Flags);
                 w->SurfTex++;
+            } else if (s != NULL && s->Status == W64C_S_UNKNOWN && s->Dim == 3 && OffBuffer(L, v.pointer, s) != ~0u) {
+                /* another target of the frame: what it held when this draw ran, its first content (a clear or a
+                   discard) and every draw into it before this one drawn in its pass, none after; that pass already
+                   run in this pass of the stream (else no draw into it and the buffer its first content) */
+                ULONG j = WalkOff(w, s->Id), m, Rgba, Init = InitOf(Cap, s->Id, Di, &Rgba);
+                ULONG Stride = (s->W * 4 + 63) & ~63u;
+                ULONG64 Set = j < w->NOff ? w->OffSet[Pass][j] : 0;
+                const ULONG *Px0 = (const ULONG *)At(L, v.pointer, (ULONG64)Stride * s->H, NULL);
+                CHECK(Init != 0, "draw %u: texture %u: other target %u sampled without a first content", Di, k, s->Id);
+                CHECK(u.width == s->W && u.height == s->H && v.row_stride == Stride && v.size == Stride * s->H &&
+                      u.format == w64u_a1_texture_format(d->Srv[1][k].Format, &Bytes) && Px0 != NULL,
+                      "draw %u: other target texture %u: %ux%u rows %u", Di, k, (unsigned)u.width, (unsigned)u.height,
+                      (unsigned)v.row_stride);
+                for (m = 0; m < Cap->Draws && m < Info->Draws; m++) {
+                    const W64C_DRAW *dm = &Cap->Draw[m];
+                    int In = (Set >> m) & 1;
+                    if (dm->RtId != s->Id || dm->Kind > W64UMD_E_DRAW_INSTANCED) {
+                        CHECK(!In, "draw %u: event %u in other target %u's pass", Di, m, s->Id);
+                        continue;
+                    }
+                    CHECK(m < Di ? In && (Info->Draw[m].Flags & W64RJ_D_DRAWN) : !In, "draw %u: other target %u's "
+                          "pass %s draw %u", Di, s->Id, m < Di ? "lacks" : "has the later", m);
+                }
+                for (m = 0, n = 0; m < Di; m++) {
+                    const W64C_DRAW *dm = &Cap->Draw[m];
+                    if (dm->RtId != s->Id || (dm->Kind <= W64UMD_E_DRAW_INSTANCED && dm->Rtvs == 0)) {
+                        continue;
+                    }
+                    CHECK(n++ == 0 || dm->Kind <= W64UMD_E_DRAW_INSTANCED, "draw %u: other target %u written by event "
+                          "%u (kind %u) after its first content", Di, s->Id, m, dm->Kind);
+                }
+                if (j < w->NOff) {
+                    CHECK(w->OffVa[Pass][j] == v.pointer && w->OffStride[j] == v.row_stride, "draw %u: other target "
+                          "%u not the buffer its pass %u drew", Di, s->Id, Pass);
+                } else if (Px0 != NULL) {
+                    /* no pass: its first content, filled */
+                    ULONG Want = Init == 1 ? (Rgba & 0xff00ff00u) | (Rgba & 0xffu) << 16 | (Rgba >> 16 & 0xffu) : 0;
+                    CHECK(Px0[0] == Want && Px0[(s->H - 1) * (Stride / 4) + s->W - 1] == Want, "draw %u: other target "
+                          "%u filled %08x, want %08x", Di, s->Id, Px0[0], Want);
+                    w->OffFilled++;
+                }
+                w->OffTex++;
             } else if (s != NULL && s->Data != NULL) {
                 CHECK(u.width == s->W && u.height == s->H && u.format == w64u_a1_texture_format(d->Srv[1][k].Format,
                       &Bytes) && v.row_stride % 64 == 0 && v.pointer % 256 == 0, "draw %u: texture %u", Di, k);
@@ -1147,23 +1251,56 @@ static void CheckDraw(const W64U_CAPTURE *Cap, const W64RJ_A1INFO *Info, const L
     }
 }
 
-/* the stream: registers followed, every RUN_IDVS checked; returns the RUN_IDVS count */
+/* the stream: registers followed, every RUN_IDVS checked, every RUN_FRAGMENT against the draws tiled before it. The
+   passes it must hold, in each pass of the job: the other targets' (each target's draws, the targets in the order of
+   their last draws), then the target's */
 static void Walk(const W64U_CAPTURE *Cap, const LOADED *L, WALK *w)
 {
     const W64RJ_HEADER *H = L->V.H;
     const W64RJ_A1INFO *Info = (const W64RJ_A1INFO *)L->V.Info;
     const ULONG64 *S = (const ULONG64 *)(L->Cpu[H->StreamBuffer] + H->StreamOffset);
-    ULONG R[96], i, n = H->StreamBytes / 8, Order[W64RJ_A1_DRAWS], NOrder = 0, Fbd[2], Tiler = 0;
+    ULONG R[96], i, g, n = H->StreamBytes / 8, Seq[W64RJ_A1_DRAWS], NSeq = 0, NOrder = 0, Fbd[2], Main = 0, Pass = 0;
+    ULONG GId[W64RJ_A1_DRAWS], GLast[W64RJ_A1_DRAWS], NG = 0, Np = Info->Passes == 1 ? 1 : 2, RunId = 0, Run = 0;
+    ULONG64 RunTiler = 0, RunSet = 0;
 
     memset(w, 0, sizeof(*w));
     memset(R, 0, sizeof(R));
     for (i = 0; i < Info->Draws; i++) {
-        if (Info->Draw[i].Flags & W64RJ_D_DRAWN) {
-            Order[NOrder++] = i;
+        if (!(Info->Draw[i].Flags & W64RJ_D_DRAWN)) {
+            continue;
+        }
+        NOrder++;
+        if (Info->Draw[i].Flags & W64RJ_D_OFFSCREEN) {
+            for (g = 0; g < NG && GId[g] != Cap->Draw[i].RtId; g++) {
+            }
+            if (g == NG) {
+                GId[NG++] = Cap->Draw[i].RtId;
+            }
+            GLast[g] = i;
         }
     }
-    CHECK(NOrder == Info->Drawn && NOrder == H->Draws, "drawn: %u flagged, info %u, header %u", NOrder, Info->Drawn,
-          H->Draws);
+    /* the groups by their last draws (insertion), their draws, then the target's */
+    for (g = 1; g < NG; g++) {
+        ULONG Id = GId[g], La = GLast[g], h = g;
+        for (; h > 0 && GLast[h - 1] > La; h--) {
+            GId[h] = GId[h - 1];
+            GLast[h] = GLast[h - 1];
+        }
+        GId[h] = Id;
+        GLast[h] = La;
+    }
+    for (g = 0; g <= NG; g++) {
+        for (i = 0; i < Info->Draws; i++) {
+            ULONG F = Info->Draw[i].Flags;
+            if ((F & W64RJ_D_DRAWN) && (g < NG ? (F & W64RJ_D_OFFSCREEN) && Cap->Draw[i].RtId == GId[g] :
+                                                  !(F & W64RJ_D_OFFSCREEN))) {
+                Seq[NSeq++] = i;
+            }
+        }
+    }
+    CHECK(NOrder == Info->Drawn && NOrder == H->Draws && NSeq == NOrder, "drawn: %u flagged, info %u, header %u, %u "
+          "in passes", NOrder, Info->Drawn, H->Draws, NSeq);
+    CHECK(Info->Offscreens >= NG, "%u other targets drawn, info %u", NG, Info->Offscreens);
     for (i = 0; i < n; i++) {
         ULONG Op = (ULONG)(S[i] >> 56), r = (ULONG)(S[i] >> 48) & 0xff;
         if (Op == 1) {
@@ -1172,42 +1309,82 @@ static void Walk(const W64U_CAPTURE *Cap, const LOADED *L, WALK *w)
         } else if (Op == 2) {
             R[r] = (ULONG)S[i];
         } else if (Op == 6) {
-            if (NOrder != 0) {
-                ULONG Pass = w->Idvs / NOrder;
-                CHECK(Pass < 2, "more draws than two passes");
-                if (Pass < 2) {
-                    CheckDraw(Cap, Info, L, R, Order[w->Idvs % NOrder], Pass, w);
-                    if (w->Idvs % NOrder == 0) {
-                        Tiler = R[40];
+            if (NSeq != 0) {
+                ULONG Di = Seq[w->Idvs % NSeq];
+                ULONG Id = (Info->Draw[Di].Flags & W64RJ_D_OFFSCREEN) ? Cap->Draw[Di].RtId : 0;
+                Pass = w->Idvs / NSeq;
+                CHECK(Pass < Np, "more draws than %u passes", Np);
+                if (Pass < Np) {
+                    CheckDraw(Cap, Info, L, R, Di, Pass, w);
+                    if (Run == 0) {
+                        RunTiler = Reg64(R, 40);
+                        RunId = Id;
+                        RunSet = 0;
                     }
-                    CHECK(R[40] == Tiler, "a pass's draws share its tiler context");
+                    CHECK(Reg64(R, 40) == RunTiler && Id == RunId, "draw %u: a pass's draws share its target and tiler "
+                          "context", Di);
+                    RunSet |= 1ull << Di;
+                    Run++;
                 }
             }
             w->Idvs++;
         } else if (Op == 7) {
             const UCHAR *p = At(L, Reg64(R, 40) & ~63ull, 0x100, NULL);
-            if (w->Fragments < 2) {
-                Fbd[w->Fragments] = R[40];
-            }
-            CHECK(p != NULL && (R[40] & 1), "fragment: framebuffer");
+            CHECK(p != NULL && (R[40] & 1) && Run != 0, "fragment: framebuffer, %u draws before it", Run);
             if (p != NULL) {
+                ULONG64 Tiler;
                 pan_unpack((const struct mali_framebuffer_parameters_packed *)p, FRAMEBUFFER_PARAMETERS, u);
-                CHECK(u.width == H->TargetWidth && u.height == H->TargetHeight, "fragment: size");
-                {
-                    pan_unpack((const struct mali_rgb_render_target_packed *)(p + 0x80), RGB_RENDER_TARGET, t);
-                    ULONG Tb = w->Fragments == 0 ? H->TargetBuffer : Info->Target2Buffer;
+                pan_unpack((const struct mali_rgb_render_target_packed *)(p + 0x80), RGB_RENDER_TARGET, t);
+                memcpy(&Tiler, p + 56, 8);
+                CHECK(Run == 0 || Tiler == RunTiler, "fragment %u: the tiler context its draws were tiled into",
+                      w->Fragments);
+                if (RunId == 0) {
+                    ULONG Tb = Main == 0 ? H->TargetBuffer : Info->Target2Buffer;
+                    if (Main < 2) {
+                        Fbd[Main] = R[40];
+                    }
+                    CHECK(u.width == H->TargetWidth && u.height == H->TargetHeight, "fragment: size");
                     CHECK(t.writeback_buffer.base == L->Va[Tb] && t.writeback_buffer.row_stride == H->TargetWidth * 4,
                           "fragment %u: target", w->Fragments);
+                    Main++;
+                } else {
+                    /* another target's pass: its size, a buffer of its own (per pass), 64-byte rows, its first
+                       content as the clear, memory B, G, R, A for B8G8R8A8 */
+                    const W64C_DRAW *d0 = &Cap->Draw[Seq[(w->Idvs - 1) % NSeq]];
+                    ULONG j = WalkOff(w, RunId), Stride = (d0->RtW * 4 + 63) & ~63u, Rgba, b,
+                          Init = InitOf(Cap, RunId, Seq[(w->Idvs - Run) % NSeq], &Rgba);
+                    for (b = 0; b < H->Buffers && L->Va[b] != t.writeback_buffer.base; b++) {
+                    }
+                    CHECK(u.width == d0->RtW && u.height == d0->RtH && b < H->Buffers && b != H->TargetBuffer &&
+                          b != Info->Target2Buffer && t.writeback_buffer.row_stride == Stride &&
+                          t.writeback_buffer.surface_stride == Stride * d0->RtH &&
+                          L->V.Buf[b].Bytes >= Stride * d0->RtH && Init != 0 &&
+                          t.clear.color_0 == (Init == 1 ? Rgba : 0) &&
+                          t.swizzle == (d0->RtFormat == 87 ? (2u | 1u << 3 | 0u << 6 | 3u << 9)
+                                                           : (0u | 1u << 3 | 2u << 6 | 3u << 9)),
+                          "fragment %u: other target %u: %ux%u rows %u, buffer %u, first content %u (%08x)",
+                          w->Fragments, RunId, (unsigned)u.width, (unsigned)u.height,
+                          (unsigned)t.writeback_buffer.row_stride, b, Init, (unsigned)t.clear.color_0);
+                    if (j == w->NOff && j < WALK_OFFS) {
+                        w->OffId[w->NOff++] = RunId;
+                    }
+                    if (j < WALK_OFFS) {
+                        CHECK(Pass == 0 || w->OffVa[0][j] != t.writeback_buffer.base || Np == 1,
+                              "other target %u: one buffer for both passes", RunId);
+                        w->OffVa[Pass][j] = t.writeback_buffer.base;
+                        w->OffSet[Pass][j] = RunSet;
+                        w->OffStride[j] = Stride;
+                    }
+                    w->OffPasses++;
                 }
             }
+            Run = 0;
             w->Fragments++;
         }
     }
-    {
-        ULONG Np = Info->Passes == 1 ? 1 : 2;
-        CHECK(w->Idvs == Np * NOrder && w->Fragments == Np && (Np == 1 || Fbd[0] != Fbd[1]), "stream: %u RUN_IDVS for "
-              "%u draws, %u RUN_FRAGMENT, %u passes", w->Idvs, NOrder, w->Fragments, Np);
-    }
+    CHECK(w->Idvs == Np * NSeq && Main == Np && w->Fragments == Np * (NG + 1) && (Np == 1 || Fbd[0] != Fbd[1]),
+          "stream: %u RUN_IDVS for %u draws, %u RUN_FRAGMENT (%u of the target), %u passes, %u other targets",
+          w->Idvs, NSeq, w->Fragments, Main, Np, NG);
 }
 
 /* builds, checks, loads and walks a capture's job; returns its INFO copy */
@@ -1260,8 +1437,9 @@ static ULONG RunCapture(const char *Name, const W64U_CAPTURE *Cap, W64RJ_A1INFO 
         printf(" %x/%u", Info->Draw[i].Flags & 0xff, W64RJ_D_WHY(Info->Draw[i].Flags));
     }
     printf(");\n  walked: %u draws checked, %u attribute bytes, %u constant bytes, %u index bytes, %u texture rows "
-           "matched, %u pattern textures, %u surface textures, %u unknown vertex streams\n", w.Checked, w.AttrBytes,
-           w.UboBytes, w.IbBytes, w.TexRows, w.PatternTex, w.SurfTex, w.Zeroed);
+           "matched, %u pattern textures, %u surface textures, %u unknown vertex streams; %u passes of other targets, "
+           "%u textures of them (%u filled only)\n", w.Checked, w.AttrBytes, w.UboBytes, w.IbBytes, w.TexRows,
+           w.PatternTex, w.SurfTex, w.Zeroed, w.OffPasses, w.OffTex, w.OffFilled);
     /* the checker refuses a second INFO, an INFO in another buffer */
     {
         UCHAR *Copy = (UCHAR *)malloc(Bytes);
@@ -1433,6 +1611,176 @@ static W64U_CAPTURE *Synthetic(const REPORT *r)
     /* 9: the frame's last draw: the target the frame presents */
     c->Draw[c->Draws] = c->Draw[1];
     c->Draws++;
+    return c;
+}
+
+/* -- a frame of its own (no report needed: stand-in shaders, classes made here) that draws into other targets of the
+      frame and samples them, as Windows 11's dwm does: a clear, then for each target the draws its pass holds, the
+      ones out of the order its pass keeps, a copy, a target never sampled; Want: each event's flags -- */
+#define OT_T    200u            /* cleared, two draws (one samples a pattern), sampled; drawn again after: late */
+#define OT_U    201u            /* drawn over content not known */
+#define OT_V    202u            /* discarded, a draw sampling T, sampled; a copy into it after */
+#define OT_W    203u            /* cleared, sampled, no draw: its buffer filled */
+#define OT_X    204u            /* cleared and drawn, never sampled */
+#define OT_Y    205u            /* cleared, drawn, cleared again (late), sampled */
+#define OT_MAIN 114u
+
+static W64C_DRAW *OtDraw(W64U_CAPTURE *c, ULONG Rt, ULONG W, ULONG H, ULONG Tex)
+{
+    W64C_DRAW *d = &c->Draw[c->Draws++];
+
+    InitDraw(d);
+    d->Kind = W64UMD_E_DRAW_INDEXED;
+    d->Topology = 4;
+    d->A = 6;
+    d->B = 2;
+    d->Vs = 1;
+    d->Ps = 2;
+    d->Layout = 1;
+    d->Raster = 1;
+    d->Rtvs = 1;
+    d->RtId = Rt;
+    d->RtFormat = 87;
+    d->RtW = (USHORT)W;
+    d->RtH = (USHORT)H;
+    d->Vb[0].Snap = 0;
+    d->Vb[0].A = 24;
+    d->Ib = 1;
+    d->IbFormat = 57;
+    d->Cb[0][0].Snap = 2;
+    d->Cb[1][0].Snap = 2;
+    d->Srv[1][0].Snap = Tex;
+    d->Srv[1][0].Format = 87;
+    d->Srv[1][0].Dim = 3;
+    d->Smp[1][0] = 1;
+    d->Vps = 1;
+    d->Vp[0].Width = (float)W;
+    d->Vp[0].Height = (float)H;
+    d->Vp[0].MaxDepth = 1;
+    d->Scs = 1;
+    d->Sc[0].right = (LONG)W;
+    d->Sc[0].bottom = (LONG)H;
+    return d;
+}
+
+static void OtEvent(W64U_CAPTURE *c, UCHAR Kind, ULONG Rt, ULONG W, ULONG H, float Grey)
+{
+    W64C_DRAW *d = &c->Draw[c->Draws++];
+
+    InitDraw(d);
+    d->Kind = Kind;
+    d->RtId = Rt;
+    d->RtFormat = 87;
+    d->RtW = (USHORT)W;
+    d->RtH = (USHORT)H;
+    d->BlendFactor[0] = Grey;
+    d->BlendFactor[1] = Grey / 2;
+    d->BlendFactor[2] = 1 - Grey;
+    d->BlendFactor[3] = 1;
+}
+
+/* Big: T, V and W 2048 x 2048 (W's buffers then do not fit: W_ROOM, its sampler a pattern); MainClear 0: the
+   target not cleared (step B: the preload takes event 0's place) */
+static W64U_CAPTURE *Offscreen(USHORT *Want, ULONG *NWant, int Big, int MainClear)
+{
+    ULONG Ts = Big ? 2048 : 128, Th = Big ? 2048 : 192, Vs = Big ? 2048 : 96;
+    ULONG Ws = Big ? 2048 : 40, Wh = Big ? 2048 : 24;
+    W64U_CAPTURE *c = (W64U_CAPTURE *)calloc(1, sizeof(*c));
+    W64C_SNAP *s;
+    ULONG i, n = 0, T, U, V, Wt, Y, Tex, Unk;
+    W64C_DRAW *d;
+
+    c->Shader[0] = StandIn(1, 3, 3);
+    c->Shader[1] = StandIn(0, 3, 1);
+    c->NShader = 2;
+    c->NLayout = 1;
+    c->Layout[0].Elements = 3;
+    c->Layout[0].E[0] = (W64UMD_ELEMENT){ 0, 0, 0, 0, 6, 0 };          /* float3 position */
+    c->Layout[0].E[1] = (W64UMD_ELEMENT){ 1, 0, 0, 0, 28, 12 };        /* rgba8 colour */
+    c->Layout[0].E[2] = (W64UMD_ELEMENT){ 2, 0, 0, 0, 16, 16 };        /* float2 texture coordinates */
+    c->NBlend = 1;
+    c->Blend[0] = BlendOf(1, 5, 6, 1, 2, 6, 1, 0xF);
+    c->NRaster = 1;
+    c->Raster[0].Fill = 3;
+    c->Raster[0].Cull = 1;
+    c->Raster[0].Scissor = 1;
+    c->NSampler = 1;
+    c->Sampler[0].Filter = 0x15;
+    c->Sampler[0].U = c->Sampler[0].V = c->Sampler[0].W = 3;
+    c->Sampler[0].MaxLod = 1000;
+    c->Frame = 77;
+    /* 0 vertices, 1 indices, 2 constants, 3 a texture, 4 another process's, 5.. the other targets */
+    s = NewSnap(c, 1000, W64C_S_EXACT, 1, 0, 8 * 24, 1, 8 * 24, 1);
+    for (i = 0; i < s->Bytes / 4; i++) {
+        float f = (float)(i % 6) / 5.0f;
+        memcpy(s->Data + 4 * i, &f, 4);
+    }
+    s = NewSnap(c, 1001, W64C_S_EXACT, 1, 0, 64, 1, 64, 2);
+    {
+        static const USHORT I[] = { 9, 9, 0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7 };
+        memcpy(s->Data, I, sizeof(I));
+    }
+    s = NewSnap(c, 1002, W64C_S_EXACT, 1, 0, 128, 1, 128, 4);
+    for (i = 0; i < 32; i++) {
+        float f = 0.25f + i;
+        memcpy(s->Data + 4 * i, &f, 4);
+    }
+    s = NewSnap(c, 1003, W64C_S_EXACT, 3, 87, 64, 32, 256, 8);
+    for (i = 0; i < s->Bytes; i++) {
+        s->Data[i] = (UCHAR)(i * 13 + i / 256);
+    }
+    Tex = 3;
+    NewSnap(c, 1004, W64C_S_UNKNOWN, 0xFF, 87, 0, 0, 0, 8);
+    Unk = 4;
+    T = c->Snaps;
+    NewSnap(c, OT_T, W64C_S_UNKNOWN, 3, 87, Ts, Th, 0, 0x28)->Shape = W64C_SHAPE_ONE;
+    U = c->Snaps;
+    NewSnap(c, OT_U, W64C_S_UNKNOWN, 3, 87, 64, 64, 0, 0x28)->Shape = W64C_SHAPE_ONE;
+    V = c->Snaps;
+    NewSnap(c, OT_V, W64C_S_UNKNOWN, 3, 87, Vs, Vs, 0, 0x28)->Shape = W64C_SHAPE_ONE;
+    Wt = c->Snaps;
+    NewSnap(c, OT_W, W64C_S_UNKNOWN, 3, 87, Ws, Wh, 0, 0x28)->Shape = W64C_SHAPE_ONE;
+    Y = c->Snaps;
+    NewSnap(c, OT_Y, W64C_S_UNKNOWN, 3, 87, 32, 32, 0, 0x28)->Shape = W64C_SHAPE_ONE;
+    for (i = 0; i < c->Snaps; i++) {
+        c->SnapBytes += c->Snap[i].Bytes;
+    }
+
+#define MAIN(tex) OtDraw(c, OT_MAIN, 1080, 2400, (tex))
+    if (MainClear) {
+        OtEvent(c, W64UMD_E_CLEAR_RTV, OT_MAIN, 1080, 2400, 0.25f);
+    }
+    Want[n++] = MainClear ? W64RJ_D_CLEAR : W64RJ_D_DRAWN;       /* (step B: the preload) */
+    OtEvent(c, W64UMD_E_CLEAR_RTV, OT_T, Ts, Th, 0.5f);           Want[n++] = W64RJ_D_CLEAR | W64RJ_D_OFFSCREEN;
+    OtDraw(c, OT_T, Ts, Th, Tex);                                 Want[n++] = W64RJ_D_DRAWN | W64RJ_D_OFFSCREEN;
+    d = OtDraw(c, OT_T, Ts, Th, Unk);
+    d->Blend = 1;
+    d->Sc[0].top = 64;                                          Want[n++] = W64RJ_D_DRAWN | W64RJ_D_OFFSCREEN |
+                                                                            W64RJ_D_PATTERN;
+    OtEvent(c, W64UMD_E_DISCARD, OT_V, Vs, Vs, 0);                Want[n++] = W64RJ_D_CLEAR | W64RJ_D_OFFSCREEN;
+    OtDraw(c, OT_V, Vs, Vs, T);                                   Want[n++] = W64RJ_D_DRAWN | W64RJ_D_OFFSCREEN;
+    OtDraw(c, OT_U, 64, 64, Tex);                                 Want[n++] = W64RJ_W_ORDER << 8;
+    MAIN(T);                                                      Want[n++] = W64RJ_D_DRAWN;
+    d = MAIN(V);
+    d->Blend = 1;                                               Want[n++] = W64RJ_D_DRAWN;
+    MAIN(U);                                                      Want[n++] = W64RJ_D_DRAWN | W64RJ_D_PATTERN;
+    OtEvent(c, W64UMD_E_CLEAR_RTV, OT_W, Ws, Wh, 0.75f);
+    Want[n++] = Big ? W64RJ_W_ROOM << 8 : W64RJ_D_CLEAR | W64RJ_D_OFFSCREEN;
+    MAIN(Wt)->Srv[1][0].Format = 91;                              /* its sRGB view */
+    Want[n++] = W64RJ_D_DRAWN | (Big ? W64RJ_D_PATTERN : 0);
+    OtDraw(c, OT_T, Ts, Th, Tex);                                 Want[n++] = W64RJ_W_ORDER << 8;
+    MAIN(T);                                                      Want[n++] = W64RJ_D_DRAWN | W64RJ_D_PATTERN;
+    OtEvent(c, W64UMD_E_COPY, OT_V, 0, 0, 0);                     Want[n++] = W64RJ_W_WRITE << 8;
+    MAIN(V);                                                      Want[n++] = W64RJ_D_DRAWN | W64RJ_D_PATTERN;
+    OtEvent(c, W64UMD_E_CLEAR_RTV, OT_X, 50, 50, 0.1f);           Want[n++] = W64RJ_W_TARGET << 8;
+    OtDraw(c, OT_X, 50, 50, Tex);                                 Want[n++] = W64RJ_W_TARGET << 8;
+    OtEvent(c, W64UMD_E_CLEAR_RTV, OT_Y, 32, 32, 0.3f);           Want[n++] = W64RJ_W_TARGET << 8;
+    OtDraw(c, OT_Y, 32, 32, Tex);                                 Want[n++] = W64RJ_W_TARGET << 8;
+    OtEvent(c, W64UMD_E_CLEAR_RTV, OT_Y, 32, 32, 0.6f);           Want[n++] = W64RJ_W_LATE_CLEAR << 8;
+    MAIN(Y);                                                      Want[n++] = W64RJ_D_DRAWN | W64RJ_D_PATTERN;
+    MAIN(Tex);                                                    Want[n++] = W64RJ_D_DRAWN;
+#undef MAIN
+    *NWant = n;
     return c;
 }
 
@@ -1656,6 +2004,41 @@ static void Bench(const W64U_CAPTURE *c, ULONG N)
     }
 }
 
+/* the other targets: drawn in passes of their own and sampled from their buffers in the simple order, the pattern
+   (and why) wherever the order breaks; two passes, one asked for (patterns: still two), step B, no room */
+static void TestOffscreen(void)
+{
+    USHORT Want[W64C_DRAWS];
+    ULONG NWant, i, Why, Bytes, Run;
+    W64RJ_A1INFO Info;
+    static const struct { const char *Name; int Big, MainClear, OnePass, StepB; ULONG Passes, Offscreens; } R[] = {
+        { "other targets", 0, 1, 0, 0, 2, 3 },
+        { "other targets, one pass asked", 0, 1, 1, 0, 2, 3 },
+        { "other targets, step B", 0, 0, 1, 1, 1, 3 },
+        { "other targets, no room for one", 1, 1, 0, 0, 2, 2 },
+    };
+
+    for (Run = 0; Run < sizeof(R) / sizeof(R[0]); Run++) {
+        W64U_CAPTURE *c = Offscreen(Want, &NWant, R[Run].Big, R[Run].MainClear);
+        c->OnePass = (ULONG)R[Run].OnePass;
+        c->StepB = (ULONG)R[Run].StepB;
+        Why = RunCapture(R[Run].Name, c, &Info, &Bytes);
+        CHECK(Why == 0 && Info.Draws == NWant && Info.Passes == R[Run].Passes && Info.Offscreens == R[Run].Offscreens,
+              "%s: why %u, %u of %u events, %u passes, %u other targets", R[Run].Name, Why, Info.Draws, NWant,
+              Info.Passes, Info.Offscreens);
+        for (i = 0; Why == 0 && i < NWant && i < Info.Draws; i++) {
+            CHECK(Info.Draw[i].Flags == Want[i], "%s: event %u: flags %x why %u, want %x why %u", R[Run].Name, i,
+                  Info.Draw[i].Flags & 0xff, W64RJ_D_WHY(Info.Draw[i].Flags), Want[i] & 0xff, W64RJ_D_WHY(Want[i]));
+        }
+        CHECK(Why != 0 || (Info.Draw[1].X1 == (R[Run].Big ? 2048 : 128) && Info.Draw[3].Y0 == 64 &&
+                           Info.Draw[3].Y1 == (R[Run].Big ? 2048 : 192) &&
+                           Info.Drawn == (R[Run].MainClear ? 11u : 12u)),
+              "%s: rectangles in the other targets, %u drawn", R[Run].Name, Info.Drawn);
+        FreeCapture(c);
+    }
+    printf("other targets: passes of their own before their samplers, the order kept, fallbacks flagged\n");
+}
+
 int main(int argc, char **argv)
 {
     const char *Report = argc > 1 ? argv[1] : "/mnt/c/AkiWP/re/r152-umd1.bin";
@@ -1673,6 +2056,7 @@ int main(int argc, char **argv)
     TestFormats();
     TestCompare();
     CHECK(w64u_cc_ready() == 0, "compiler");
+    TestOffscreen();
 
     f = fopen(Report, "rb");
     if (f == NULL) {

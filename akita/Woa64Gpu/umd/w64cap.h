@@ -45,8 +45,11 @@ typedef struct W64C_SNAP {
     ULONG   Bytes;                      /* of Data, 0: none */
     ULONG   Bind;                       /* D3D10_DDI_RESOURCE_BIND_FLAG */
     ULONG   Km;                         /* W64C_S_SURFACE: the allocation's kernel handle in this process */
+    ULONG   Shape;                      /* W64C_SHAPE(samples, mip levels, array size) as created; 0 not known */
     UCHAR  *Data;
 } W64C_SNAP;
+#define W64C_SHAPE(s, m, a) ((ULONG)(s) << 16 | (ULONG)(m) << 8 | (ULONG)(a))
+#define W64C_SHAPE_ONE      W64C_SHAPE(1, 1, 1)
 
 typedef struct W64C_VIEW {
     ULONG   Snap;                       /* its resource's snapshot, W64C_NONE */
@@ -58,6 +61,9 @@ typedef struct W64C_BUF {
     ULONG   Snap, A, B;                 /* vertex buffers: stride, offset; constant buffers: first, count (vec4s) */
 } W64C_BUF;
 
+/* Draw[]: the frame's draws, clears (W64UMD_E_CLEAR_RTV: RtId and its view's size, the colour in BlendFactor) and
+   writes into resources the GPU writes that no shadow follows (W64UMD_E_COPY, _COPY_REGION, _UPDATE, _DISCARD: RtId
+   the resource written, RtFormat, RtW, RtH its own, A of a discard its rectangles, 0 all of it) */
 typedef struct W64C_DRAW {
     UCHAR   Kind;                       /* W64UMD_E_DRAW* */
     UCHAR   Topology;                   /* D3D10_DDI_PRIMITIVE_TOPOLOGY */

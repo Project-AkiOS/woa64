@@ -164,7 +164,9 @@ typedef struct W64RJ_RESULT {
 
 /* A1: the captured frame drawn twice, into TargetBuffer (pass 1: ClearColour, textures of unknown content pattern
  * seed W64RJ_A1_SEED1) and Target2Buffer (pass 2: Clear2, seed W64RJ_A1_SEED2). A pixel the two passes agree on
- * depends on nothing the job did not know; the miniport compares those with the image the frame presented. */
+ * depends on nothing the job did not know; the miniport compares those with the image the frame presented. Other
+ * targets the frame draws into and samples (INFO's Offscreens) have buffers of their own, per pass, and each pass of
+ * the stream draws them, a fragment job each, before its draws into TargetBuffer; nothing reads them back. */
 #define W64RJ_A1_MAGIC          0x31413657u     /* "W6A1" */
 #define W64RJ_A1_DRAWS          64u
 #define W64RJ_A1_SEED1          0x05u
@@ -180,6 +182,9 @@ typedef struct W64RJ_RESULT {
 #define W64RJ_D_CLEAR           0x0020u /* a clear of the target (the passes' clear colour) */
 #define W64RJ_D_SURFACE         0x0040u /* reads a surface of another process: its content as the miniport read it
                                            (W64RJ_R_SURFACE; the pattern of the pass where it could not) */
+#define W64RJ_D_OFFSCREEN       0x0080u /* into another target of the frame (with DRAWN: in that target's own pass,
+                                           before the passes that sample it; with CLEAR: its first content, a clear
+                                           or a discard); the rectangle is that target's, not compared */
 #define W64RJ_D_WHY(f)          ((f) >> 8)      /* not drawn: W64RJ_W_* */
 #define W64RJ_W_TARGET          1u      /* draws into another target */
 #define W64RJ_W_DEPTH           2u      /* depth or stencil test */
@@ -193,6 +198,9 @@ typedef struct W64RJ_RESULT {
 #define W64RJ_W_LAYOUT          10u     /* an input layout or format not handled */
 #define W64RJ_W_LATE_CLEAR      11u     /* a clear after draws */
 #define W64RJ_W_RASTER          12u     /* wireframe */
+#define W64RJ_W_ORDER           13u     /* into another target the job draws, out of the order it keeps: after the
+                                           target was sampled, over content not known, after a write not replayed */
+#define W64RJ_W_WRITE           14u     /* a copy, an update or a discard the job does not replay */
 
 typedef struct W64RJ_A1DRAW {
     USHORT  Index;                      /* in the captured frame (draws and clears, from 0) */
@@ -213,7 +221,9 @@ typedef struct W64RJ_A1INFO {
     ULONG   Surfaces;                   /* W64RJ_R_SURFACE surfaces (each has a record per pass) */
     ULONG   Passes;                     /* 2; 1: nothing stood in, drawn once (Target2Buffer is TargetBuffer; the
                                            buffers no record fills are not used) */
-    ULONG   Reserved[2];
+    ULONG   Offscreens;                 /* other targets the frame draws and samples: a buffer each (per pass), a
+                                           pass of their own when drawn into (W64RJ_D_OFFSCREEN) */
+    ULONG   Reserved;
     W64RJ_A1DRAW Draw[W64RJ_A1_DRAWS];
 } W64RJ_A1INFO;                         /* 0x40 + 0x300 */
 

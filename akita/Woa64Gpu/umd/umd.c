@@ -207,7 +207,7 @@ SAME(W64D_RECT, D3D10_DDI_RECT);
 SAME(W64D_BOX, D3D10_DDI_BOX);
 SAME(W64D_MAPPED, D3D10DDI_MAPPED_SUBRESOURCE);
 SAME(W64D_SUBRESOURCE_UP, D3D10_DDIARG_SUBRESOURCE_UP);
-_Static_assert(sizeof(W64UMD_MARK) == 0x50 && offsetof(W64UMD_MARK, Va) == W64UMD_MARK_SIZE_A2 &&
+_Static_assert(sizeof(W64UMD_MARK) == 0x80 && offsetof(W64UMD_MARK, Va) == W64UMD_MARK_SIZE_A2 &&
                sizeof(W64UMD_SURFACE) == 0x30 && sizeof(W64UMD_JOB) == 0x30, "A2, B0");
 /* the lock the rasterizer itself makes of an opened shared allocation (ResourceShape::LockKmMemoryStatic): pData at
    0x18, Flags at 0x20 */
@@ -755,13 +755,74 @@ static SIZE_T APIENTRY CalcPrivateDeviceSize(D3D10DDI_HADAPTER hAdapter, const D
     return gWarpFuncs.pfnCalcPrivateDeviceSize(hAdapter, a);
 }
 
+/*
+ * The allocations the rasterizer makes: its devices get a copy of the runtime's callbacks whose pfnAllocateCb notes
+ * the kernel handle it got while the rasterizer's CreateResource runs on the thread (the rasterizer names no
+ * resource in the call). The observer, which runs before that CreateResource, says where the note goes (KmNote) and
+ * ends it at the thread's next call. With it the miniport can read a texture of this process the way it reads a
+ * surface of another.
+ */
+#define CB_TABLES 8
+static struct { const D3DDDI_DEVICECALLBACKS *Orig; D3DDDI_DEVICECALLBACKS T; } gCb[CB_TABLES];
+static PFND3DDDI_ALLOCATECB gAllocateCb;
+static DWORD gTlsKm = TLS_OUT_OF_INDEXES;
+static BOOL gNoteAllocs;
+
+static HRESULT APIENTRY AllocateNoted(HANDLE hDevice, D3DDDICB_ALLOCATE *p)
+{
+    HRESULT hr = gAllocateCb(hDevice, p);
+    ULONG *Km = (ULONG *)TlsGetValue(gTlsKm);
+
+    if (Km != NULL && SUCCEEDED(hr) && p != NULL) {
+        /* one allocation, in one call: the resource's; anything else: not known */
+        *Km = *Km == 0 && p->NumAllocations == 1 && p->pAllocationInfo != NULL ? p->pAllocationInfo[0].hAllocation
+                                                                              : W64U_KM_NONE;
+    }
+    return hr;
+}
+
+static void KmNote(ULONG *Km)
+{
+    if (Km != NULL || TlsGetValue(gTlsKm) != NULL) {
+        (void)TlsSetValue(gTlsKm, Km);
+    }
+}
+
+/* the callbacks the rasterizer's device gets: the runtime's, or their noting copy */
+static const D3DDDI_DEVICECALLBACKS *NotedCallbacks(const D3DDDI_DEVICECALLBACKS *Cb)
+{
+    const D3DDDI_DEVICECALLBACKS *Out = Cb;
+    ULONG i;
+
+    if (!gNoteAllocs || Cb == NULL || Cb->pfnAllocateCb == NULL) {
+        return Cb;
+    }
+    AcquireSRWLockExclusive(&gLoadLock);
+    if (gAllocateCb == NULL || gAllocateCb == Cb->pfnAllocateCb) {
+        for (i = 0; i < CB_TABLES && gCb[i].Orig != NULL && gCb[i].Orig != Cb; i++) {
+        }
+        if (i < CB_TABLES) {
+            gAllocateCb = Cb->pfnAllocateCb;
+            gCb[i].T = *Cb;
+            gCb[i].T.pfnAllocateCb = AllocateNoted;
+            gCb[i].Orig = Cb;
+            Out = &gCb[i].T;
+        }
+    }
+    ReleaseSRWLockExclusive(&gLoadLock);
+    return Out;
+}
+
 static HRESULT APIENTRY CreateDevice(D3D10DDI_HADAPTER hAdapter, D3D10DDIARG_CREATEDEVICE *a)
 {
+    const D3DDDI_DEVICECALLBACKS *Cb = a->pKTCallbacks;
     HRESULT hr;
     ULONG Slots;
 
     w64u_count(W64UMD_SLOT_ADAPTER + 1);
+    a->pKTCallbacks = NotedCallbacks(Cb);
     hr = gWarpFuncs.pfnCreateDevice(hAdapter, a);
+    a->pKTCallbacks = Cb;
     w64u_note_create(a->Interface, a->Version, a->Flags, hr);
     if (FAILED(hr)) {
         return hr;
@@ -885,6 +946,11 @@ static void SetUp(const D3D10DDIARG_OPENADAPTER *a)
             O.Build = Build;
             O.Mark = Mark;
             O.Describe = Describe;
+            gTlsKm = TlsAlloc();
+            if (gTlsKm != TLS_OUT_OF_INDEXES) {
+                gNoteAllocs = TRUE;
+                O.KmNote = KmNote;
+            }
             if (gConfig & W64UMD_CFG_REPLAY_LOOP) {
                 O.SendJob = SendJob;            /* step B0: every Nth frame, the whole boot */
             }

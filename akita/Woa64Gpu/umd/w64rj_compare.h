@@ -56,7 +56,7 @@ typedef struct W64RJ_COMPARE {
     ULONG   Width, Height;              /* the compared area: the target, cut to the reference */
     ULONG   TilesX, TilesY;
     W64RJ_COUNTS All;
-    W64RJ_COUNTS Draw[W64RJ_A1_DRAWS];  /* Info->Draw[i]'s rectangle (drawn draws only) */
+    W64RJ_COUNTS Draw[W64RJ_A1_DRAWS];  /* Info->Draw[i]'s rectangle (drawn draws into the target only) */
 } W64RJ_COMPARE;
 
 /* The INFO record of an A1 job, checked against the job (V from w64rj_check); NULL if it is missing or malformed */
@@ -238,7 +238,7 @@ static __inline void w64rj_compare_extras(const W64RJ_HEADER *H, const W64RJ_A1I
         const W64RJ_A1DRAW *D = &I->Draw[i];
         ULONG X1 = D->X1 < W ? D->X1 : W, Y1 = D->Y1 < Ht ? D->Y1 : Ht;
 
-        if (!(D->Flags & W64RJ_D_DRAWN) || D->X0 >= X1) {
+        if (!(D->Flags & W64RJ_D_DRAWN) || (D->Flags & W64RJ_D_OFFSCREEN) || D->X0 >= X1) {
             continue;
         }
         for (y = D->Y0; y < Y1; y++) {

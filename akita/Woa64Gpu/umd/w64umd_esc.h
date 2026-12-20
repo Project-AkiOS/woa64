@@ -121,7 +121,7 @@ typedef struct W64UMD_CHUNK {
  * result is compared with. Once per boot.
  */
 #define W64UMD_ESC_MARK         4u
-#define W64UMD_MARK_SURFACES    4u
+#define W64UMD_MARK_SURFACES    8u
 
 typedef struct W64UMD_MARK {
     ULONG   Code;                       /* 0x00 W64UMD_ESC_CODE */
@@ -129,7 +129,7 @@ typedef struct W64UMD_MARK {
     ULONG   Size;                       /* 0x08 sizeof(W64UMD_MARK) */
     ULONG   Frame;                      /* 0x0C the captured frame's number (W64RJ_HEADER.Frame) */
     ULONG64 TickMs;                     /* 0x10 */
-    ULONG   Surfaces;                   /* 0x18 step A2: surfaces of other processes the frame read ... */
+    ULONG   Surfaces;                   /* 0x18 step A2: surfaces the frame read that the miniport reads ... */
     ULONG   Reserved;                   /* 0x1C */
     ULONG   Km[W64UMD_MARK_SURFACES];   /* 0x20 ... their allocations' kernel handles: the miniport copies them now,
                                            for the job's W64RJ_R_SURFACE records */
@@ -137,9 +137,9 @@ typedef struct W64UMD_MARK {
        reaches through its lock): Va[i] is surface i's address in the sending process, from a lock the UMD holds
        while the escape runs (0: no lock); the miniport locks those pages for as long as it reads them. A miniport
        that knows only the first 0x30 bytes refuses this size: the UMD then sends those */
-    ULONG64 Va[W64UMD_MARK_SURFACES];   /* 0x30 */
-} W64UMD_MARK;                          /* 0x50 */
-#define W64UMD_MARK_SIZE_A2     0x30u   /* the mark without Va */
+    ULONG64 Va[W64UMD_MARK_SURFACES];   /* 0x40 */
+} W64UMD_MARK;                          /* 0x80 */
+#define W64UMD_MARK_SIZE_A2     0x40u   /* the mark without Va */
 
 /*
  * Step A2: what the miniport knows of an allocation the process opened (a shared surface of another process), asked

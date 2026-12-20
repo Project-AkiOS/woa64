@@ -278,7 +278,7 @@ static ULONG64 UptimeMs(void)
 
 /* what the build saw of the capture (it is freed after the build) */
 static struct {
-    ULONG Draws, Snaps, Frame, NShader, Shaders, NBlend, NLayout, Kind[4], Vb[4], Cb[4], Srv[4], Ib[4];
+    ULONG Draws, Snaps, Frame, NShader, Shaders, NBlend, NLayout, Kind[4], Vb[4], Cb[4], Srv[4], Ib[4], RtId[4], A[4];
     W64C_SNAP Snap[16];
     UCHAR Data[16][64];
     UCHAR Row[16][16];
@@ -307,6 +307,8 @@ static ULONG Build(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
         gSeen.Ib[i] = Cap->Draw[i].Ib;
         gSeen.Cb[i] = Cap->Draw[i].Cb[0][0].Snap;
         gSeen.Srv[i] = Cap->Draw[i].Srv[1][0].Snap;
+        gSeen.RtId[i] = Cap->Draw[i].RtId;
+        gSeen.A[i] = Cap->Draw[i].A;
     }
     if (Cap->Draws > 1) {
         gSeen.D1 = Cap->Draw[1];
@@ -748,6 +750,11 @@ int main(int argc, char **argv)
             C(W64D_COPY, gDevA, hTex3, hTex, 0);
             C(W64D_PS_SET_SRV, gDevA, 0, 1, (void *[]){ hSrv3 });
             C(W64D_DRAW_INDEXED, gDevA, 3, 3, 0);
+            /* writes the replay would not see otherwise: the target discarded (through its view) and copied into;
+               a copy into a texture the GPU does not write is not one (its shadow follows it) */
+            C(W64D_DISCARD, gDevA, 2, hRtv, 0);
+            C(W64D_COPY, gDevA, hRt, hTex, 0);
+            C(W64D_COPY, gDevA, hTex3, hTex2, 0);
             CHECK(w64u_replay_state() == W64U_RP_CAPTURING, "still capturing before the present");
             ((FN)gDxgi[W64D_DXGI_PRESENT])((ULONG64)(uintptr_t)&Present, 0, 0, 0, 0, 0, 0, 0);
             CHECK(gMarks == 1 && gMarkFrame == 4 && gMarkSurfaces == 0, "mark: %d, frame %u, %u surfaces", gMarks,
@@ -761,8 +768,11 @@ int main(int argc, char **argv)
             /* snapshots in the order the draws took them: draw 0: vb, ib, cb, (vs) tex2; draw 1: vb (new), tex3 */
             ULONG v0 = gSeen.Vb[0], v1 = gSeen.Vb[1], ib = gSeen.Ib[0], cb = gSeen.Cb[0], t2 = gSeen.Srv[0],
                   t3 = gSeen.Srv[1];
-            CHECK(gSeen.Draws == 2 && gSeen.Frame == 4 && gSeen.Kind[0] == W64UMD_E_DRAW_INDEXED &&
+            CHECK(gSeen.Draws == 4 && gSeen.Frame == 4 && gSeen.Kind[0] == W64UMD_E_DRAW_INDEXED &&
                   gSeen.Kind[1] == W64UMD_E_DRAW_INDEXED, "capture: %u draws, frame %u", gSeen.Draws, gSeen.Frame);
+            CHECK(gSeen.Kind[2] == W64UMD_E_DISCARD && gSeen.RtId[2] == Id[0] && gSeen.A[2] == 0 &&
+                  gSeen.Kind[3] == W64UMD_E_COPY && gSeen.RtId[3] == Id[0], "capture: writes %u %u (%u), %u %u",
+                  gSeen.Kind[2], gSeen.RtId[2], gSeen.A[2], gSeen.Kind[3], gSeen.RtId[3]);
             CHECK(v0 < 16 && v1 < 16 && ib < 16 && cb < 16 && t2 < 16 && t3 < 16 && v0 != v1 && gSeen.Ib[1] == ib &&
                   gSeen.Cb[1] == cb, "capture: snapshots %u %u %u %u %u %u", v0, v1, ib, cb, t2, t3);
             if (v0 < 16 && v1 < 16 && ib < 16 && cb < 16 && t2 < 16 && t3 < 16) {
@@ -780,7 +790,8 @@ int main(int argc, char **argv)
                    tex at (16, 8): Pix rows 0..8, bytes 0..64 */
                 s = &gSeen.Snap[t2];
                 CHECK(s->Status == W64C_S_ZEROED && s->Dim == 3 && s->W == 256 && s->Pitch == 1024 &&
-                      gSeen.Row[t2][0] == 0, "tex2: %u %u %u %u", s->Status, s->Dim, s->W, s->Pitch);
+                      gSeen.Row[t2][0] == 0 && s->Shape == W64C_SHAPE_ONE, "tex2: %u %u %u %u shape %x", s->Status,
+                      s->Dim, s->W, s->Pitch, s->Shape);
                 s = &gSeen.Snap[t3];
                 /* tex3 = tex: row 10, texels 16..20 = the box's row 2, texels 0..4 */
                 CHECK(s->Status == W64C_S_ZEROED && memcmp(gSeen.Row[t3], Pix + 2 * 32 * 4, 16) == 0,

@@ -6,7 +6,8 @@
  *
  *   A0  a clear and one triangle of the compiler's test shaders, compiled in this process: the draw Woa64GpuTest
  *       proved (r146: 8192 pixels), but into a BGRA8 target as dwm's swap chain is, and run from the kernel
- *   A1  a frame dwm drew (observe.c's capture), every draw into the target it presents, twice (below)
+ *   A1  a frame dwm drew (observe.c's capture), every draw into the target it presents (and into the other targets
+ *       it samples, each in a pass of its own before), twice (below)
  *
  * SPDX-License-Identifier: BSD-2-Clause-Patent
  *
@@ -524,7 +525,8 @@ Done:
 /* of its buffers and textures from the capture's snapshots. Twice: pass 1 into T1 over clear colour 1, textures of  */
 /* unknown content given pattern 1, pass 2 into T2 over clear colour 2 with pattern 2. Where the two agree, the      */
 /* pixel depends only on what the job knew (the frame's earlier content and textures of other processes do not      */
-/* reach it), and the miniport compares it with the image the frame presented.                                       */
+/* reach it), and the miniport compares it with the image the frame presented. Draws into other targets the frame    */
+/* samples: in passes of their own before each pass's (OFF, below).                                                  */
 
 #define A1_D_BYTES      0x200000u       /* D: descriptors and stream (the data record), then the geometry buffers */
 #define A1_D_IMAGE_MOST 0x60000u
@@ -547,7 +549,7 @@ Done:
 #define A1_SENTINEL     0x55555555u
 #define A1_DRAW_ROOM    0x3000u         /* D bytes a draw may need at most */
 #define A1_RELOC_ROOM   160u
-#define A1_SURFS        4u              /* surfaces of other processes a job reads (A2), each a buffer per pass */
+#define A1_SURFS        8u              /* surfaces of other processes a job reads (A2), each a buffer per pass */
 
 /* D3D10_DDI_BLEND / D3D10_DDI_BLEND_OP numbering */
 enum { BL_ZERO = 1, BL_ONE, BL_SRC_COLOR, BL_INV_SRC_COLOR, BL_SRC_ALPHA, BL_INV_SRC_ALPHA, BL_DEST_ALPHA,
@@ -926,6 +928,31 @@ typedef struct NEED {
     ULONG   Pitch;                      /* textures: the rows' pitch in S */
 } NEED;
 
+/*
+ * Another target of the frame (dwm draws a few quads into a small texture of its own, then that texture into the
+ * target it presents): drawn in a pass of its own, into a buffer of the job (one per pass: what it holds may read a
+ * pass's pattern), before the passes that sample it. The order the job keeps: the target's first content a clear or
+ * a discard, then the draws into it, then the draws that sample it; each pass of the stream draws a target whole, so
+ * what a draw samples must be all the frame had drawn into the target by then. A draw into it after it was sampled,
+ * a write the job does not replay (a late clear, a copy, a draw that is not drawn), content from before the frame:
+ * the draws that sample it from there get the pattern, as when it was not drawn at all. Rows of Stride bytes (64-byte
+ * aligned, as the texture plane wants them; the render target's writeback takes the same).
+ */
+#define A1_OFFS         8u
+#define A1_D_GEOM_OFF   0xA0000u        /* the other targets' geometry buffers in D: 64 KiB a target and pass */
+
+typedef struct OFF {
+    ULONG   Id, W, H, Format, Stride;   /* the resource, its size, DXGI format (87 or 28), row bytes */
+    int     Bgra;                       /* memory order B, G, R, A (87), else R, G, B, A */
+    int     Init;                       /* its first content: 0 not known, 1 the clear (Clear), 2 discarded (0) */
+    ULONG   Clear;                      /* the tile buffer's layout: R in the low byte */
+    int     Bound, Dead;                /* a draw sampled it; no longer what the frame drew into it */
+    ULONG   Writes, Reads;              /* draws into it planned, draws that sample it */
+    ULONG   DeadAt;                     /* phase 3: a draw into it that fell out (W64C_NONE: none) */
+    int     Ok;                         /* its buffers made */
+    ULONG   Buf[2], Fbd[2], Tiler[2];
+} OFF;
+
 typedef struct A1 {
     const W64U_CAPTURE *Cap;
     RJB     B;
@@ -942,6 +969,11 @@ typedef struct A1 {
     /* A2: the surfaces of other processes, read by the miniport into a buffer of each pass (W64RJ_R_SURFACE) */
     struct { ULONG Km, W, H, Pitch, Buf[2]; } Surf[A1_SURFS];
     ULONG   NSurf;
+    /* the other targets: each draw's (0 the frame's or none, k + 1 Off[k]), the textures that sample one */
+    OFF     Off[A1_OFFS];
+    ULONG   NOff;
+    UCHAR   DOff[W64RJ_A1_DRAWS];
+    USHORT  ORead[W64RJ_A1_DRAWS];
 } A1;
 
 /* the pair (vertex shader Vs, pixel shader Ps: shader index + 1) compiled as a pair: the pixel shader alone first for
@@ -1072,10 +1104,24 @@ static const W64C_SNAP *SnapOf(const A1 *a, ULONG s)
     return s < a->Cap->Snaps ? &a->Cap->Snap[s] : NULL;
 }
 
+/* room for N more buffers of Bytes each: the count, and their bytes with the others' as the miniport's address space
+   holds them (2 MiB each at least), the heap's chunks too */
+static int Room(const A1 *a, ULONG64 Bytes, ULONG N)
+{
+    ULONG64 All = 0;
+    ULONG i;
+
+    for (i = 0; i < a->B.NBuf; i++) {
+        All += (a->B.Buf[i].Bytes + 0x1FFFFFull) & ~0x1FFFFFull;
+    }
+    return Bytes <= W64RJ_BUFFER_MOST && a->B.NBuf + N <= W64RJ_BUFFERS_MOST &&
+           All + N * ((Bytes + 0x1FFFFF) & ~0x1FFFFFull) + A1_CHUNKS * A1_CHUNK_BYTES <= W64RJ_ALL_MOST;
+}
+
 /* the surface slot of a W64C_S_SURFACE snapshot (made at its first read: a buffer per pass), -1: none (no room) */
 static int SurfOf(A1 *a, const W64C_SNAP *s)
 {
-    ULONG64 All = 0, Pitch, Bytes;
+    ULONG64 Pitch, Bytes;
     ULONG i;
 
     if (s == NULL || s->Status != W64C_S_SURFACE || s->Km == 0 || s->W == 0 || s->H == 0 || s->W > 4096 ||
@@ -1091,11 +1137,7 @@ static int SurfOf(A1 *a, const W64C_SNAP *s)
     Pitch = s->Pitch >= s->W * 4 && (s->Pitch & 63) == 0 && s->Pitch <= 4 * 8192 ? s->Pitch :
             ((ULONG64)s->W * 4 + 63) & ~63ull;
     Bytes = Pitch * s->H;
-    for (i = 0; i < a->B.NBuf; i++) {
-        All += (a->B.Buf[i].Bytes + 0x1FFFFFull) & ~0x1FFFFFull;
-    }
-    if (a->NSurf == A1_SURFS || Bytes > W64RJ_BUFFER_MOST || a->B.NBuf + 2 > W64RJ_BUFFERS_MOST ||
-        All + 2 * ((Bytes + 0x1FFFFF) & ~0x1FFFFFull) + A1_CHUNKS * A1_CHUNK_BYTES > W64RJ_ALL_MOST) {
+    if (a->NSurf == A1_SURFS || !Room(a, Bytes, 2)) {
         return -1;
     }
     i = a->NSurf++;
@@ -1106,6 +1148,79 @@ static int SurfOf(A1 *a, const W64C_SNAP *s)
     a->Surf[i].Buf[0] = RjbBuffer(&a->B, (ULONG)Bytes, 0);
     a->Surf[i].Buf[1] = a->Cap->StepB ? a->Surf[i].Buf[0] : RjbBuffer(&a->B, (ULONG)Bytes, 0);
     return (int)i;
+}
+
+static OFF *OffOf(A1 *a, ULONG Id)
+{
+    ULONG k;
+
+    for (k = 0; Id != 0 && k < a->NOff; k++) {
+        if (a->Off[k].Id == Id) {
+            return &a->Off[k];
+        }
+    }
+    return NULL;
+}
+
+/* a view format that reads what target t's rows hold */
+static int OffView(const OFF *t, ULONG F)
+{
+    return t->Bgra ? F == 87 || F == 88 || F == 91 || F == 93 : F == 28 || F == 29;
+}
+
+/* a write into t the job does not replay: what it held is lost (unless nothing was known of it yet) */
+static void OffLost(OFF *t)
+{
+    if (t->Init != 0) {
+        t->Dead = 1;
+    }
+}
+
+/* phase 0: the other targets worth a buffer: drawn into, cleared or discarded, then bound as a pixel shader's texture
+   by a later draw; 2D, one mip, one sample, one slice (as created), B8G8R8A8 or R8G8B8A8 UNORM, 4096 x 4096 at most */
+static void OffFind(A1 *a)
+{
+    const W64U_CAPTURE *c = a->Cap;
+    ULONG i, j, k, n = a->Info.Draws, Stride;
+
+    for (i = 0; i < n && a->NOff < A1_OFFS; i++) {
+        const W64C_DRAW *d = &c->Draw[i];
+        const W64C_SNAP *s = NULL;
+        OFF *t;
+        if ((d->Kind <= W64UMD_E_DRAW_INSTANCED ? d->Rtvs == 0 : d->Kind != W64UMD_E_CLEAR_RTV &&
+             d->Kind != W64UMD_E_DISCARD) || d->RtId == 0 || d->RtId == a->Rt || OffOf(a, d->RtId) != NULL) {
+            continue;
+        }
+        for (j = i + 1; j < n && s == NULL; j++) {
+            for (k = 0; k < 16 && s == NULL && c->Draw[j].Kind <= W64UMD_E_DRAW_INSTANCED; k++) {
+                const W64C_SNAP *p = SnapOf(a, c->Draw[j].Srv[1][k].Snap);
+                s = p != NULL && p->Id == d->RtId ? p : NULL;
+            }
+        }
+        Stride = (d->RtW * 4u + 63u) & ~63u;
+        if (s == NULL || s->Status != W64C_S_UNKNOWN || s->Dim != 3 || s->Shape != W64C_SHAPE_ONE ||
+            s->W != d->RtW || s->H != d->RtH || (d->RtFormat != 87 && d->RtFormat != 28) || d->RtW == 0 ||
+            d->RtH == 0 || d->RtW > 4096 || d->RtH > 4096 || (ULONG64)Stride * d->RtH > W64RJ_BUFFER_MOST) {
+            continue;
+        }
+        t = &a->Off[a->NOff++];
+        memset(t, 0, sizeof(*t));
+        t->Id = d->RtId;
+        t->W = d->RtW;
+        t->H = d->RtH;
+        t->Format = d->RtFormat;
+        t->Stride = Stride;
+        t->Bgra = d->RtFormat == 87;
+        t->DeadAt = W64C_NONE;
+    }
+}
+
+/* the other target texture k of draw i samples (its ORead bit set) */
+static OFF *OffRead(A1 *a, ULONG i, ULONG k)
+{
+    const W64C_SNAP *s = k < 16 ? SnapOf(a, a->Cap->Draw[i].Srv[1][k].Snap) : NULL;
+
+    return s != NULL && ((a->ORead[i] >> k) & 1) ? OffOf(a, s->Id) : NULL;
 }
 
 static int Known(const W64C_SNAP *s)
@@ -1212,8 +1327,9 @@ static int Intersect(LONG *x0, LONG *y0, LONG *x1, LONG *y1, LONG a0, LONG b0, L
     return *x0 < *x1 && *y0 < *y1;
 }
 
-/* phase 1: whether a draw can be replayed, its rectangle, and what content it needs. Returns 0 or W64RJ_W_* */
-static ULONG Plan(A1 *a, ULONG i, ULONG *Flags)
+/* phase 1: whether a draw can be replayed (into the frame's target, or into other target t), its rectangle, and what
+   content it needs (the textures that sample another target: ORead). Returns 0 or W64RJ_W_* */
+static ULONG Plan(A1 *a, ULONG i, ULONG *Flags, const OFF *t)
 {
     const W64U_CAPTURE *c = a->Cap;
     const W64C_DRAW *d = &c->Draw[i];
@@ -1221,10 +1337,12 @@ static ULONG Plan(A1 *a, ULONG i, ULONG *Flags)
     const W64UMD_LAYOUT *L;
     const PAIR *p;
     ULONG Off[W64UMD_MAX_ELEMENTS], Sz[W64UMD_MAX_ELEMENTS], n, k, First, Last, Read;
-    LONG x0 = 0, y0 = 0, x1 = (LONG)a->W, y1 = (LONG)a->H;
+    LONG x0 = 0, y0 = 0, x1 = (LONG)(t != NULL ? t->W : a->W), y1 = (LONG)(t != NULL ? t->H : a->H);
     int HaveRange;
 
-    if (d->RtId != a->Rt || d->Rtvs == 0) {
+    a->ORead[i] = 0;
+    if (d->Rtvs == 0 || (t == NULL && d->RtId != a->Rt) ||
+        (t != NULL && (d->Rtvs != 1 || d->RtFormat != t->Format || d->RtW != t->W || d->RtH != t->H))) {
         return W64RJ_W_TARGET;
     }
     if (d->Depth != 0 && d->Depth <= c->NDepth &&
@@ -1356,6 +1474,7 @@ static ULONG Plan(A1 *a, ULONG i, ULONG *Flags)
     for (k = 0; k < 64; k++) {
         const W64C_VIEW *v;
         const W64C_SNAP *s;
+        const OFF *o;
         ULONG Bytes;
         if (!(p->F.info.textures_used[k / 64] & (1ull << (k % 64)))) {
             continue;
@@ -1369,6 +1488,16 @@ static ULONG Plan(A1 *a, ULONG i, ULONG *Flags)
             if (!a->Preload || w64u_a1_texture_format(v->Format, &Bytes) == 0 || Bytes != 4 ||
                 s->W != a->W || s->H != a->H) {
                 return W64RJ_W_STAGE;
+            }
+            continue;
+        }
+        if (s != NULL && s->Status == W64C_S_UNKNOWN && (o = OffOf(a, s->Id)) != NULL) {
+            /* another target the frame drew: its buffer while it holds all the frame had drawn into it, else a
+               pattern */
+            if (o != t && o->Init != 0 && !o->Dead && OffView(o, v->Format)) {
+                a->ORead[i] |= (USHORT)(1u << k);
+            } else {
+                *Flags |= W64RJ_D_PATTERN;
             }
             continue;
         }
@@ -1681,13 +1810,22 @@ static void Emit(A1 *a, ULONG i, ULONG *Flags, DRAWOUT *o)
             ULONG Bytes = 0, Fmt = s != NULL ? SurfTexFormat(s, v->Format, &Bytes) : 0, Tw, Th, Pitch, Clump;
             int Real = Known(s) && Fmt != 0 && s->Dim == 3 && Where(a, v->Snap, 0, 1, &At);
             int Sf = Fmt != 0 && Bytes == 4 ? SurfOf(a, s) : -1;
+            const OFF *Ot = OffRead(a, i, k);
+            /* another target: its pass's buffer, unless it has none or a draw into it before this one fell out */
+            int Ob = Ot != NULL && Ot->Ok && i < Ot->DeadAt && Fmt != 0 && Bytes == 4;
             ULONG Target = a->Sb;
             if (!((p->F.info.textures_used[0] >> k) & 1)) {
                 continue;
             }
             for (Pass = 0; Pass < 2; Pass++) {
                 Target = a->Sb;
-                if (s != NULL && s->Status == W64C_S_BASE && Fmt != 0) {
+                if (Ob) {
+                    Tw = Ot->W;
+                    Th = Ot->H;
+                    Pitch = Ot->Stride;
+                    Target = Ot->Buf[Pass];
+                    At = 0;
+                } else if (s != NULL && s->Status == W64C_S_BASE && Fmt != 0) {
                     Tw = a->W;                          /* the base buffer, as the target */
                     Th = a->H;
                     Pitch = W64RJ_BASE_STRIDE(a->W);
@@ -1733,8 +1871,11 @@ static void Emit(A1 *a, ULONG i, ULONG *Flags, DRAWOUT *o)
                 }
                 RjbAddress(&a->B, a->Db, Plane[Pass] + 32 * k + 8, Target, At);
             }
-            if (!Real && Sf < 0) {
+            if (!Real && Sf < 0 && !Ob) {
                 a->Patterns++;
+                if ((a->ORead[i] >> k) & 1) {
+                    *Flags |= W64RJ_D_PATTERN;
+                }
             }
         }
         Table(a, o->Fsrt[0], W64GPUCC_TABLE_TEXTURE, Tex[0], Nt);
@@ -1861,6 +2002,46 @@ static void Stream(A1 *a, CS *c, ULONG i, ULONG Pass, const DRAWOUT *o, ULONG Ti
     Cs(c, CS_WAIT_ALL);
 }
 
+/* the caches: L2 and LSC cleaned, the others invalidated (the job's start; after another target's pass, so the draws
+   that sample it read what its fragment job wrote) */
+static void CsFlush(CS *c)
+{
+    Cs(c, CS_MOVE32(74, 0));
+    Cs(c, 36ULL << 56 | 74ULL << 40 | 2ULL << 8 | 1ULL << 4 | 1);
+    Cs(c, CS_WAIT_ALL);
+}
+
+/* one pass of the stream: pass Pa's draws into target Which (0 the frame's, k + 1 other target k) in their order,
+   tiled into Tiler, then the fragment job of the W x H framebuffer Fbd, and the pass's chunks given back */
+static void StreamPass(A1 *a, CS *c, ULONG Which, ULONG Pa, const DRAWOUT *Do, ULONG Tiler, ULONG Fbd, ULONG W,
+                       ULONG H, ULONG Zsd, ULONG Tls)
+{
+    ULONG i;
+
+    Cs(c, 49ULL << 56);                                     /* HEAP_OPERATION vertex/tiler started */
+    for (i = 0; i < a->Info.Draws; i++) {
+        if ((a->Info.Draw[i].Flags & W64RJ_D_DRAWN) && a->DOff[i] == Which) {
+            Stream(a, c, i, Pa, &Do[i], Tiler, Zsd, Tls);
+        }
+    }
+    Cs(c, 9ULL << 56);                                      /* FINISH_TILING */
+    Cs(c, CS_WAIT_ALL);
+    Cs(c, 49ULL << 56 | 1ULL << 32);                        /* HEAP_OPERATION vertex/tiler completed */
+    Cs(c, CS_WAIT_ALL);
+    CsAddr(c, 40, a->Db, Fbd | 1);
+    Cs(c, CS_MOVE32(42, 0));
+    Cs(c, CS_MOVE32(43, (W - 1) | (H - 1) << 16));
+    Cs(c, CS_MOVE48(44, 0));
+    Cs(c, CS_MOVE32(46, 0));
+    Cs(c, 7ULL << 56);                                      /* RUN_FRAGMENT */
+    Cs(c, CS_WAIT_ALL);
+    CsAddr(c, 74, a->Db, Tiler);                            /* the pass's chunks given back */
+    Cs(c, 20ULL << 56 | 70ULL << 48 | 74ULL << 40 | 0xfULL << 16 | 40);
+    Cs(c, CS_WAIT_ALL);
+    Cs(c, 11ULL << 56 | 70ULL << 40 | 72ULL << 32 | 1);    /* FINISH_FRAGMENT */
+    Cs(c, CS_WAIT_ALL);
+}
+
 static ULONG Rgba8(const float *f)
 {
     ULONG v = 0, k;
@@ -1872,12 +2053,11 @@ static ULONG Rgba8(const float *f)
     return v;
 }
 
-/* a pass's framebuffer, render target and tiler context at D + Fbd / + 0x80 / Tiler */
+/* a pass's framebuffer, render target and tiler context at D + Fbd / + 0x80 / Tiler: W x H pixels into Target, rows
+   of Stride bytes, in memory B, G, R, A (Bgra) or R, G, B, A */
 static void FramePass(A1 *a, ULONG Fbd, ULONG Tiler, ULONG Geometry, ULONG Heap, ULONG Samples, ULONG Target, ULONG Clear,
-                 int Srgb)
+                      int Srgb, ULONG W, ULONG H, ULONG Stride, int Bgra)
 {
-    ULONG W = a->W, H = a->H;
-
     pan_cast_and_pack(a->D.P + Fbd, FRAMEBUFFER_PARAMETERS, cfg) {
         cfg.width = W;
         cfg.height = H;
@@ -1899,11 +2079,11 @@ static void FramePass(A1 *a, ULONG Fbd, ULONG Tiler, ULONG Geometry, ULONG Heap,
         cfg.write_enable = true;
         cfg.writeback_format = MALI_COLOR_FORMAT_R8G8B8A8;
         cfg.writeback_block_format = MALI_BLOCK_FORMAT_LINEAR;
-        cfg.swizzle = 2 | 1 << 3 | 0 << 6 | 3 << 9;
+        cfg.swizzle = Bgra ? 2 | 1 << 3 | 0 << 6 | 3 << 9 : 0 | 1 << 3 | 2 << 6 | 3 << 9;
         cfg.srgb = Srgb;
         cfg.clean_tile_write_enable = true;
-        cfg.writeback_buffer.row_stride = W * 4;
-        cfg.writeback_buffer.surface_stride = W * H * 4;
+        cfg.writeback_buffer.row_stride = Stride;
+        cfg.writeback_buffer.surface_stride = Stride * H;
         cfg.clear.color_0 = cfg.clear.color_1 = cfg.clear.color_2 = cfg.clear.color_3 = Clear;
     }
     RjbAddress(&a->B, a->Db, Fbd + 0x80 + 32, Target, 0);
@@ -2150,7 +2330,7 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
     CS c;
     DRAWOUT *Do = NULL;
     ULONG Bytes = 0, i, k, Fbd[2], Tiler[2], Heap, Samples, Zsd, Tls, Stream_, Clear[2], Last = W64C_NONE, Pa;
-    ULONG Fmt = 0, Drawn = 0, Seen = 0, *Wd, NPass = 2;
+    ULONG Fmt = 0, Drawn = 0, Main = 0, Seen = 0, *Wd, NPass = 2, Order[A1_OFFS], Inits = 0;
     int Srgb = 0, Cleared = 0;
     ULONG Preload = 0;
 
@@ -2223,16 +2403,37 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
         a->Bb = RjbBuffer(&a->B, W64RJ_BASE_STRIDE(a->W) * a->H, W64RJ_B_BASE);
     }
 
-    /* phase 1: what is drawn, and the clear (a clear of the target before its first draw is the passes' clear) */
+    /* phase 1: what is drawn, and the clear (a clear of the target before its first draw is the passes' clear); the
+       other targets' first content, draws and samplers, in the frame's order (OFF) */
     Clear[0] = A1_CLEAR1;
     Clear[1] = A1_CLEAR2;
     a->Info.FrameDraws = Cap->Draws + Cap->Cut;
     a->Info.Draws = Cap->Draws < W64RJ_A1_DRAWS ? Cap->Draws : W64RJ_A1_DRAWS;
+    OffFind(a);
     for (i = 0; i < a->Info.Draws; i++) {
         const W64C_DRAW *d = &Cap->Draw[i];
         W64RJ_A1DRAW *e = &a->Info.Draw[i];
+        OFF *t = d->RtId != a->Rt ? OffOf(a, d->RtId) : NULL;
         ULONG Fl = 0, W_;
         e->Index = (USHORT)i;
+        a->DOff[i] = t != NULL ? (UCHAR)(t - a->Off + 1) : 0;
+        if (t != NULL && (d->Kind == W64UMD_E_CLEAR_RTV || (d->Kind == W64UMD_E_DISCARD && d->A == 0))) {
+            /* another target cleared or discarded whole: its first content, before anything drew into it or
+               sampled it */
+            if (t->Writes == 0 && !t->Bound && !t->Dead) {
+                t->Init = d->Kind == W64UMD_E_CLEAR_RTV ? 1 : 2;
+                t->Clear = t->Init == 1 ? Rgba8(d->BlendFactor) : 0;
+                Fl = W64RJ_D_CLEAR | W64RJ_D_OFFSCREEN;
+                W_ = 0;
+                e->X1 = (USHORT)t->W;
+                e->Y1 = (USHORT)t->H;
+            } else {
+                OffLost(t);
+                W_ = d->Kind == W64UMD_E_CLEAR_RTV ? W64RJ_W_LATE_CLEAR : W64RJ_W_WRITE;
+            }
+            e->Flags = (USHORT)(Fl | W_ << 8);
+            continue;
+        }
         if (d->Kind == W64UMD_E_CLEAR_RTV) {
             if (d->RtId != a->Rt) {
                 W_ = W64RJ_W_TARGET;
@@ -2249,12 +2450,65 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
             e->Flags = (USHORT)(Fl | W_ << 8);
             continue;
         }
-        W_ = Plan(a, i, &Fl);
+        if (d->Kind > W64UMD_E_DRAW_INSTANCED) {
+            /* a copy, an update, a discard: not replayed (another target's content not known from here) */
+            if (t != NULL) {
+                OffLost(t);
+            }
+            a->DOff[i] = 0;
+            e->Flags = (USHORT)(W64RJ_W_WRITE << 8);
+            continue;
+        }
+        if (t != NULL && (t->Init == 0 || t->Bound || t->Dead)) {
+            /* into another target out of the order its pass keeps */
+            OffLost(t);
+            W_ = W64RJ_W_ORDER;
+        } else {
+            W_ = Plan(a, i, &Fl, t);
+            if (t != NULL && W_ == 0) {
+                t->Writes++;
+                Fl |= W64RJ_D_OFFSCREEN;
+            } else if (t != NULL && W_ != W64RJ_W_EMPTY) {
+                OffLost(t);
+            }
+        }
         if (W_ == 0) {
             Fl |= W64RJ_D_DRAWN;
-            Seen++;
+            Seen += t == NULL;
+            for (k = 0; k < 16; k++) {
+                OFF *o = OffRead(a, i, k);
+                if (o != NULL) {
+                    o->Bound = 1;
+                    o->Reads++;
+                }
+            }
+        } else {
+            a->ORead[i] = 0;
         }
         e->Flags = (USHORT)(Fl | W_ << 8);
+    }
+    /* the other targets a draw samples: a buffer each (per pass); those no draw samples are not drawn, nor those
+       without room */
+    for (k = 0; k < a->NOff; k++) {
+        OFF *t = &a->Off[k];
+        ULONG W_ = 0;
+        if (t->Reads == 0) {
+            W_ = W64RJ_W_TARGET;
+        } else if (!Room(a, (ULONG64)t->Stride * t->H, Cap->StepB ? 1 : 2)) {
+            W_ = W64RJ_W_ROOM;
+        } else {
+            t->Ok = 1;
+            t->Buf[0] = RjbBuffer(&a->B, t->Stride * t->H, 0);
+            t->Buf[1] = Cap->StepB ? t->Buf[0] : RjbBuffer(&a->B, t->Stride * t->H, 0);
+            a->Info.Offscreens++;
+            continue;
+        }
+        for (i = 0; i < a->Info.Draws; i++) {
+            if (a->DOff[i] == k + 1 && (a->Info.Draw[i].Flags & (W64RJ_D_DRAWN | W64RJ_D_CLEAR))) {
+                a->Info.Draw[i].Flags = (USHORT)(W_ << 8);
+            }
+        }
+        t->Writes = 0;
     }
     /* phase 2: content */
     Place(a);
@@ -2287,25 +2541,42 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
         Tiler[k] = Take(&a->D, 128, 64);
         Fbd[k] = Take(&a->D, 0x100, 64);
         FramePass(a, Fbd[k], Tiler[k], k == 0 ? A1_D_GEOM1 : A1_D_GEOM2, Heap, Samples, k == 0 ? a->T1 : a->T2, Clear[k],
-             Srgb);
+                  Srgb, a->W, a->H, a->W * 4, 1);
     }
-    /* phase 3: each draw's descriptors (while there is room) */
+    /* the other targets drawn into: their passes' framebuffers (their first content the clear colour, zeroes when
+       discarded), geometry buffers of their own */
+    for (k = 0; k < a->NOff; k++) {
+        OFF *t = &a->Off[k];
+        for (Pa = 0; Pa < 2 && t->Ok && t->Writes != 0; Pa++) {
+            t->Tiler[Pa] = Take(&a->D, 128, 64);
+            t->Fbd[Pa] = Take(&a->D, 0x100, 64);
+            FramePass(a, t->Fbd[Pa], t->Tiler[Pa], A1_D_GEOM_OFF + (2 * k + Pa) * 0x10000u, Heap, Samples, t->Buf[Pa],
+                      t->Clear, 0, t->W, t->H, t->Stride, t->Bgra);
+        }
+    }
+    /* phase 3: each draw's descriptors (while there is room; a draw into another target that falls out: the draws
+       after it that sample that target get the pattern) */
     for (i = 0; i < a->Info.Draws; i++) {
         W64RJ_A1DRAW *e = &a->Info.Draw[i];
         ULONG Fl = e->Flags;
         if (!(Fl & W64RJ_D_DRAWN)) {
             continue;
         }
-        if (a->D.At + A1_DRAW_ROOM > A1_D_IMAGE_MOST || a->B.NRel + A1_RELOC_ROOM > W64RJ_RELOCS_MOST) {
-            e->Flags = (USHORT)((Fl & ~W64RJ_D_DRAWN) | W64RJ_W_ROOM << 8);
+        if (a->D.At + A1_DRAW_ROOM > A1_D_IMAGE_MOST ||
+            a->B.NRel + A1_RELOC_ROOM + 16 * a->NOff > W64RJ_RELOCS_MOST) {
+            e->Flags = (USHORT)((Fl & ~(W64RJ_D_DRAWN | W64RJ_D_OFFSCREEN)) | W64RJ_W_ROOM << 8);
+            if (a->DOff[i] != 0 && i < a->Off[a->DOff[i] - 1].DeadAt) {
+                a->Off[a->DOff[i] - 1].DeadAt = i;
+            }
             continue;
         }
         Emit(a, i, &Fl, &Do[i]);
         e->Flags = (USHORT)Fl;
         a->Missing += (Fl & W64RJ_D_MISSING) != 0;
         Drawn++;
+        Main += a->DOff[i] == 0;
     }
-    if (Drawn == 0) {
+    if (Main == 0) {
         *Why = 10;
         goto Done;
     }
@@ -2329,34 +2600,28 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
     Cs(&c, CS_STATE(1, 0));
     Cs(&c, CS_STATE(2, 1));
     Cs(&c, CS_STATE(8, 0xf0));
-    Cs(&c, CS_MOVE32(74, 0));
-    Cs(&c, 36ULL << 56 | 74ULL << 40 | 2ULL << 8 | 1ULL << 4 | 1);
-    Cs(&c, CS_WAIT_ALL);
+    CsFlush(&c);
     CsAddr(&c, 0, W64RJ_TARGET_HEAP, 0);
     Cs(&c, 48ULL << 56);                                    /* HEAP_SET */
-    for (Pa = 0; Pa < NPass; Pa++) {
-        Cs(&c, 49ULL << 56);                                /* HEAP_OPERATION vertex/tiler started */
+    /* the other targets' passes in the order of their last draws (a target's draws that sample another come after
+       all of that one's), each with its draws, then the target's */
+    for (k = 0; k < a->NOff; k++) {
+        Order[k] = W64C_NONE;
         for (i = 0; i < a->Info.Draws; i++) {
-            if (a->Info.Draw[i].Flags & W64RJ_D_DRAWN) {
-                Stream(a, &c, i, Pa, &Do[i], Tiler[Pa], Zsd, Tls);
+            if ((a->Info.Draw[i].Flags & W64RJ_D_DRAWN) && a->DOff[i] == k + 1) {
+                Order[k] = i;
             }
         }
-        Cs(&c, 9ULL << 56);                                 /* FINISH_TILING */
-        Cs(&c, CS_WAIT_ALL);
-        Cs(&c, 49ULL << 56 | 1ULL << 32);                   /* HEAP_OPERATION vertex/tiler completed */
-        Cs(&c, CS_WAIT_ALL);
-        CsAddr(&c, 40, a->Db, Fbd[Pa] | 1);
-        Cs(&c, CS_MOVE32(42, 0));
-        Cs(&c, CS_MOVE32(43, (a->W - 1) | (a->H - 1) << 16));
-        Cs(&c, CS_MOVE48(44, 0));
-        Cs(&c, CS_MOVE32(46, 0));
-        Cs(&c, 7ULL << 56);                                 /* RUN_FRAGMENT */
-        Cs(&c, CS_WAIT_ALL);
-        CsAddr(&c, 74, a->Db, Tiler[Pa]);                   /* the pass's chunks given back */
-        Cs(&c, 20ULL << 56 | 70ULL << 48 | 74ULL << 40 | 0xfULL << 16 | 40);
-        Cs(&c, CS_WAIT_ALL);
-        Cs(&c, 11ULL << 56 | 70ULL << 40 | 72ULL << 32 | 1);   /* FINISH_FRAGMENT */
-        Cs(&c, CS_WAIT_ALL);
+    }
+    for (Pa = 0; Pa < NPass; Pa++) {
+        for (i = 0; i < a->Info.Draws; i++) {
+            OFF *t = a->DOff[i] != 0 ? &a->Off[a->DOff[i] - 1] : NULL;
+            if (t != NULL && t->Ok && Order[t - a->Off] == i) {
+                StreamPass(a, &c, a->DOff[i], Pa, Do, t->Tiler[Pa], t->Fbd[Pa], t->W, t->H, Zsd, Tls);
+                CsFlush(&c);
+            }
+        }
+        StreamPass(a, &c, 0, Pa, Do, Tiler[Pa], Fbd[Pa], a->W, a->H, Zsd, Tls);
     }
     if (a->B.Bad) {
         *Why = 5;
@@ -2411,6 +2676,18 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
     if (NPass == 2) {
         RjbFill(&a->B, a->T2, 0, a->W * a->H * 4, W64RJ_P_WORD, 0, 0, 0, A1_SENTINEL);
     }
+    /* the other targets: their first content (all of it, when no draw goes into them; a buffer no record fills is
+       taken as unused by a one-pass job's loader), the second pass's when it runs */
+    for (k = 0; k < a->NOff; k++) {
+        const OFF *t = &a->Off[k];
+        ULONG Word = t->Init == 1 ? (t->Bgra ? BGRA_OF(t->Clear) : t->Clear) : 0;
+        for (Pa = 0; Pa < NPass && t->Ok && (Pa == 0 || t->Buf[1] != t->Buf[0]); Pa++) {
+            RjbFill(&a->B, t->Buf[Pa], 0, t->Stride * t->H, W64RJ_P_WORD, 0, 0, 0, Word);
+        }
+    }
+    for (i = 0; i < a->Info.Draws; i++) {
+        Inits += (a->Info.Draw[i].Flags & W64RJ_D_CLEAR) != 0;
+    }
 
     memset(&H, 0, sizeof(H));
     H.Kind = W64RJ_KIND_A1;
@@ -2428,7 +2705,7 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
     H.HeapChunks = A1_CHUNKS;
     H.TimeoutMs = 4000;
     H.Draws = Drawn;
-    H.Skipped = a->Info.FrameDraws - Drawn - (ULONG)Cleared;
+    H.Skipped = a->Info.FrameDraws - Drawn - Inits;
     H.ClearColour = BGRA_OF(Clear[0]);
     H.Missing = a->Missing;
     H.Patterns = a->Patterns;
