@@ -415,6 +415,10 @@ static struct {
     ULONG64         SentUs;
     ULONG           Armed, Shown, NotWhole, Failed, TimedOut, Other, Runs;
     W64RJ_RANGE     WaitUs, ReadyMs;    /* the scanout's wait; the job's escape to its picture ready */
+    /* the spot check: every 4th shown frame against the rasterizer's flip buffer, every 8th row */
+    ULONG           Checked, CheckedOff, CheckedWorst, CheckedWorstFrame;
+    ULONG64         CheckedPixels, CheckedDifferent;
+    W64RJ_RANGE     CheckUs;
 } gDir;
 
 static BOOLEAN CycleInit(VOID)
@@ -1192,6 +1196,42 @@ BOOLEAN W64DirectBegin(ULONG Width, ULONG Height, const UCHAR **Va, ULONG *Strid
     gDir.Other++;
     KeSetEvent(&gDir.Lock, 0, FALSE);
     return FALSE;
+}
+
+/* between W64DirectBegin and W64DirectEnd: the Mali's picture on its way to the panel against the rasterizer's of
+   the same frame (rows of Pitch bytes, 4 bytes a pixel). Nothing here is checked in full otherwise: the direct path
+   does not compare. Every 4th shown frame, every 8th row; a pixel differs when a colour is more than 2 off. */
+VOID W64DirectCheck(const UCHAR *Ref, ULONG Pitch)
+{
+    ULONG64 T0 = Us();
+    ULONG x, y, Different = 0, Rows = 0;
+
+    if (Ref == NULL || gDir.Target == NULL || (gDir.Shown & 3) != 1) {
+        return;
+    }
+    for (y = 3; y < gDir.Height; y += 8, Rows++) {
+        const UCHAR *a = gDir.Target + (SIZE_T)y * gDir.Stride, *r = Ref + (SIZE_T)y * Pitch;
+
+        if (RtlCompareMemory(a, r, (SIZE_T)gDir.Width * 4) == (SIZE_T)gDir.Width * 4) {
+            continue;
+        }
+        for (x = 0; x < gDir.Width; x++, a += 4, r += 4) {
+            LONG d0 = (LONG)a[0] - r[0], d1 = (LONG)a[1] - r[1], d2 = (LONG)a[2] - r[2];
+
+            Different += d0 > 2 || d0 < -2 || d1 > 2 || d1 < -2 || d2 > 2 || d2 < -2;
+        }
+    }
+    gDir.Checked++;
+    gDir.CheckedPixels += (ULONG64)Rows * gDir.Width;
+    gDir.CheckedDifferent += Different;
+    if ((ULONG64)Different * 1000 > (ULONG64)Rows * gDir.Width) {
+        gDir.CheckedOff++;                      /* (more than 1/1000 of what was looked at) */
+    }
+    if (Different > gDir.CheckedWorst) {
+        gDir.CheckedWorst = Different;
+        gDir.CheckedWorstFrame = gDir.Frame;
+    }
+    w64rj_range_add(&gDir.CheckUs, (ULONG)(Us() - T0));
 }
 
 VOID W64DirectEnd(VOID)
@@ -2698,6 +2738,10 @@ static VOID LoopSummary(VOID)
                 gDir.Armed, gDir.Shown, gDir.NotWhole, gDir.Failed, DIR_WAIT_MS, gDir.TimedOut, gDir.Other,
                 gDir.WaitUs.N ? gDir.WaitUs.Min : 0, w64rj_range_avg(&gDir.WaitUs), gDir.WaitUs.Max,
                 gDir.ReadyMs.N ? gDir.ReadyMs.Min : 0, w64rj_range_avg(&gDir.ReadyMs), gDir.ReadyMs.Max);
+            Say(&T, "  shown frames checked against the rasterizer's (every 4th, every 8th row): %u, more than 1/1000 "
+                "off %u; pixels looked at %I64u, different %I64u; worst %u (frame %u); check us avg %u\r\n",
+                gDir.Checked, gDir.CheckedOff, gDir.CheckedPixels, gDir.CheckedDifferent, gDir.CheckedWorst,
+                gDir.CheckedWorstFrame, w64rj_range_avg(&gDir.CheckUs));
         }
         Say(&T, "step B (stage 1%s): dwm flips %u; by the Mali on the panel %u, by the rasterizer %u\r\n",
             (gUmdConfig & W64UMD_CFG_STEPB_MARK) ? ", marked green" : "", gSb.Flips, gSb.Shown,

@@ -2265,6 +2265,7 @@ static VOID ScanoutFull(W64_FULL *F)
 
             S.Pitch = Stride;
             ScanoutBands(F, Mali, &S);
+            W64DirectCheck(Va, F->Cur.Surf.Pitch);
             W64DirectEnd();
         } else {
             ScanoutBands(F, Va, &F->Cur.Surf);
