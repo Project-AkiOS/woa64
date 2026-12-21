@@ -589,7 +589,7 @@ static void UnlockSurface(const W64U_DEVREC *Dev, ULONG Km)
 
 /* the captured frame is complete (under the census lock, from its present): the miniport keeps what it shows, and
    copies (or, KEEP, maps) the surfaces of other processes it read (step A2), from their addresses here */
-static void Mark(void *hDevice, ULONG Frame, const ULONG *Km, ULONG Surfaces)
+static void Mark(void *hDevice, ULONG Frame, const ULONG *Km, ULONG Surfaces, ULONG Target)
 {
     W64U_DEVREC Rec;
     W64UMD_MARK M;
@@ -604,6 +604,7 @@ static void Mark(void *hDevice, ULONG Frame, const ULONG *Km, ULONG Surfaces)
     M.Size = sizeof(M);
     M.Frame = Frame;
     M.TickMs = GetTickCount64();
+    M.Target = Target;
     for (i = 0; i < Surfaces && i < W64UMD_MARK_SURFACES; i++) {
         M.Km[i] = Km[i];
         M.Va[i] = LockSurface(&Rec, Km[i]);

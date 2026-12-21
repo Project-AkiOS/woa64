@@ -4481,6 +4481,14 @@ static VOID SurfRow(UCHAR *Dst, const UCHAR *Src, ULONG Width, ULONG Bytes)
     }
 }
 
+/* the allocation behind a handle of that process, as W64ReplayFlip names allocations (a key only); NULL: unknown */
+PVOID W64SurfaceKey(PEPROCESS Process, ULONG Km)
+{
+    W64_OPENED O;
+
+    return OpenedFind(Process, Km, &O) ? (PVOID)O.A : NULL;
+}
+
 NTSTATUS W64SurfaceDescribe(PEPROCESS Process, ULONG Km, W64_SURFACE_DESC *Out)
 {
     W64_OPENED O;

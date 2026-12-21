@@ -44,6 +44,9 @@
 #define W64RJ_NW_PATTERN        0x02u   /* a texture stood in */
 #define W64RJ_NW_MISSING        0x04u   /* a buffer's content was not known */
 #define W64RJ_NW_LISTED         0x08u   /* not every event is listed */
+#define W64RJ_NW_WRITE          0x20u   /* a copy or an update into the target that the job does not carry */
+#define W64RJ_NW_DISCARD        0x40u   /* told only: the target (or rectangles of it) discarded in the frame; the
+                                           frame is whole all the same */
 #define W64RJ_NW_DRAW           0x10u   /* a draw or clear into the target is not in the job (bits 8..15: its reason) */
 #define W64RJ_F_CLEARS          0x20u   /* step B: the frame clears its target before drawing (no base needed) */
 
@@ -216,6 +219,16 @@ typedef struct W64RJ_A1DRAW {
     USHORT  X0, Y0, X1, Y1;             /* what it may touch: scissor, viewport and target (X1, Y1 exclusive) */
 } W64RJ_A1DRAW;                         /* 0x0C */
 
+/* a copy into the target before its first draw (the compositor carrying the last frames' changes over from another
+   flip buffer): done by the miniport on the base buffer, from its copy of that other buffer */
+#define W64RJ_A1_COPIES         32u
+
+typedef struct W64RJ_A1COPY {
+    ULONG   Km;                         /* the source allocation's kernel handle in the sending process */
+    USHORT  X0, Y0, X1, Y1;             /* the source rectangle */
+    USHORT  Dx, Dy;                     /* where it goes in the target */
+} W64RJ_A1COPY;                         /* 0x10 */
+
 typedef struct W64RJ_A1INFO {
     ULONG   Magic;                      /* W64RJ_A1_MAGIC */
     ULONG   Size;                       /* bytes, Draw[] included */
@@ -232,6 +245,11 @@ typedef struct W64RJ_A1INFO {
     ULONG   Offscreens;                 /* other targets the frame draws and samples: a buffer each (per pass), a
                                            pass of their own when drawn into (W64RJ_D_OFFSCREEN) */
     ULONG   Reserved;
+    ULONG   Copies, Pad;                /* Pad: why copies into the target are not in Copy[] (bits: 1 no room,
+                                           2 no base buffer, 4 after a draw (told only), 8 an update, 0x10 no source noted,
+                                           0x20 source handle not known, 0x40 not the first subresource, 0x80 its
+                                           rectangle) */
+    W64RJ_A1COPY Copy[W64RJ_A1_COPIES];
     W64RJ_A1DRAW Draw[W64RJ_A1_DRAWS];
 } W64RJ_A1INFO;                         /* 0x40 + 0x300 */
 

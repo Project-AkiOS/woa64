@@ -68,7 +68,10 @@ typedef struct W64C_DRAW {
     UCHAR   Kind;                       /* W64UMD_E_DRAW* */
     UCHAR   Topology;                   /* D3D10_DDI_PRIMITIVE_TOPOLOGY */
     USHORT  Pad;
-    ULONG   A, B, C, D;                 /* as W64UMD_EVENT: count, start, base vertex, instances */
+    ULONG   A, B, C, D;                 /* as W64UMD_EVENT: count, start, base vertex, instances; a copy (Kind
+                                           W64UMD_E_COPY, _COPY_REGION): A 1, B the source's kernel handle (0: not
+                                           known), C where it goes (x | y << 16), D bit 0 not the first subresource
+                                           or a depth, bit 1 Sc[0] is the source rectangle (else all of it) */
     USHORT  Vs, Ps;                     /* shader index + 1 (W64U_CAPTURE.Shader), 0: none */
     USHORT  Layout, Blend, Depth, Raster;   /* census class + 1, 0: none (the default state) */
     float   BlendFactor[4];

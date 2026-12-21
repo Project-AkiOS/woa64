@@ -138,6 +138,7 @@ typedef struct _W64_SURFACE_DESC {
                                            system memory, 0 nowhere (yet) */
 } W64_SURFACE_DESC;
 NTSTATUS W64SurfaceDescribe(PEPROCESS Process, ULONG Km, W64_SURFACE_DESC *Out);
+PVOID    W64SurfaceKey(PEPROCESS Process, ULONG Km);
 NTSTATUS W64SurfaceCopy(PEPROCESS Process, ULONG Km, UCHAR *Dst, ULONG DstPitch, ULONG Width, ULONG Height);
 typedef VOID (*W64_CLEAN)(PVOID Ctx, PVOID Va, SIZE_T Bytes);
 NTSTATUS W64SurfacePages(PEPROCESS Process, ULONG Km, ULONG Width, ULONG Height, PFN_NUMBER *Pfn, ULONG Most,

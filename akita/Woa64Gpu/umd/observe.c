@@ -216,6 +216,7 @@ void w64u_observe_init(const W64U_OBS_PLATFORM *Platform)
 
 /* an exception left an observer (umd.c caught it): no more observing, and the lock it held is released */
 static volatile int     gObsHeld;
+static ULONG            gRotates;       /* RotateResourceIdentities seen */
 
 void w64u_observe_fault(ULONG Code)
 {
@@ -1754,7 +1755,7 @@ static void CaptureClear(const void *hRtv, const float *Colour)
 
 /* a copy, update or discard into resource or view h: kept when the resource is one the GPU writes (no shadow follows
    it, so nothing else tells the replay its content changed), with its format and size; Rects: a discard's (0: all) */
-static void CaptureWrite(UCHAR Kind, const void *h, ULONG Rects)
+static W64C_DRAW *CaptureWrite(UCHAR Kind, const void *h, ULONG Rects)
 {
     OBJ *o = Find(h);
     W64C_DRAW *w;
@@ -1764,7 +1765,7 @@ static void CaptureWrite(UCHAR Kind, const void *h, ULONG Rects)
     }
     if (o == NULL || o->Kind != K_RES || o->Dim == 0xFF || !(o->Info & BIND_GPU_WRITES) ||
         (w = CaptureNext()) == NULL) {
-        return;
+        return NULL;
     }
     w->Kind = Kind;
     w->RtId = o->Id;
@@ -1773,6 +1774,28 @@ static void CaptureWrite(UCHAR Kind, const void *h, ULONG Rects)
     w->RtH = o->Hgt;
     w->A = Rects;
     w->Vb[0].Snap = w->Ib = W64C_NONE;
+    return w;
+}
+
+/* a captured copy's source (see W64C_DRAW.A) */
+static void CaptureCopyFrom(W64C_DRAW *w, const void *hSrc, ULONG Other, ULONG Dx, ULONG Dy, const W64D_BOX *Box)
+{
+    OBJ *s = Find(hSrc);
+
+    if (w == NULL) {
+        return;
+    }
+    w->A = 1;
+    w->B = s != NULL && s->Kind == K_RES && s->Km != W64U_KM_NONE ? s->Km : 0;
+    w->C = (Dx & 0xFFFF) | (Dy & 0xFFFF) << 16;
+    w->D = (Other != 0 || Dx > 0xFFFF || Dy > 0xFFFF) ? 1 : 0;
+    if (Box != NULL) {
+        w->D |= 2;
+        w->Sc[0].left = (int32_t)Box->left;
+        w->Sc[0].top = (int32_t)Box->top;
+        w->Sc[0].right = (int32_t)Box->right;
+        w->Sc[0].bottom = (int32_t)Box->bottom;
+    }
 }
 
 static void CaptureFree(void)
@@ -1866,7 +1889,20 @@ static void CaptureEnd(void *hDev)
         }
     }
     if (gO.Mark != NULL) {
-        gO.Mark(hDev, c->Frame, Km, Surfaces);  /* the miniport keeps the presented image of this frame */
+        /* the target, as the job's builder takes it: the last draw's (the frame presents it) */
+        ULONG Target = 0;
+
+        for (i = c->Draws; i-- > 0;) {
+            if (c->Draw[i].Kind <= W64UMD_E_DRAW_INSTANCED && c->Draw[i].Rtvs != 0) {
+                OBJ *o = ObjById(c->Draw[i].RtId);
+
+                if (o != NULL && o->Kind == K_RES && o->Km != W64U_KM_NONE) {
+                    Target = o->Km;
+                }
+                break;
+            }
+        }
+        gO.Mark(hDev, c->Frame, Km, Surfaces, Target);  /* the miniport keeps the presented image of this frame */
     }
     gO.Wake();
 }
@@ -2297,7 +2333,7 @@ static void ObserveDevice(ULONG s, const ULONG64 *Args)
     case W64D_COPY:
         Event(hDev, W64UMD_E_COPY, IdOf(A(1), NULL), IdOf(A(2), NULL), 0, 0);
         if (gRp == W64U_RP_CAPTURING && gCaptDev == hDev) {
-            CaptureWrite(W64UMD_E_COPY, A(1), 0);
+            CaptureCopyFrom(CaptureWrite(W64UMD_E_COPY, A(1), 0), A(2), 0, 0, 0, NULL);
         }
         if (gShadowOn) {
             ShadowCopy(Args, 0);
@@ -2306,7 +2342,8 @@ static void ObserveDevice(ULONG s, const ULONG64 *Args)
     case W64D_COPY_REGION:
         Event(hDev, W64UMD_E_COPY_REGION, IdOf(A(1), NULL), IdOf(A(6), NULL), U(2), U(7));
         if (gRp == W64U_RP_CAPTURING && gCaptDev == hDev) {
-            CaptureWrite(W64UMD_E_COPY_REGION, A(1), 0);
+            CaptureCopyFrom(CaptureWrite(W64UMD_E_COPY_REGION, A(1), 0), A(6), U(2) | U(5) | U(7), U(3), U(4),
+                            (const W64D_BOX *)(uintptr_t)Args[W64U_STACK_ARGS]);
         }
         if (gShadowOn) {
             ShadowCopy(Args, 1);
@@ -2363,6 +2400,46 @@ void w64u_observe(ULONG Slot, const ULONG64 *Args)
         /* DXGI_DDI_ARG_PRESENT / PRESENT1: hDevice first */
         if (A(0) != NULL) {
             Present(*(void *const *)A(0));
+        }
+    } else if (Slot == W64U_OBS_DXGI + W64D_DXGI_ROTATE) {
+        /* DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES { hDevice, pResources, Resources }: after a flip the swap chain's
+           buffers trade their allocations (resource i gets that of i + 1, the last the first's); the kernel handles
+           the observer keeps go with them */
+        const struct { void *hDevice; void *const *pResources; ULONG Resources; } *r = A(0);
+
+        if (r != NULL && r->pResources != NULL && r->Resources >= 2 && r->Resources <= 16) {
+            OBJ *q[16];
+            ULONG i, Km0 = 0, Pitch0 = 0;
+            UCHAR St0 = 0;
+
+            for (i = 0; i < r->Resources; i++) {
+                (void)IdOf(r->pResources[i], &q[i]);
+                if (q[i] != NULL && q[i]->Kind != K_RES) {
+                    q[i] = NULL;
+                }
+            }
+            if (q[0] != NULL) {
+                Km0 = q[0]->Km;
+                St0 = q[0]->KmState;
+                Pitch0 = q[0]->Pitch;
+            }
+            for (i = 0; i < r->Resources; i++) {
+                OBJ *From = i + 1 < r->Resources ? q[i + 1] : NULL;
+
+                if (q[i] == NULL) {
+                    continue;
+                }
+                if (i + 1 == r->Resources) {
+                    q[i]->Km = q[0] != NULL ? Km0 : W64U_KM_NONE;
+                    q[i]->KmState = q[0] != NULL ? St0 : 2;
+                    q[i]->Pitch = Pitch0;
+                } else {
+                    q[i]->Km = From != NULL ? From->Km : W64U_KM_NONE;
+                    q[i]->KmState = From != NULL ? From->KmState : 2;
+                    q[i]->Pitch = From != NULL ? From->Pitch : 0;
+                }
+            }
+            gRotates++;
         }
     }
     gObsHeld = 0;

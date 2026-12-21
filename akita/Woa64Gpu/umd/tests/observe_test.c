@@ -330,7 +330,7 @@ static ULONG Build(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
 
 static ULONG gMarkSurfaces;
 
-static void Mark(void *hDevice, ULONG Frame, const ULONG *Km, ULONG Surfaces)
+static void Mark(void *hDevice, ULONG Frame, const ULONG *Km, ULONG Surfaces, ULONG Target)
 {
     (void)hDevice;
     (void)Km;
@@ -374,7 +374,7 @@ static LONG SendJob(void *hDevice, const void *Job, ULONG Bytes, ULONG Why, ULON
     return gJobs >= gStopAfter ? W64UMD_JOB_STOPPED : (gJobs == 2 ? W64UMD_JOB_BUSY : W64UMD_JOB_ACCEPTED);
 }
 
-static void LoopMark(void *hDevice, ULONG Frame, const ULONG *Km, ULONG Surfaces)
+static void LoopMark(void *hDevice, ULONG Frame, const ULONG *Km, ULONG Surfaces, ULONG Target)
 {
     (void)hDevice;
     gMarkFrame = Frame;

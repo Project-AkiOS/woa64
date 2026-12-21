@@ -130,7 +130,9 @@ typedef struct W64UMD_MARK {
     ULONG   Frame;                      /* 0x0C the captured frame's number (W64RJ_HEADER.Frame) */
     ULONG64 TickMs;                     /* 0x10 */
     ULONG   Surfaces;                   /* 0x18 step A2: surfaces the frame read that the miniport reads ... */
-    ULONG   Reserved;                   /* 0x1C */
+    ULONG   Target;                     /* 0x1C the frame's target: its allocation's kernel handle when the UMD knows it
+                                           (0: not known), so the miniport need not wait for the frame's flip to
+                                           know which flip buffer the frame is drawn over */
     ULONG   Km[W64UMD_MARK_SURFACES];   /* 0x20 ... their allocations' kernel handles: the miniport copies them now,
                                            for the job's W64RJ_R_SURFACE records */
     /* the A2 follow-up (r160: such a surface is in no segment, only in its backing store, which the rasterizer

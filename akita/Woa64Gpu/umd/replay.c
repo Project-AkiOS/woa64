@@ -2329,7 +2329,7 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
     W64RJ_HEADER H;
     CS c;
     DRAWOUT *Do = NULL;
-    ULONG Whole;
+    ULONG Whole, TargetDrawn = 0;
     ULONG Bytes = 0, i, k, Fbd[2], Tiler[2], Heap, Samples, Zsd, Tls, Stream_, Clear[2], Last = W64C_NONE, Pa;
     ULONG Fmt = 0, Drawn = 0, Main = 0, Seen = 0, *Wd, NPass = 2, Order[A1_OFFS], Inits = 0;
     int Srgb = 0, Cleared = 0;
@@ -2642,13 +2642,53 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
     for (i = 0; i < a->Info.Draws && i < Cap->Draws && !(Whole & W64RJ_NW_DRAW); i++) {
         const W64C_DRAW *d = &Cap->Draw[i];
 
+        if (d->RtId == a->Rt && d->Kind >= W64UMD_E_MAP_DISCARD) {
+            Whole |= W64RJ_NW_DISCARD;
+        } else if (d->RtId == a->Rt && d->Kind >= W64UMD_E_COPY) {
+            /* a copy before the target's first draw, from an allocation the miniport may know (another flip buffer):
+               the miniport does it on the base buffer; anything else is not in the job */
+            W64RJ_A1COPY *q = a->Info.Copies < W64RJ_A1_COPIES ? &a->Info.Copy[a->Info.Copies] : NULL;
+            LONG X0 = 0, Y0 = 0, X1 = (LONG)a->W, Y1 = (LONG)a->H;
+
+            if (d->D & 2) {
+                X0 = d->Sc[0].left;
+                Y0 = d->Sc[0].top;
+                X1 = d->Sc[0].right;
+                Y1 = d->Sc[0].bottom;
+            }
+            /* (after a draw into the target too: the compositor copies what it did not draw anew in this frame, so
+               the copy done first, on the base, gives the same picture; the comparison is the judge of that) */
+            ULONG No = (q == NULL ? 1u : 0) | (!Cap->StepB ? 2u : 0) |
+                       (d->Kind == W64UMD_E_UPDATE ? 8u : 0) | (d->A != 1 ? 0x10u : 0) | (d->B == 0 ? 0x20u : 0) |
+                       ((d->D & 1) ? 0x40u : 0) |
+                       (X0 < 0 || Y0 < 0 || X1 <= X0 || Y1 <= Y0 || X1 > 0xFFFF || Y1 > 0xFFFF ||
+                        (d->C & 0xFFFF) + (ULONG)(X1 - X0) > a->W || (d->C >> 16) + (ULONG)(Y1 - Y0) > a->H ? 0x80u : 0);
+
+            a->Info.Pad |= TargetDrawn ? 4u : 0;
+            if (No != 0) {
+                a->Info.Pad |= No;              /* (why, for the miniport's summary) */
+                Whole |= W64RJ_NW_WRITE;
+            } else {
+                q->Km = d->B;
+                q->X0 = (USHORT)X0;
+                q->Y0 = (USHORT)Y0;
+                q->X1 = (USHORT)X1;
+                q->Y1 = (USHORT)Y1;
+                q->Dx = (USHORT)(d->C & 0xFFFF);
+                q->Dy = (USHORT)(d->C >> 16);
+                a->Info.Copies++;
+            }
+        }
+        if (d->RtId == a->Rt && d->Kind <= W64UMD_E_CLEAR_RTV) {
+            TargetDrawn = 1;
+        }
         if (d->RtId == a->Rt && d->Kind <= W64UMD_E_CLEAR_RTV &&
             !(a->Info.Draw[i].Flags & (W64RJ_D_DRAWN | W64RJ_D_CLEAR))) {
             Whole |= W64RJ_NW_DRAW | (ULONG)(a->Info.Draw[i].Flags >> 8) << 8;     /* (with its reason) */
         }
     }
     a->Info.Reserved = Whole;
-    Whole = Whole == 0;
+    Whole = (Whole & ~W64RJ_NW_DISCARD) == 0;
     a->Info.Magic = W64RJ_A1_MAGIC;
     a->Info.Size = sizeof(a->Info);
     a->Info.Target2Buffer = NPass == 2 ? a->T2 : a->T1;

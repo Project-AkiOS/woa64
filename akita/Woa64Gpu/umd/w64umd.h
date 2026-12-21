@@ -141,7 +141,7 @@ typedef struct W64U_OBS_PLATFORM {
     /* step A1, optional: the captured frame is complete; called under the lock from its present, before the present
        goes on to the rasterizer (the miniport keeps the image the next flip shows, and copies the surfaces of other
        processes the frame read: Km[0..Surfaces), step A2) */
-    void    (*Mark)(void *hDevice, ULONG Frame, const ULONG *Km, ULONG Surfaces);
+    void    (*Mark)(void *hDevice, ULONG Frame, const ULONG *Km, ULONG Surfaces, ULONG Target);
     /* step A2, optional: what the miniport knows of an allocation the process opened (OpenResource, under the
        lock); 0: described (Format: DXGI_FORMAT, 32-bit pixels only; Pitch: bytes a row) */
     int     (*Describe)(void *hDevice, ULONG Km, ULONG *Width, ULONG *Height, ULONG *Format, ULONG *Pitch);

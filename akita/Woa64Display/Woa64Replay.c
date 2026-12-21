@@ -202,6 +202,8 @@ static volatile LONG    gRefState;
 static KEVENT           gRefDone;       /* set at REF_DONE or REF_FAILED */
 static PVOID            gRefAlloc;      /* the present's allocation (NULL: not known) */
 static ULONG            gRefFrame, gRefTie, gRefMs;
+static volatile LONG    gRefEarly;      /* gRefAlloc came with the mark (the direct path): 2 when the flip was another */
+static ULONG            gEarlySent, gEarlyKnown, gEarlyWrong;
 static ULONG64          gRefMarkUs;
 static UCHAR           *gRef;           /* Width * 4 bytes a row, PagedPool */
 static ULONG            gRefWidth, gRefHeight;
@@ -910,6 +912,8 @@ static VOID W64SurfThread(PVOID Context)
 }
 
 /* escape W64UMD_ESC_MARK (PASSIVE_LEVEL, the sender's thread): the captured frame's present is about to go on */
+static VOID BaseHold(PVOID Alloc);
+
 NTSTATUS W64ReplayMark(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULONG64 Name)
 {
     W64UMD_MARK M;
@@ -957,6 +961,7 @@ NTSTATUS W64ReplayMark(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULONG6
     gRefFrame = M.Frame;
     gRefMarkUs = Us();
     gRefAlloc = NULL;
+    InterlockedExchange(&gRefEarly, 0);
     gRefTie = 0;
     gRefMs = 0;
     gRefWidth = gRefHeight = 0;
@@ -1019,6 +1024,19 @@ NTSTATUS W64ReplayMark(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULONG6
             KeSetEvent(&gSurfDone, 0, FALSE);
         }
     }
+    if (DIRECT_ON() && M.Target != 0) {
+        /* the direct path: the frame's flip buffer from the UMD, its copy held now (the job does not wait for the
+           flip; a flip of another buffer after all leaves the frame to the rasterizer) */
+        PVOID Early = W64SurfaceKey(PsGetCurrentProcess(), M.Target);
+
+        gEarlySent++;
+        if (Early != NULL) {
+            gEarlyKnown++;
+            gRefAlloc = Early;
+            BaseHold(Early);
+            InterlockedExchange(&gRefEarly, 1);
+        }
+    }
     InterlockedExchange(&gRefState, REF_MARKED);
     ExReleaseFastMutex(&gCycleLock);
     if (!Loop) {
@@ -1033,7 +1051,15 @@ static VOID SbFlip(PVOID Alloc, BOOLEAN Marked);
 
 VOID W64ReplayFlip(PVOID Alloc)
 {
-    SbFlip(Alloc, gRefState == REF_MARKED);             /* (step B: before this flip's scanout can copy over it) */
+    if (gRefState == REF_MARKED && gRefEarly != 0) {
+        SbFlip(Alloc, FALSE);                           /* (held at the mark) */
+        if (Alloc != gRefAlloc) {
+            gEarlyWrong++;
+            InterlockedExchange(&gRefEarly, 2);
+        }
+    } else {
+        SbFlip(Alloc, gRefState == REF_MARKED);         /* (step B: before this flip's scanout can copy over it) */
+    }
     if (gRefState == REF_MARKED) {
         SurfCrcTake(RPL_CRC_PRESENT, FALSE, FALSE);     /* (not if a job or a release holds the pins) */
         gRefAlloc = Alloc;
@@ -1119,6 +1145,9 @@ typedef struct _RPL_BASE {
     ULONG64         Us;                 /* the last copy (the least recent slot is reused) */
     volatile LONG   State, NextState;   /* BASE_*; Next: BASE_IDLE or BASE_COPYING / BASE_JOB */
     volatile LONG   Want;               /* the marked frame's flip asked for it */
+    LONG            NextFlips;          /* Flips when Next's copy began */
+    volatile LONG   Flips, Copied;      /* its flips; Flips when its last copy began (equal: the copy is its last
+                                           flip's picture) */
 } RPL_BASE;
 
 /* why a step B job had no base (RPL_OUT.SbWhy) */
@@ -1177,7 +1206,7 @@ BOOLEAN W64DirectBegin(ULONG Width, ULONG Height, const UCHAR **Va, ULONG *Strid
     }
     w64rj_range_add(&gDir.WaitUs, (ULONG)(Us() - T0));
     /* (a job still running keeps the lock: never waited for here) */
-    if (gDir.State != DIR_READY || gDir.Frame != gRefFrame ||
+    if (gDir.State != DIR_READY || gDir.Frame != gRefFrame || gRefEarly == 2 ||
         KeWaitForSingleObject(&gDir.Lock, Executive, KernelMode, FALSE, &Zero) != STATUS_SUCCESS) {
         if (gDir.State == DIR_FLYING) {
             gDir.TimedOut++;
@@ -1249,6 +1278,7 @@ VOID W64ReplayBase(PVOID Alloc, const UCHAR *Va, ULONG Width, ULONG Height, ULON
     UCHAR **Into;
     ULONG *Stamp;
     volatile LONG *State;
+    LONG Flips;
 
     if (!STEPB_ON() || Alloc == NULL || Va == NULL || Bpp != 4 || Width == 0 || Height == 0 || Width > 8192 ||
         Height > 8192 || Pitch < Width * 4) {
@@ -1275,6 +1305,8 @@ VOID W64ReplayBase(PVOID Alloc, const UCHAR *Va, ULONG Width, ULONG Height, ULON
         b->Alloc = Alloc;
         b->Stamp = 0;
         b->NextStamp = 0;
+        InterlockedExchange(&b->Flips, 1);      /* (the flip this is the picture of) */
+        InterlockedExchange(&b->Copied, 0);
         Into = &b->Data;
         Stamp = &b->Stamp;
         State = &b->State;
@@ -1290,6 +1322,7 @@ VOID W64ReplayBase(PVOID Alloc, const UCHAR *Va, ULONG Width, ULONG Height, ULON
         gSb.CopyBusy++;
         return;
     }
+    Flips = b->Flips;
     if (b->Width != Width || b->Height != Height) {
         if (b->Data != NULL && State == &b->State) {        /* (sizes change only while the slot is ours) */
             ExFreePoolWithTag(b->Data, W64_RPL_TAG);
@@ -1321,8 +1354,10 @@ VOID W64ReplayBase(PVOID Alloc, const UCHAR *Va, ULONG Width, ULONG Height, ULON
             }
             *Stamp = (ULONG)InterlockedIncrement(&gBaseSeq);
             if (State == &b->State) {
+                InterlockedExchange(&b->Copied, Flips);
                 gSb.Copies++;
-            } else {
+            } else if (State == &b->NextState) {
+                b->NextFlips = Flips;
                 gSb.NextCopies++;
             }
         }
@@ -1358,8 +1393,16 @@ static VOID BaseHold(PVOID Alloc)
 
 static VOID SbFlip(PVOID Alloc, BOOLEAN Marked)
 {
+    ULONG i;
+
     if (STEPB_ON()) {
         InterlockedIncrement((volatile LONG *)&gSb.Flips);
+        for (i = 0; i < RPL_BASES && Alloc != NULL; i++) {
+            if (gBase[i].Alloc == Alloc) {
+                InterlockedIncrement(&gBase[i].Flips);      /* (its copy is an earlier picture until the scanout's) */
+                break;
+            }
+        }
         if (Marked) {
             BaseHold(Alloc);
         }
@@ -1380,6 +1423,7 @@ static VOID BaseRelease(RPL_BASE *b)
             s = b->Stamp;
             b->Stamp = b->NextStamp;
             b->NextStamp = s;
+            InterlockedExchange(&b->Copied, b->NextFlips);
         }
         InterlockedExchange(&b->NextState, BASE_IDLE);
     } else {
@@ -1418,10 +1462,12 @@ static ULONG BaseBind(ULONG Frame, UCHAR *Dst, ULONG Width, ULONG Height, ULONG 
 
     Ms1.QuadPart = -10000ll;
     /* its frame's flip (the job is usually built after it) */
-    while (gCycleInit == 2 && gRefFrame == Frame && gRefState == REF_MARKED && Us() - T0 < BASE_WAIT_US) {
+    while (gCycleInit == 2 && gRefFrame == Frame && gRefState == REF_MARKED && gRefEarly == 0 &&
+           Us() - T0 < BASE_WAIT_US) {
         (VOID)KeDelayExecutionThread(KernelMode, FALSE, &Ms1);
     }
-    if (gCycleInit != 2 || gRefFrame != Frame || gRefState == REF_NONE || gRefState == REF_MARKED) {
+    if (gCycleInit != 2 || gRefFrame != Frame || gRefState == REF_NONE ||
+        (gRefState == REF_MARKED && gRefEarly == 0)) {
         O->SbWaitUs = (ULONG)(Us() - T0);
         return RPL_SB_NO_FLIP;
     }
@@ -1452,6 +1498,71 @@ static ULONG BaseBind(ULONG Frame, UCHAR *Dst, ULONG Width, ULONG Height, ULONG 
     BaseRelease(b);
     O->SbCopyUs = (ULONG)(Us() - T1);
     return Why;
+}
+
+/* the job's copies into the target before its first draw (W64RJ_A1COPY), done on its base buffer from the copy of
+   the source's flip buffer, which must be that buffer's last flip's picture (waited for a little: the scanout of the
+   frame before may still be copying it). FALSE: not done, the job is not run */
+#define BASE_COPY_WAIT_US   30000u
+static ULONG gCopyDone, gCopyNoSlot, gCopyStale, gCopyBad;
+static W64RJ_RANGE gCopyUs;
+
+static BOOLEAN BaseCopies(const W64RJ_A1INFO *A1, UCHAR *Dst, ULONG Width, ULONG Height, ULONG Stride)
+{
+    LARGE_INTEGER Ms1;
+    ULONG64 T0 = Us();
+    ULONG k, i, y;
+
+    Ms1.QuadPart = -10000ll;
+    for (k = 0; k < A1->Copies && k < W64RJ_A1_COPIES; k++) {
+        const W64RJ_A1COPY *c = &A1->Copy[k];
+        PVOID Key = W64SurfaceKey(gSurfProcess, c->Km);
+        RPL_BASE *b = NULL;
+        BOOLEAN Got = FALSE;
+
+        if (c->X1 <= c->X0 || c->Y1 <= c->Y0 || c->X1 > Width || c->Y1 > Height ||
+            (ULONG)c->Dx + (c->X1 - c->X0) > Width || (ULONG)c->Dy + (c->Y1 - c->Y0) > Height) {
+            gCopyBad++;
+            return FALSE;
+        }
+        for (i = 0; i < RPL_BASES && Key != NULL; i++) {
+            if (gBase[i].Alloc == Key) {
+                b = &gBase[i];
+                break;
+            }
+        }
+        if (b == NULL) {
+            gCopyNoSlot++;                      /* (not a flip buffer, or one not on the panel yet) */
+            return FALSE;
+        }
+        do {
+            if (b->Copied == b->Flips && InterlockedCompareExchange(&b->State, BASE_JOB, BASE_IDLE) == BASE_IDLE) {
+                Got = TRUE;
+                break;
+            }
+            (VOID)KeDelayExecutionThread(KernelMode, FALSE, &Ms1);
+        } while (Us() - T0 < BASE_COPY_WAIT_US);
+        if (!Got) {
+            gCopyStale++;
+            return FALSE;
+        }
+        if (b->Copied != b->Flips || b->Alloc != Key || b->Stamp == 0 || b->Data == NULL || b->Width != Width ||
+            b->Height != Height) {
+            BaseRelease(b);
+            gCopyStale++;
+            return FALSE;
+        }
+        for (y = 0; y < (ULONG)(c->Y1 - c->Y0); y++) {
+            RtlCopyMemory(Dst + (SIZE_T)(c->Dy + y) * Stride + (SIZE_T)c->Dx * 4,
+                          b->Data + ((SIZE_T)(c->Y0 + y) * Width + c->X0) * 4, (SIZE_T)(c->X1 - c->X0) * 4);
+        }
+        BaseRelease(b);
+        gCopyDone++;
+    }
+    if (A1->Copies != 0) {
+        w64rj_range_add(&gCopyUs, (ULONG)(Us() - T0));
+    }
+    return TRUE;
 }
 
 /* the driver goes (no scanout, no job any more) */
@@ -2123,7 +2234,8 @@ static VOID RplShow(const W64RJ_HEADER *H, const UCHAR *Target, const W64RJ_RESU
                ((ULONG64)S.WriteUs << 32) | S.ReadUs);
 }
 
-static ULONG gNotWhole[5], gNotWholeWhy[16];    /* by W64RJ_NW_* bit; NW_DRAW by the draw's reason */
+static ULONG gNotWhole[7], gNotWholeWhy[16];
+static ULONG gCopyWhyNot[8];                    /* W64RJ_A1INFO.Pad's bits, jobs */    /* by W64RJ_NW_* bit; NW_DRAW by the draw's reason */
 static ULONG gWholeJobs[2];             /* the loop's jobs: [1] with W64RJ_F_WHOLE (the whole frame is the job's) */
 
 static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
@@ -2205,8 +2317,11 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
     Res.Stage = W64RJ_S_CHECKED;
     if (Loop && A1 != NULL) {
         gWholeJobs[(H->Flags & W64RJ_F_WHOLE) != 0]++;
-        for (i = 0; i < 5; i++) {
+        for (i = 0; i < 7; i++) {
             gNotWhole[i] += (A1->Reserved >> i) & 1;
+        }
+        for (i = 0; i < 8; i++) {
+            gCopyWhyNot[i] += (A1->Pad >> i) & 1;
         }
         if (A1->Reserved & W64RJ_NW_DRAW) {
             gNotWholeWhy[(A1->Reserved >> 8) & 15]++;
@@ -2334,6 +2449,10 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
        picture could not be right) */
     if (Bb != ~0u) {
         O->SbWhy = BaseBind(H->Frame, Cpu[Bb], H->TargetWidth, H->TargetHeight, W64RJ_BASE_STRIDE(H->TargetWidth), O);
+        if (O->SbWhy == RPL_SB_BOUND && A1 != NULL && A1->Copies != 0 &&
+            !BaseCopies(A1, Cpu[Bb], H->TargetWidth, H->TargetHeight, W64RJ_BASE_STRIDE(H->TargetWidth))) {
+            O->SbWhy = RPL_SB_WRONG;
+        }
         if (O->SbWhy != RPL_SB_BOUND) {
             Res.Stage = -W64RJ_S_BUFFERS;
             Res.Status = STATUS_NOT_FOUND;
@@ -2721,11 +2840,17 @@ static VOID LoopSummary(VOID)
         const W64RJ_RANGE *R;
 
         Say(&T, "surface mappings kept across jobs: used again %u, made %u\r\n", gKeepMapHits, gKeepMapMisses);
+        Say(&T, "copies into the target done on the base: %u; not done: source not a known flip buffer %u, its copy "
+            "not its last flip's in time %u, bad rectangle %u; us a job avg %u max %u\r\n", gCopyDone, gCopyNoSlot,
+            gCopyStale, gCopyBad, w64rj_range_avg(&gCopyUs), gCopyUs.Max);
+        Say(&T, "  copies not in the job (jobs): no room %u, no base %u, after a draw (in it all the same) %u, an update %u, no source noted "
+            "%u, source handle not known %u, subresource %u, rectangle %u\r\n", gCopyWhyNot[0], gCopyWhyNot[1],
+            gCopyWhyNot[2], gCopyWhyNot[3], gCopyWhyNot[4], gCopyWhyNot[5], gCopyWhyNot[6], gCopyWhyNot[7]);
         Say(&T, "whole frames (every draw into the target in the job, nothing standing in): %u of %u jobs\r\n",
             gWholeJobs[1], gWholeJobs[0] + gWholeJobs[1]);
         Say(&T, "  not whole: draws left out %u, a texture stood in %u, a buffer unknown %u, events not listed %u, a "
-            "draw into the target not drawn %u (by reason", gNotWhole[0], gNotWhole[1], gNotWhole[2], gNotWhole[3],
-            gNotWhole[4]);
+            "copy into the target %u (a discard of it, not counted: %u), a draw into the target not drawn %u (by reason",
+            gNotWhole[0], gNotWhole[1], gNotWhole[2], gNotWhole[3], gNotWhole[5], gNotWhole[6], gNotWhole[4]);
         for (i = 0; i < 16; i++) {
             if (gNotWholeWhy[i] != 0) {
                 Say(&T, " %u: %u", i, gNotWholeWhy[i]);
@@ -2738,6 +2863,8 @@ static VOID LoopSummary(VOID)
                 gDir.Armed, gDir.Shown, gDir.NotWhole, gDir.Failed, DIR_WAIT_MS, gDir.TimedOut, gDir.Other,
                 gDir.WaitUs.N ? gDir.WaitUs.Min : 0, w64rj_range_avg(&gDir.WaitUs), gDir.WaitUs.Max,
                 gDir.ReadyMs.N ? gDir.ReadyMs.Min : 0, w64rj_range_avg(&gDir.ReadyMs), gDir.ReadyMs.Max);
+            Say(&T, "  target sent with the mark %u, known %u, the flip was of another buffer %u\r\n", gEarlySent,
+                gEarlyKnown, gEarlyWrong);
             Say(&T, "  shown frames checked against the rasterizer's (every 4th, every 8th row): %u, more than 1/1000 "
                 "off %u; pixels looked at %I64u, different %I64u; worst %u (frame %u); check us avg %u\r\n",
                 gDir.Checked, gDir.CheckedOff, gDir.CheckedPixels, gDir.CheckedDifferent, gDir.CheckedWorst,
