@@ -588,6 +588,10 @@ static VOID SurfCrcTake(ULONG Which, BOOLEAN Held, BOOLEAN Wait)
     ULONG i;
     ULONG64 T0;
 
+    if (DIRECT_ON()) {
+        return;                                 /* (the direct path compares nothing: 1.7 ms a point, five a frame) */
+    }
+
     if (gCycleInit != 2 || gPins == 0 || Which >= RPL_CRCS) {
         return;
     }
