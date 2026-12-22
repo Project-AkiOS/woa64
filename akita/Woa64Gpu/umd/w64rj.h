@@ -52,6 +52,21 @@
                                            frame is whole all the same */
 #define W64RJ_NW_DRAW           0x10u   /* a draw or clear into the target is not in the job (bits 8..15: its reason) */
 #define W64RJ_F_CLEARS          0x20u   /* step B: the frame clears its target before drawing (no base needed) */
+/* W64RJ_A1INFO.PatternWhy: why textures stood in (W64RJ_D_PATTERN; 0x200 also the F_PATTERN ones no draw flags) */
+#define W64RJ_PW_NOSNAP         0x001u  /* the slot's snapshot missing (none bound, or no such snapshot) */
+#define W64RJ_PW_UNKNOWN        0x002u  /* a texture of the process: no content held (not shadowed, written by
+                                           something not shadowed, or its snapshot dropped: SnapsDropped) */
+#define W64RJ_PW_OFF_INIT       0x004u  /* another target: no whole clear or discard before its first draw */
+#define W64RJ_PW_OFF_DEAD       0x008u  /* another target: no longer what the frame drew (a write not replayed, a draw
+                                           into it out of order or fallen out), or its view's format not read */
+#define W64RJ_PW_SURF_FORMAT    0x010u  /* a surface of another process: its view's format not read */
+#define W64RJ_PW_SURF           0x020u  /* a surface: bad handle or size, another size than its slot's, or no room */
+#define W64RJ_PW_SURFS          0x040u  /* a surface: no slot left (A1_SURFS) */
+#define W64RJ_PW_SHAPE          0x080u  /* content held, but not 2D, its view's format not read, or rows not packed */
+#define W64RJ_PW_OFF_ROOM       0x100u  /* another target sampled: no room for its buffers (later), or its format */
+#define W64RJ_PW_S_FULL         0x200u  /* the content placed found no room in S (A1_S_DATA_MOST) */
+#define W64RJ_PW_OFF_LOST       0x400u  /* another target sampled: a draw into it before this one fell out */
+#define W64RJ_PW_SELF           0x800u  /* the draw's own target (another target) sampled */
 
 /* Relocation targets beyond the buffers */
 #define W64RJ_TARGET_HEAP       0xFFFF0000u     /* the tiler heap's context */
@@ -252,9 +267,11 @@ typedef struct W64RJ_A1INFO {
                                            2 no base buffer, 4 after a draw (told only), 8 an update, 0x10 no source noted,
                                            0x20 source handle not known, 0x40 not the first subresource, 0x80 its
                                            rectangle) */
+    ULONG   PatternWhy;                 /* W64RJ_PW_* */
+    ULONG   SnapsDropped, ShadowsRefused;   /* the capture's */
     W64RJ_A1COPY Copy[W64RJ_A1_COPIES];
     W64RJ_A1DRAW Draw[W64RJ_A1_DRAWS];
-} W64RJ_A1INFO;                         /* 0x40 + 0x300 */
+} W64RJ_A1INFO;                         /* 0x54 + 0x200 + 0x300 */
 
 /* The texture stand-in (a texture whose content was not read): a checkerboard of 16-pixel squares over a gradient,
  * BGRA8 with alpha 0xFF (Seed varies the dark squares' blue; Seed bit 8 inverts red, green and blue). The host model

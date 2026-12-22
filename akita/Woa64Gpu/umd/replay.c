@@ -1151,6 +1151,22 @@ static int SurfOf(A1 *a, const W64C_SNAP *s)
     return (int)i;
 }
 
+/* SurfOf failed for want of a slot only: 1 */
+static int SurfFull(const A1 *a, const W64C_SNAP *s)
+{
+    ULONG i;
+
+    if (a->NSurf != A1_SURFS || s->Km == 0 || s->W == 0 || s->H == 0 || s->W > 4096 || s->H > 4096) {
+        return 0;
+    }
+    for (i = 0; i < a->NSurf; i++) {
+        if (a->Surf[i].Km == s->Km) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static OFF *OffOf(A1 *a, ULONG Id)
 {
     ULONG k;
@@ -1499,21 +1515,27 @@ static ULONG Plan(A1 *a, ULONG i, ULONG *Flags, const OFF *t)
                 a->ORead[i] |= (USHORT)(1u << k);
             } else {
                 *Flags |= W64RJ_D_PATTERN;
+                a->Info.PatternWhy |= o == t ? W64RJ_PW_SELF : o->Init == 0 ? W64RJ_PW_OFF_INIT : W64RJ_PW_OFF_DEAD;
             }
             continue;
         }
         if (s != NULL && s->Status == W64C_S_SURFACE) {
             /* another process's surface: the miniport reads it (A2), else a pattern */
-            if (SurfTexFormat(s, v->Format, &Bytes) != 0 && Bytes == 4 && SurfOf(a, s) >= 0) {
+            if (SurfTexFormat(s, v->Format, &Bytes) == 0 || Bytes != 4) {
+                *Flags |= W64RJ_D_PATTERN;
+                a->Info.PatternWhy |= W64RJ_PW_SURF_FORMAT;
+            } else if (SurfOf(a, s) >= 0) {
                 *Flags |= W64RJ_D_SURFACE;
             } else {
                 *Flags |= W64RJ_D_PATTERN;
+                a->Info.PatternWhy |= SurfFull(a, s) ? W64RJ_PW_SURFS : W64RJ_PW_SURF;
             }
             continue;
         }
         if (!Known(s) || s->Dim != 3 || w64u_a1_texture_format(v->Format, &Bytes) == 0 ||
             Bytes * s->W != s->Pitch || s->Pitch * s->H != s->Bytes) {
             *Flags |= W64RJ_D_PATTERN;
+            a->Info.PatternWhy |= s == NULL ? W64RJ_PW_NOSNAP : !Known(s) ? W64RJ_PW_UNKNOWN : W64RJ_PW_SHAPE;
             continue;
         }
         Want(a, v->Snap, 0, s->Bytes);
@@ -1876,6 +1898,10 @@ static void Emit(A1 *a, ULONG i, ULONG *Flags, DRAWOUT *o)
                 a->Patterns++;
                 if ((a->ORead[i] >> k) & 1) {
                     *Flags |= W64RJ_D_PATTERN;
+                    a->Info.PatternWhy |= Ot != NULL && Ot->Ok && i >= Ot->DeadAt ? W64RJ_PW_OFF_LOST :
+                                          W64RJ_PW_OFF_ROOM;
+                } else if (s != NULL && a->Need[v->Snap].Hi != 0 && a->Need[v->Snap].At == 0) {
+                    a->Info.PatternWhy |= W64RJ_PW_S_FULL;     /* (wanted, not placed: Place) */
                 }
             }
         }
@@ -2742,6 +2768,8 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
         a->Info.SnapsUnknown += Cap->Snap[i].Status == W64C_S_UNKNOWN;
     }
     a->Info.Shadows = Cap->Shadows;
+    a->Info.SnapsDropped = Cap->SnapsDropped;
+    a->Info.ShadowsRefused = Cap->ShadowsRefused;
     a->Info.Surfaces = a->NSurf;
     {
         W64RJ_RECORD *R = RjbRecord(&a->B, W64RJ_R_INFO, 0, 0, sizeof(a->Info), sizeof(a->Info));

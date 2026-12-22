@@ -1879,8 +1879,9 @@ static ULONG RplA1(const W64RJ_HEADER *H, const W64RJ_A1INFO *I, const UCHAR *T1
     Say(&T, "Woa64Replay %s: frame %u (marked %u), %u draws in the stream of %u listed (the frame had %u), target "
         "%ux%u format %u, job crc %08x flags %x\r\n", Loop ? "B0 (a replay of the loop)" : "A1", H->Frame, gRefFrame,
         I->Drawn, I->Draws, I->FrameDraws, H->TargetWidth, H->TargetHeight, I->Format, H->Crc32, H->Flags);
-    Say(&T, "capture: %u snapshots (%u bytes), %u unknown, %u shadows, %u surfaces of other processes\r\n", I->Snaps,
-        I->SnapBytes, I->SnapsUnknown, I->Shadows, I->Surfaces);
+    Say(&T, "capture: %u snapshots (%u bytes), %u unknown, %u dropped, %u shadows (%u refused), %u surfaces of other "
+        "processes\r\n", I->Snaps, I->SnapBytes, I->SnapsUnknown, I->SnapsDropped, I->Shadows, I->ShadowsRefused,
+        I->Surfaces);
     Say(&T, "job: stage %d status %08x job status %d, %u us on the GPU, fault %x at %llx, extract %x; pass 1: crc %08x "
         "sentinels %u; job pass %u\r\n", Res->Stage, (ULONG)Res->Status, Res->JobStatus, Res->Microseconds, Res->Fault,
         Res->FaultAddress, Res->Extract, Res->TargetCrc, Res->Sentinels, w64rj_passed(H, Res));
@@ -2340,6 +2341,8 @@ static VOID RplShow(const W64RJ_HEADER *H, const UCHAR *Target, const W64RJ_RESU
 
 static ULONG gNotWhole[7], gNotWholeWhy[16];
 static ULONG gCopyWhyNot[8];                    /* W64RJ_A1INFO.Pad's bits, jobs */    /* by W64RJ_NW_* bit; NW_DRAW by the draw's reason */
+static ULONG gPatternWhy[12];                   /* W64RJ_A1INFO.PatternWhy's bits (W64RJ_PW_*), jobs */
+static ULONG gSnapsDroppedMax, gSnapsDroppedSum, gShadowsRefusedMax;
 static ULONG gWholeJobs[2];             /* the loop's jobs: [1] with W64RJ_F_WHOLE (the whole frame is the job's) */
 
 static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
@@ -2432,6 +2435,12 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
         for (i = 0; i < 8; i++) {
             gCopyWhyNot[i] += (A1->Pad >> i) & 1;
         }
+        for (i = 0; i < 12; i++) {
+            gPatternWhy[i] += (A1->PatternWhy >> i) & 1;
+        }
+        gSnapsDroppedSum += A1->SnapsDropped;
+        gSnapsDroppedMax = A1->SnapsDropped > gSnapsDroppedMax ? A1->SnapsDropped : gSnapsDroppedMax;
+        gShadowsRefusedMax = A1->ShadowsRefused > gShadowsRefusedMax ? A1->ShadowsRefused : gShadowsRefusedMax;
         if (A1->Reserved & W64RJ_NW_DRAW) {
             gNotWholeWhy[(A1->Reserved >> 8) & 15]++;
         }
@@ -2750,7 +2759,13 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
         Target2 = Cpu[A1->Target2Buffer];
     }
     if (Cpu[H->TargetBuffer] != NULL) {
-        w64csf_cache_sync(&G->If, Cpu[H->TargetBuffer], TargetBytes);
+        if (InPlace && Direct && !O->Clears && gJobBox[3] > gJobBox[1] && gJobBox[3] <= H->TargetHeight) {
+            /* (in place the GPU wrote the box only: its rows) */
+            w64csf_cache_sync(&G->If, Cpu[H->TargetBuffer] + (SIZE_T)gJobBox[1] * H->TargetStride,
+                              (ULONG)(gJobBox[3] - gJobBox[1]) * H->TargetStride);
+        } else {
+            w64csf_cache_sync(&G->If, Cpu[H->TargetBuffer], TargetBytes);
+        }
         Target = Cpu[H->TargetBuffer];
         if (!Direct) {
             w64rj_stats(H, Target, &Res);
@@ -3080,6 +3095,13 @@ static VOID LoopSummary(VOID)
             }
         }
         Say(&T, ")\r\n");
+        Say(&T, "  a texture stood in, why (jobs): snap missing %u, own texture unknown %u, other target not "
+            "initialised %u, other target dead or its format %u, surface format %u, surface not read %u, no surface "
+            "slot %u, its shape or format %u, other target no room %u, S full %u, other target's draw fell out %u, "
+            "its own target %u; snapshots dropped max %u sum %u, shadows refused max %u\r\n", gPatternWhy[0],
+            gPatternWhy[1], gPatternWhy[2], gPatternWhy[3], gPatternWhy[4], gPatternWhy[5], gPatternWhy[6],
+            gPatternWhy[7], gPatternWhy[8], gPatternWhy[9], gPatternWhy[10], gPatternWhy[11], gSnapsDroppedMax,
+            gSnapsDroppedSum, gShadowsRefusedMax);
         if (DIRECT_ON()) {
             Say(&T, "direct: jobs %u; the Mali's picture on the panel %u, not the whole frame %u, failed %u, not ready "
                 "in %u ms %u, other %u; scanout wait us min/avg/max %u/%u/%u; escape to ready ms %u/%u/%u\r\n",
