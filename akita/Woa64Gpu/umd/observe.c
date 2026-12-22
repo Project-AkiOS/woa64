@@ -1830,6 +1830,7 @@ static void CaptureEnd(void *hDev)
     c->Direct = gDirect;
     c->StepB = (gO.Config & (W64UMD_CFG_STEPB | W64UMD_CFG_REPLAY_LOOP | W64UMD_CFG_REPLAY_KEEP)) ==
                (W64UMD_CFG_STEPB | W64UMD_CFG_REPLAY_LOOP | W64UMD_CFG_REPLAY_KEEP);
+    c->InPlace = c->StepB && (gO.Config & W64UMD_CFG_INPLACE) != 0;
     c->Shadows = gShadowCount;
     c->ShadowBytes = gShadowBytes;
     c->ShadowsRefused = gShadowRefused + gShadowLost;
@@ -1925,7 +1926,10 @@ static void LoopSend(void *hDev)
     }
     if (!Fatal && (Answer == W64UMD_JOB_ACCEPTED || Answer == W64UMD_JOB_BUSY)) {
         gRp = W64U_RP_OFF;
-        gRpNext = gFrames + gEvery;
+        /* (the direct path with every frame asked for: the next frame is armed by this very present. A flip
+           buffer's kept target is good only while each frame into that buffer has had its job; w11-180: armed by
+           the next present, every other frame was captured and no target was ever drawn over as it was) */
+        gRpNext = gFrames + gEvery - (gDirect && gEvery == 1 ? 1 : 0);
         return;
     }
     /* the miniport ended the loop (or never answered): no more captures */

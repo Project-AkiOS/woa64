@@ -2260,7 +2260,7 @@ static VOID ScanoutFull(W64_FULL *F)
         ULONG Stride = 0;
 
         if (Reference && F->Cur.Surf.Bpp == 4 &&
-            W64DirectBegin(F->Cur.Surf.Width, F->Cur.Surf.Height, &Mali, &Stride)) {
+            W64DirectBegin(F->Cur.Alloc, F->Cur.Surf.Width, F->Cur.Surf.Height, &Mali, &Stride)) {
             W64_SURF S = F->Cur.Surf;           /* the direct path: this frame as the Mali drew it */
 
             S.Pitch = Stride;

@@ -119,7 +119,7 @@ VOID     W64ReplayScanout(const UCHAR *Va, ULONG Width, ULONG Height, ULONG Pitc
 /* step B (W64UMD_CFG_STEPB): the scanout worker, each whole flip it put on the panel (Alloc its allocation, a key) */
 VOID     W64ReplayBase(PVOID Alloc, const UCHAR *Va, ULONG Width, ULONG Height, ULONG Pitch, ULONG Bpp);
 /* the direct path: the Mali's picture of the marked frame for its flip's scanout (see Woa64Replay.c) */
-BOOLEAN  W64DirectBegin(ULONG Width, ULONG Height, const UCHAR **Va, ULONG *Stride);
+BOOLEAN  W64DirectBegin(PVOID Alloc, ULONG Width, ULONG Height, const UCHAR **Va, ULONG *Stride);
 VOID     W64DirectCheck(const UCHAR *Ref, ULONG Pitch);
 VOID     W64DirectEnd(VOID);
 /* cut 1: that flip is now on the panel, which has had PanelSeq writes (the scanout worker, after copying it) */

@@ -287,6 +287,8 @@ typedef struct _RPL_GPU {
     BOOLEAN     HeapMade;
     W64CSF_BO   Bo[W64RJ_BUFFERS_MOST];         /* (Bytes 0: none) */
     BOOLEAN     Fresh[W64RJ_BUFFERS_MOST];      /* made, not yet cleaned whole (its zeroes may be in the caches) */
+    W64CSF_BO   Tgt[4];                         /* W64RJ_F_INPLACE: one target for each flip buffer (gBase's slot);
+                                                   it is in Bo[] while a job into that buffer runs */
 } RPL_GPU;
 
 static RPL_GPU          gKeep;
@@ -1165,6 +1167,37 @@ static const CHAR *const gSbWhyName[RPL_SB_WHYS] = {
 
 static RPL_BASE         gBase[RPL_BASES];
 static volatile LONG    gBaseHeld = -1;     /* the slot the marked frame's flip holds */
+static volatile LONG    gBaseHeldFlips;     /* that slot's flips when it was held */
+/* W64RJ_F_INPLACE: what RPL_GPU.Tgt[slot] holds: the Mali's picture of flip number Flips of allocation Alloc (-1:
+   nothing to keep). The next frame into that buffer draws over it when no other flip of the buffer came between;
+   otherwise the target is filled from the rasterizer's copy first */
+static struct {
+    PVOID           Alloc;
+    volatile LONG   Flips;
+} gTgt[4];
+static ULONG gTgtKept, gTgtSeeded;
+/* a kept target as the scanout reads it: when gTgt[slot].Flips is the flip buffer's flips, it is the picture of the
+   flip being put on the panel. Showing: the scanout reads it (a job into the same buffer waits a little) */
+static struct {
+    const UCHAR    *Cpu;
+    ULONG           Width, Height, Stride;
+    USHORT          Box[4];             /* what its last job drew in (0s: all of it) */
+    volatile LONG   Showing;
+} gTgtPic[4];
+static LONG  gShowSlot = -1;                /* the scanout worker's: the slot it shows */
+static ULONG gSlotShown;
+static struct {
+    const UCHAR *Target;
+    ULONG        Width, Height, Stride;
+} gShow;                                    /* what W64DirectBegin gave (W64DirectCheck looks at it) */
+static ULONG gTgtWhy[4];                    /* not kept: no buffer yet or a new one, another allocation, its flips
+                                               not the picture's, given up (-1) */
+static LONG  gTgtFlipsSeen[8];              /* (the first four mismatches: kept, held) */
+static USHORT gDirBox[4];                   /* the shown picture's box (0s: all of the target) */
+static USHORT gJobBox[4];                   /* the running job's */
+static ULONG gChkIn, gChkOut;               /* different pixels inside / outside the box, over the checked frames */
+static USHORT gChkBox[4], gChkWorstBox[8];  /* the different pixels' bounds (this frame; the worst's, then its box) */
+C_ASSERT(RPL_BASES <= 4);
 static volatile LONG    gBaseSeq;
 static ULONG64          gBaseFlipUs;        /* that flip's Present */
 
@@ -1192,10 +1225,11 @@ static ULONG SbBucket(ULONG Ms)
 
 /* the scanout worker (PASSIVE_LEVEL), about to put the marked frame's flip on the panel: TRUE with the Mali's picture
    of that frame (Width x Height, rows of *Stride bytes), to be let go with W64DirectEnd once it is on the panel */
-BOOLEAN W64DirectBegin(ULONG Width, ULONG Height, const UCHAR **Va, ULONG *Stride)
+BOOLEAN W64DirectBegin(PVOID Alloc, ULONG Width, ULONG Height, const UCHAR **Va, ULONG *Stride)
 {
     LARGE_INTEGER Wait, Zero = { 0 };
     ULONG64 T0 = Us();
+    ULONG s;
 
     if (!DIRECT_ON() || gCycleInit != 2 || gDir.State == DIR_NONE) {
         return FALSE;
@@ -1205,6 +1239,27 @@ BOOLEAN W64DirectBegin(ULONG Width, ULONG Height, const UCHAR **Va, ULONG *Strid
         (VOID)KeWaitForSingleObject(&gDir.Done, Executive, KernelMode, FALSE, &Wait);
     }
     w64rj_range_add(&gDir.WaitUs, (ULONG)(Us() - T0));
+    /* a kept target that holds this flip's picture */
+    for (s = 0; s < RPL_BASES && Alloc != NULL; s++) {
+        if (gBase[s].Alloc == Alloc && gTgt[s].Alloc == Alloc) {
+            InterlockedExchange(&gTgtPic[s].Showing, 1);
+            KeMemoryBarrier();
+            if (gTgt[s].Flips == gBase[s].Flips && gTgtPic[s].Cpu != NULL && gTgtPic[s].Width == Width &&
+                gTgtPic[s].Height == Height) {
+                gShow.Target = *Va = gTgtPic[s].Cpu;
+                gShow.Stride = *Stride = gTgtPic[s].Stride;
+                gShow.Width = Width;
+                gShow.Height = Height;
+                gShowSlot = (LONG)s;
+                RtlCopyMemory(gDirBox, gTgtPic[s].Box, sizeof(gDirBox));
+                gDir.Shown++;
+                gSlotShown++;
+                return TRUE;
+            }
+            InterlockedExchange(&gTgtPic[s].Showing, 0);
+            break;
+        }
+    }
     /* (a job still running keeps the lock: never waited for here) */
     if (gDir.State != DIR_READY || gDir.Frame != gRefFrame || gRefEarly == 2 ||
         KeWaitForSingleObject(&gDir.Lock, Executive, KernelMode, FALSE, &Zero) != STATUS_SUCCESS) {
@@ -1217,8 +1272,10 @@ BOOLEAN W64DirectBegin(ULONG Width, ULONG Height, const UCHAR **Va, ULONG *Strid
     }
     if (gDir.State == DIR_READY && gDir.Frame == gRefFrame && gDir.Target != NULL && gDir.Width == Width &&
         gDir.Height == Height) {
-        *Va = gDir.Target;
-        *Stride = gDir.Stride;
+        gShow.Target = *Va = gDir.Target;
+        gShow.Stride = *Stride = gDir.Stride;
+        gShow.Width = Width;
+        gShow.Height = Height;
         gDir.Shown++;
         return TRUE;                            /* (the lock held: the next job waits) */
     }
@@ -1235,28 +1292,48 @@ VOID W64DirectCheck(const UCHAR *Ref, ULONG Pitch)
     ULONG64 T0 = Us();
     ULONG x, y, Different = 0, Rows = 0;
 
-    if (Ref == NULL || gDir.Target == NULL || (gDir.Shown & 3) != 1) {
+    if (Ref == NULL || gShow.Target == NULL || (gDir.Shown & 3) != 1) {
         return;
     }
-    for (y = 3; y < gDir.Height; y += 8, Rows++) {
-        const UCHAR *a = gDir.Target + (SIZE_T)y * gDir.Stride, *r = Ref + (SIZE_T)y * Pitch;
+    gChkBox[0] = gChkBox[1] = 0xFFFF;
+    gChkBox[2] = gChkBox[3] = 0;
+    for (y = 3; y < gShow.Height; y += 8, Rows++) {
+        const UCHAR *a = gShow.Target + (SIZE_T)y * gShow.Stride, *r = Ref + (SIZE_T)y * Pitch;
 
-        if (RtlCompareMemory(a, r, (SIZE_T)gDir.Width * 4) == (SIZE_T)gDir.Width * 4) {
+        if (RtlCompareMemory(a, r, (SIZE_T)gShow.Width * 4) == (SIZE_T)gShow.Width * 4) {
             continue;
         }
-        for (x = 0; x < gDir.Width; x++, a += 4, r += 4) {
+        for (x = 0; x < gShow.Width; x++, a += 4, r += 4) {
             LONG d0 = (LONG)a[0] - r[0], d1 = (LONG)a[1] - r[1], d2 = (LONG)a[2] - r[2];
 
-            Different += d0 > 2 || d0 < -2 || d1 > 2 || d1 < -2 || d2 > 2 || d2 < -2;
+            if (d0 > 2 || d0 < -2 || d1 > 2 || d1 < -2 || d2 > 2 || d2 < -2) {
+                Different++;
+                if (gDirBox[2] != 0 && x >= gDirBox[0] && x < gDirBox[2] && y >= gDirBox[1] && y < gDirBox[3]) {
+                    gChkIn++;
+                } else {
+                    gChkOut++;
+                }
+                gChkBox[0] = (USHORT)(x < gChkBox[0] ? x : gChkBox[0]);
+                gChkBox[1] = (USHORT)(y < gChkBox[1] ? y : gChkBox[1]);
+                gChkBox[2] = (USHORT)(x >= gChkBox[2] ? x + 1 : gChkBox[2]);
+                gChkBox[3] = (USHORT)(y >= gChkBox[3] ? y + 1 : gChkBox[3]);
+            }
         }
     }
     gDir.Checked++;
-    gDir.CheckedPixels += (ULONG64)Rows * gDir.Width;
+    gDir.CheckedPixels += (ULONG64)Rows * gShow.Width;
     gDir.CheckedDifferent += Different;
-    if ((ULONG64)Different * 1000 > (ULONG64)Rows * gDir.Width) {
+    if ((ULONG64)Different * 1000 > (ULONG64)Rows * gShow.Width) {
+        ULONG k;
+
         gDir.CheckedOff++;                      /* (more than 1/1000 of what was looked at) */
+        for (k = 0; k < RPL_BASES; k++) {
+            InterlockedExchange(&gTgt[k].Flips, -1);        /* (kept targets start again from the rasterizer's) */
+        }
     }
     if (Different > gDir.CheckedWorst) {
+        RtlCopyMemory(gChkWorstBox, gChkBox, sizeof(gChkBox));
+        RtlCopyMemory(gChkWorstBox + 4, gDirBox, sizeof(gDirBox));
         gDir.CheckedWorst = Different;
         gDir.CheckedWorstFrame = gDir.Frame;
     }
@@ -1265,6 +1342,11 @@ VOID W64DirectCheck(const UCHAR *Ref, ULONG Pitch)
 
 VOID W64DirectEnd(VOID)
 {
+    if (gShowSlot >= 0) {
+        InterlockedExchange(&gTgtPic[gShowSlot].Showing, 0);
+        gShowSlot = -1;
+        return;
+    }
     InterlockedExchange(&gDir.State, DIR_NONE);
     KeSetEvent(&gDir.Lock, 0, FALSE);
 }
@@ -1306,6 +1388,7 @@ VOID W64ReplayBase(PVOID Alloc, const UCHAR *Va, ULONG Width, ULONG Height, ULON
         b->Stamp = 0;
         b->NextStamp = 0;
         InterlockedExchange(&b->Flips, 1);      /* (the flip this is the picture of) */
+        InterlockedExchange(&gTgt[b - gBase].Flips, -1);    /* (a kept target of the slot's buffer before) */
         InterlockedExchange(&b->Copied, 0);
         Into = &b->Data;
         Stamp = &b->Stamp;
@@ -1380,6 +1463,7 @@ static VOID BaseHold(PVOID Alloc)
     gBaseFlipUs = Us();
     for (i = 0; i < RPL_BASES; i++) {
         if (Alloc != NULL && gBase[i].Alloc == Alloc) {
+            InterlockedExchange(&gBaseHeldFlips, gBase[i].Flips);
             InterlockedExchange(&gBase[i].Want, 1);
             (VOID)InterlockedCompareExchange(&gBase[i].State, BASE_HELD, BASE_IDLE);
             InterlockedExchange(&gBaseHeld, (LONG)i);
@@ -1452,7 +1536,9 @@ static VOID BaseLetGo(VOID)
 }
 
 /* the job's base buffer (write-combined, Stride bytes a row) filled from its frame's flip buffer's copy; RPL_SB_* */
-static ULONG BaseBind(ULONG Frame, UCHAR *Dst, ULONG Width, ULONG Height, ULONG Stride, RPL_OUT *O)
+/* (Slot >= 0: only that slot; Skip: Dst holds the picture already, nothing is copied) */
+static ULONG BaseBind(ULONG Frame, UCHAR *Dst, ULONG Width, ULONG Height, ULONG Stride, RPL_OUT *O, BOOLEAN Skip,
+                      LONG Slot)
 {
     LARGE_INTEGER Ms1;
     ULONG64 T0 = Us(), T1;
@@ -1472,7 +1558,7 @@ static ULONG BaseBind(ULONG Frame, UCHAR *Dst, ULONG Width, ULONG Height, ULONG 
         return RPL_SB_NO_FLIP;
     }
     i = gBaseHeld;
-    if (i < 0 || i >= (LONG)RPL_BASES) {
+    if (i < 0 || i >= (LONG)RPL_BASES || (Slot >= 0 && i != Slot)) {
         O->SbWaitUs = (ULONG)(Us() - T0);
         return RPL_SB_NO_COPY;
     }
@@ -1490,7 +1576,7 @@ static ULONG BaseBind(ULONG Frame, UCHAR *Dst, ULONG Width, ULONG Height, ULONG 
     if (b->Alloc != gRefAlloc || gRefAlloc == NULL || b->Stamp == 0 || b->Data == NULL || b->Width != Width ||
         b->Height != Height) {
         Why = RPL_SB_WRONG;
-    } else {
+    } else if (!Skip) {
         for (y = 0; y < Height; y++) {
             RtlCopyMemory(Dst + (SIZE_T)y * Stride, b->Data + (SIZE_T)y * Width * 4, (SIZE_T)Width * 4);
         }
@@ -2032,6 +2118,24 @@ static ULONG64 KeepMapFind(RPL_GPU *G, ULONG Km, const PFN_NUMBER *Pfn, ULONG Pa
 
 static VOID GpuClose(RPL_GPU *G)
 {
+    if (G == &gKeep) {
+        /* the kept targets go with the space: no picture of them is shown any more */
+        LARGE_INTEGER Ms1;
+        ULONG64 Tw = Us();
+        ULONG k;
+
+        Ms1.QuadPart = -10000ll;
+        for (k = 0; k < RPL_BASES; k++) {
+            InterlockedExchange(&gTgt[k].Flips, -1);
+        }
+        KeMemoryBarrier();
+        for (k = 0; k < RPL_BASES; k++) {
+            while (gTgtPic[k].Showing && Us() - Tw < 50000) {
+                (VOID)KeDelayExecutionThread(KernelMode, FALSE, &Ms1);
+            }
+            gTgtPic[k].Cpu = NULL;
+        }
+    }
     if (G == &gKeep && G->Vm != NULL) {
         ULONG i;
 
@@ -2263,6 +2367,11 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
     ULONG64 Tq;
     RPL_READ Rd;
     ULONG i, Files = 0, TargetBytes = 0, Verdict = 0, Bb = ~0u;
+    LONG Slot = -1, HeldFlips = 0, TgtFlipsWas = -1;
+    BOOLEAN InPlace = FALSE, Swapped = FALSE, TgtValid = FALSE;
+    PVOID SlotAlloc = NULL;
+    ULONG64 TgtVa = 0;
+    W64CSF_BO TgtTmp;
     LARGE_INTEGER Wait;
     NTSTATUS Status;
     LONG Why = 0;
@@ -2364,6 +2473,43 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
     }
     O->StepB = (H->Flags & W64RJ_F_STEPB) != 0;
     O->Clears = O->StepB && Bb == ~0u && (H->Flags & W64RJ_F_CLEARS) != 0;
+    InPlace = (H->Flags & W64RJ_F_INPLACE) != 0;
+    if (InPlace) {
+        if (!Keep || !STEPB_ON() || A1 == NULL || !O->StepB || Bb != ~0u || H->TargetBuffer >= H->Buffers) {
+            O->SbWhy = RPL_SB_NO_BUFFER;
+            Res.Stage = -W64RJ_S_BUFFERS;
+            Res.Status = STATUS_NOT_SUPPORTED;
+            goto Done;
+        }
+        Slot = gBaseHeld;
+        HeldFlips = gBaseHeldFlips;
+        if (gCycleInit != 2 || gRefFrame != H->Frame || gRefEarly != 1 || Slot < 0 || Slot >= (LONG)RPL_BASES) {
+            O->SbWhy = RPL_SB_NO_COPY;          /* (the target is its flip buffer's: known with the mark only) */
+            Res.Stage = -W64RJ_S_BUFFERS;
+            Res.Status = STATUS_NOT_FOUND;
+            Slot = -1;
+            goto Done;
+        }
+        SlotAlloc = gBase[Slot].Alloc;
+        TgtTmp = G->Bo[H->TargetBuffer];
+        G->Bo[H->TargetBuffer] = G->Tgt[Slot];
+        G->Tgt[Slot] = TgtTmp;
+        TgtVa = G->Bo[H->TargetBuffer].GpuVa;
+        Swapped = TRUE;
+        /* from here the target is not a picture (its buffer may be made anew, then it is written): the scanout
+           must not start on it, and one reading it is waited for a little */
+        TgtFlipsWas = InterlockedExchange(&gTgt[Slot].Flips, -1);
+        {
+            LARGE_INTEGER Ms1;
+            ULONG64 Tw = Us();
+
+            Ms1.QuadPart = -10000ll;
+            KeMemoryBarrier();
+            while (gTgtPic[Slot].Showing && Us() - Tw < 50000) {
+                (VOID)KeDelayExecutionThread(KernelMode, FALSE, &Ms1);
+            }
+        }
+    }
     if (Bb != ~0u && (!Keep || !STEPB_ON() || A1 == NULL || !O->StepB ||
                       V.Buf[Bb].Bytes < W64RJ_BASE_STRIDE(H->TargetWidth) * H->TargetHeight)) {
         O->SbWhy = RPL_SB_NO_BUFFER;            /* (a base only the step B loop fills) */
@@ -2371,7 +2517,7 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
         Res.Status = STATUS_NOT_SUPPORTED;
         goto Done;
     }
-    if (O->StepB && Bb == ~0u && !O->Clears) {
+    if (O->StepB && Bb == ~0u && !O->Clears && !InPlace) {
         O->SbWhy = RPL_SB_NO_BUFFER;
         Res.Stage = -W64RJ_S_BUFFERS;
         Res.Status = STATUS_NOT_SUPPORTED;
@@ -2447,8 +2593,61 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
     O->HeapUs = (ULONG)(Us() - Tq);
     /* step B: the target's earlier content, from the copy of its frame's flip buffer (none: the job is not run, its
        picture could not be right) */
+    if (InPlace) {
+        UCHAR *T = Cpu[H->TargetBuffer];
+        ULONG k;
+
+        TgtValid = TgtVa != 0 && G->Bo[H->TargetBuffer].GpuVa == TgtVa && gTgt[Slot].Alloc == SlotAlloc &&
+                   TgtFlipsWas == HeldFlips;
+        if (!TgtValid) {
+            ULONG w = TgtVa == 0 || G->Bo[H->TargetBuffer].GpuVa != TgtVa ? 0 : gTgt[Slot].Alloc != SlotAlloc ? 1 :
+                      TgtFlipsWas != -1 ? 2 : 3;
+
+            if (w == 2 && gTgtWhy[2] < 4) {
+                gTgtFlipsSeen[gTgtWhy[2] * 2] = TgtFlipsWas;
+                gTgtFlipsSeen[gTgtWhy[2] * 2 + 1] = HeldFlips;
+            }
+            gTgtWhy[w]++;
+        }
+        RtlZeroMemory(gJobBox, sizeof(gJobBox));
+        if (!O->Clears && A1->Draws != 0) {
+            gJobBox[0] = A1->Draw[0].X0;
+            gJobBox[1] = A1->Draw[0].Y0;
+            gJobBox[2] = A1->Draw[0].X1;
+            gJobBox[3] = A1->Draw[0].Y1;
+        }
+        if (!O->Clears) {
+            O->SbWhy = BaseBind(H->Frame, T, H->TargetWidth, H->TargetHeight, H->TargetStride, O, TgtValid, Slot);
+            if (O->SbWhy == RPL_SB_BOUND && A1->Copies != 0 &&
+                !BaseCopies(A1, T, H->TargetWidth, H->TargetHeight, H->TargetStride)) {
+                O->SbWhy = RPL_SB_WRONG;
+            }
+            if (O->SbWhy != RPL_SB_BOUND) {
+                Res.Stage = -W64RJ_S_BUFFERS;
+                Res.Status = STATUS_NOT_FOUND;
+                goto Done;
+            }
+            /* (what the processors wrote, to memory before the GPU reads it) */
+            if (!TgtValid) {
+                w64csf_cache_sync(&G->If, T, H->TargetStride * H->TargetHeight);
+            } else {
+                for (k = 0; k < A1->Copies && k < W64RJ_A1_COPIES; k++) {
+                    const W64RJ_A1COPY *c = &A1->Copy[k];
+
+                    w64csf_cache_sync(&G->If, T + (SIZE_T)c->Dy * H->TargetStride + (SIZE_T)c->Dx * 4,
+                                      (ULONG)(c->Y1 - c->Y0 - 1) * H->TargetStride + (ULONG)(c->X1 - c->X0) * 4);
+                }
+            }
+        }
+        if (TgtValid) {
+            gTgtKept++;
+        } else {
+            gTgtSeeded++;
+        }
+    }
     if (Bb != ~0u) {
-        O->SbWhy = BaseBind(H->Frame, Cpu[Bb], H->TargetWidth, H->TargetHeight, W64RJ_BASE_STRIDE(H->TargetWidth), O);
+        O->SbWhy = BaseBind(H->Frame, Cpu[Bb], H->TargetWidth, H->TargetHeight, W64RJ_BASE_STRIDE(H->TargetWidth), O,
+                            FALSE, -1);
         if (O->SbWhy == RPL_SB_BOUND && A1 != NULL && A1->Copies != 0 &&
             !BaseCopies(A1, Cpu[Bb], H->TargetWidth, H->TargetHeight, W64RJ_BASE_STRIDE(H->TargetWidth))) {
             O->SbWhy = RPL_SB_WRONG;
@@ -2566,6 +2765,21 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
     O->ReadUs = (ULONG)(Us() - T1);
 
 Done:
+    if (Swapped) {
+        /* the target goes back to its slot; what it holds is that flip's picture when the whole frame was drawn */
+        if (!Failed && Res.Stage == W64RJ_S_DONE && (H->Flags & W64RJ_F_WHOLE) != 0) {
+            gTgtPic[Slot].Cpu = (const UCHAR *)G->Bo[H->TargetBuffer].Cpu;
+            gTgtPic[Slot].Width = H->TargetWidth;
+            gTgtPic[Slot].Height = H->TargetHeight;
+            gTgtPic[Slot].Stride = H->TargetStride;
+            RtlCopyMemory(gTgtPic[Slot].Box, gJobBox, sizeof(gJobBox));
+            gTgt[Slot].Alloc = SlotAlloc;
+            InterlockedExchange(&gTgt[Slot].Flips, HeldFlips + 1);
+        }
+        TgtTmp = G->Bo[H->TargetBuffer];
+        G->Bo[H->TargetBuffer] = G->Tgt[Slot];
+        G->Tgt[Slot] = TgtTmp;
+    }
     /* the imports go with each job (the pins with the cycle); the rest after the comparison */
     for (i = 0; i < NImp; i++) {
         if (!Imp[i].Kept) {
@@ -2843,6 +3057,15 @@ static VOID LoopSummary(VOID)
         Say(&T, "copies into the target done on the base: %u; not done: source not a known flip buffer %u, its copy "
             "not its last flip's in time %u, bad rectangle %u; us a job avg %u max %u\r\n", gCopyDone, gCopyNoSlot,
             gCopyStale, gCopyBad, w64rj_range_avg(&gCopyUs), gCopyUs.Max);
+        Say(&T, "targets kept between a flip buffer's frames: drawn over as they were %u, filled from the "
+            "rasterizer's copy first %u; put on the panel by their flip buffer %u\r\n", gTgtKept, gTgtSeeded, gSlotShown);
+        Say(&T, "  not kept: no buffer or one made anew %u, another allocation %u, flips not the picture's %u (kept/held: "
+            "%d/%d %d/%d %d/%d %d/%d), given up %u\r\n", gTgtWhy[0], gTgtWhy[1], gTgtWhy[2], gTgtFlipsSeen[0],
+            gTgtFlipsSeen[1], gTgtFlipsSeen[2], gTgtFlipsSeen[3], gTgtFlipsSeen[4], gTgtFlipsSeen[5], gTgtFlipsSeen[6],
+            gTgtFlipsSeen[7], gTgtWhy[3]);
+        Say(&T, "  checked frames' different pixels: inside the job's box %u, outside %u; the worst frame's at "
+            "%u,%u..%u,%u, its box %u,%u..%u,%u\r\n", gChkIn, gChkOut, gChkWorstBox[0], gChkWorstBox[1],
+            gChkWorstBox[2], gChkWorstBox[3], gChkWorstBox[4], gChkWorstBox[5], gChkWorstBox[6], gChkWorstBox[7]);
         Say(&T, "  copies not in the job (jobs): no room %u, no base %u, after a draw (in it all the same) %u, an update %u, no source noted "
             "%u, source handle not known %u, subresource %u, rectangle %u\r\n", gCopyWhyNot[0], gCopyWhyNot[1],
             gCopyWhyNot[2], gCopyWhyNot[3], gCopyWhyNot[4], gCopyWhyNot[5], gCopyWhyNot[6], gCopyWhyNot[7]);

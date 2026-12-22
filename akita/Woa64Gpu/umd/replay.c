@@ -966,6 +966,7 @@ typedef struct A1 {
     ULONG   W, H, Rt;
     ULONG   Missing, Patterns;
     ULONG   Bb, Preload;                /* step B: the base buffer; the first draw is the preload */
+    ULONG   InPlace, Bx0, By0, Bx1, By1; /* W64RJ_F_INPLACE; with a preload, the box of whole tiles the frame draws in */
     /* A2: the surfaces of other processes, read by the miniport into a buffer of each pass (W64RJ_R_SURFACE) */
     struct { ULONG Km, W, H, Pitch, Buf[2]; } Surf[A1_SURFS];
     ULONG   NSurf;
@@ -1828,8 +1829,8 @@ static void Emit(A1 *a, ULONG i, ULONG *Flags, DRAWOUT *o)
                 } else if (s != NULL && s->Status == W64C_S_BASE && Fmt != 0) {
                     Tw = a->W;                          /* the base buffer, as the target */
                     Th = a->H;
-                    Pitch = W64RJ_BASE_STRIDE(a->W);
-                    Target = a->Bb;
+                    Pitch = W64RJ_BASE_STRIDE(a->W);    /* (in place: the target's rows are of that too) */
+                    Target = a->InPlace ? a->T1 : a->Bb;
                     At = 0;
                 } else if (Sf >= 0) {
                     Tw = a->Surf[Sf].W;
@@ -2029,8 +2030,14 @@ static void StreamPass(A1 *a, CS *c, ULONG Which, ULONG Pa, const DRAWOUT *Do, U
     Cs(c, 49ULL << 56 | 1ULL << 32);                        /* HEAP_OPERATION vertex/tiler completed */
     Cs(c, CS_WAIT_ALL);
     CsAddr(c, 40, a->Db, Fbd | 1);
-    Cs(c, CS_MOVE32(42, 0));
-    Cs(c, CS_MOVE32(43, (W - 1) | (H - 1) << 16));
+    if (Which == 0 && a->InPlace && a->Preload) {
+        /* (the fragment job runs the box's tiles only: the others stay as they are in the target) */
+        Cs(c, CS_MOVE32(42, a->Bx0 | a->By0 << 16));
+        Cs(c, CS_MOVE32(43, (a->Bx1 - 1) | (a->By1 - 1) << 16));
+    } else {
+        Cs(c, CS_MOVE32(42, 0));
+        Cs(c, CS_MOVE32(43, (W - 1) | (H - 1) << 16));
+    }
     Cs(c, CS_MOVE48(44, 0));
     Cs(c, CS_MOVE32(46, 0));
     Cs(c, 7ULL << 56);                                      /* RUN_FRAGMENT */
@@ -2365,6 +2372,7 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
     gWs.Open = 1;
     a->Cap = Cap;
     a->Preload = Preload;
+    a->InPlace = Cap->StepB && Cap->InPlace;
     a->D.P = gWs.D;
     a->X.P = gWs.X;
     a->S.P = NULL;                                          /* (S: positions only, SnapRecords) */
@@ -2397,10 +2405,12 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
     a->Db = RjbBuffer(&a->B, A1_D_BYTES, 0);
     a->Xb = RjbBuffer(&a->B, A1_X_BYTES, W64RJ_B_EXECUTE);
     a->Sb = RjbBuffer(&a->B, A1_S_BYTES, 0);
-    a->T1 = RjbBuffer(&a->B, a->W * a->H * 4, 0);
+    /* (in place the target is read as a texture too: rows as the base buffer's, of 64 bytes; w11-178: with rows
+       of W * 4 the preload read other pixels than its own) */
+    a->T1 = RjbBuffer(&a->B, a->InPlace ? W64RJ_BASE_STRIDE(a->W) * a->H : a->W * a->H * 4, 0);
     /* step B: one pass (no second target); the base buffer when the first draw preloads */
     a->T2 = Cap->StepB ? a->T1 : RjbBuffer(&a->B, a->W * a->H * 4, 0);
-    if (a->Preload) {
+    if (a->Preload && !a->InPlace) {
         a->Bb = RjbBuffer(&a->B, W64RJ_BASE_STRIDE(a->W) * a->H, W64RJ_B_BASE);
     }
 
@@ -2542,7 +2552,7 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
         Tiler[k] = Take(&a->D, 128, 64);
         Fbd[k] = Take(&a->D, 0x100, 64);
         FramePass(a, Fbd[k], Tiler[k], k == 0 ? A1_D_GEOM1 : A1_D_GEOM2, Heap, Samples, k == 0 ? a->T1 : a->T2, Clear[k],
-                  Srgb, a->W, a->H, a->W * 4, 1);
+                  Srgb, a->W, a->H, a->InPlace ? W64RJ_BASE_STRIDE(a->W) : a->W * 4, 1);
     }
     /* the other targets drawn into: their passes' framebuffers (their first content the clear colour, zeroes when
        discarded), geometry buffers of their own */
@@ -2583,6 +2593,36 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
     }
     /* the stream: both passes; one where nothing stands in and the capture allows it (the surfaces are read by
        the miniport, as they are) */
+    if (a->InPlace && a->Preload) {
+        /* the box around the frame's draws into the target, the preload (draw 0) fills it. To 32 pixels: the
+           fragment job writes blocks of 2 x 2 tiles (w11-176: a box to 16 left a ring of the clear colour) */
+        ULONG x0 = a->W, y0 = a->H, x1 = 0, y1 = 0;
+
+        for (i = 1; i < a->Info.Draws; i++) {
+            const W64RJ_A1DRAW *e = &a->Info.Draw[i];
+
+            if ((e->Flags & W64RJ_D_DRAWN) && a->DOff[i] == 0 && e->X1 > e->X0 && e->Y1 > e->Y0) {
+                x0 = e->X0 < x0 ? e->X0 : x0;
+                y0 = e->Y0 < y0 ? e->Y0 : y0;
+                x1 = e->X1 > x1 ? e->X1 : x1;
+                y1 = e->Y1 > y1 ? e->Y1 : y1;
+            }
+        }
+        if (x1 <= x0 || y1 <= y0) {
+            x0 = y0 = 0;
+            x1 = y1 = 32;
+        }
+        a->Bx0 = x0 & ~31u;
+        a->By0 = y0 & ~31u;
+        a->Bx1 = (x1 + 31) & ~31u;
+        a->By1 = (y1 + 31) & ~31u;
+        a->Bx1 = a->Bx1 > a->W ? a->W : a->Bx1;
+        a->By1 = a->By1 > a->H ? a->H : a->By1;
+        a->Info.Draw[0].X0 = (USHORT)a->Bx0;
+        a->Info.Draw[0].Y0 = (USHORT)a->By0;
+        a->Info.Draw[0].X1 = (USHORT)a->Bx1;
+        a->Info.Draw[0].Y1 = (USHORT)a->By1;
+    }
     NPass = Cap->StepB || (Cap->OnePass && a->Patterns == 0 && Cleared) ? 1 : 2;
     Stream_ = Take(&a->D, 0x10000, 64);
     if (a->D.Bad || a->X.Bad || a->S.Bad) {
@@ -2732,7 +2772,7 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
         }
     }
     /* (step B too: a pixel neither preloaded nor drawn stays the sentinel, and the comparison refuses the frame) */
-    if (!Cap->Direct) {
+    if (!Cap->Direct && !a->InPlace) {
         RjbFill(&a->B, a->T1, 0, a->W * a->H * 4, W64RJ_P_WORD, 0, 0, 0, A1_SENTINEL);
     }
     if (NPass == 2) {
@@ -2756,14 +2796,14 @@ ULONG w64u_replay_a1(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
     H.Flags = (Whole ? W64RJ_F_WHOLE : 0) |
               (a->Patterns ? W64RJ_F_PATTERN : 0) | (a->Missing ? W64RJ_F_MISSING : 0) |
               (Drawn < Cap->Draws + Cap->Cut ? W64RJ_F_CUT : 0) | (Cap->StepB ? W64RJ_F_STEPB : 0) |
-              (Cap->StepB && !a->Preload ? W64RJ_F_CLEARS : 0);
+              (Cap->StepB && !a->Preload ? W64RJ_F_CLEARS : 0) | (a->InPlace ? W64RJ_F_INPLACE : 0);
     H.StreamBuffer = a->Db;
     H.StreamOffset = Stream_;
     H.StreamBytes = c.N * 8;
     H.TargetBuffer = a->T1;
     H.TargetWidth = a->W;
     H.TargetHeight = a->H;
-    H.TargetStride = a->W * 4;
+    H.TargetStride = a->InPlace ? W64RJ_BASE_STRIDE(a->W) : a->W * 4;
     H.HeapChunkBytes = A1_CHUNK_BYTES;
     H.HeapChunks = A1_CHUNKS;
     H.TimeoutMs = 4000;

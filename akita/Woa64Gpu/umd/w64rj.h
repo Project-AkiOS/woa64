@@ -31,6 +31,9 @@
 #define W64RJ_KIND_A1           2u      /* a captured dwm frame */
 
 /* Flags */
+#define W64RJ_F_INPLACE         0x80u   /* step B: no base buffer; the target must hold its flip buffer's earlier
+                                           content when the job starts (the preload reads each tile's own pixels),
+                                           and only the tiles of the frame's draws are written */
 #define W64RJ_F_PATTERN         0x01u   /* textures given a pattern (their content was not read) */
 #define W64RJ_F_MISSING         0x02u   /* buffers whose content was not known: zeroes */
 #define W64RJ_F_CUT             0x04u   /* the frame had draws the job leaves out (Skipped) */
