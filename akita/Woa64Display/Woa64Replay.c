@@ -1199,6 +1199,10 @@ static ULONG gTgtWhy[4];                    /* not kept: no buffer yet or a new 
 static LONG  gTgtFlipsSeen[8];              /* (the first four mismatches: kept, held) */
 static USHORT gDirBox[4];                   /* the shown picture's box (0s: all of the target) */
 static USHORT gJobBox[4];                   /* the running job's */
+/* how the shown picture came about, for the check: 1 its target was drawn over as it was (not seeded), 4 it read
+   surfaces; the first frames found off */
+static ULONG gTgtHow[RPL_BASES], gTgtFrame[RPL_BASES], gShowHow, gShowFrame, gChkOffHow[8], gChkOffN;
+static struct { ULONG Frame, In, Out, How; } gChkOff[6];
 static ULONG gChkIn, gChkOut;               /* different pixels inside / outside the box, over the checked frames */
 static USHORT gChkBox[4], gChkWorstBox[8];  /* the different pixels' bounds (this frame; the worst's, then its box) */
 C_ASSERT(RPL_BASES <= 4);
@@ -1255,6 +1259,8 @@ BOOLEAN W64DirectBegin(PVOID Alloc, ULONG Width, ULONG Height, const UCHAR **Va,
                 gShow.Width = Width;
                 gShow.Height = Height;
                 gShowSlot = (LONG)s;
+                gShowHow = gTgtHow[s];
+                gShowFrame = gTgtFrame[s];
                 RtlCopyMemory(gDirBox, gTgtPic[s].Box, sizeof(gDirBox));
                 gDir.Shown++;
                 gSlotShown++;
@@ -1294,7 +1300,7 @@ BOOLEAN W64DirectBegin(PVOID Alloc, ULONG Width, ULONG Height, const UCHAR **Va,
 VOID W64DirectCheck(const UCHAR *Ref, ULONG Pitch)
 {
     ULONG64 T0 = Us();
-    ULONG x, y, Different = 0, Rows = 0;
+    ULONG x, y, Different = 0, Rows = 0, In = 0, Out = 0;
 
     if (Ref == NULL || gShow.Target == NULL || (gDir.Shown & 3) != 1) {
         return;
@@ -1314,8 +1320,10 @@ VOID W64DirectCheck(const UCHAR *Ref, ULONG Pitch)
                 Different++;
                 if (gDirBox[2] != 0 && x >= gDirBox[0] && x < gDirBox[2] && y >= gDirBox[1] && y < gDirBox[3]) {
                     gChkIn++;
+                    In++;
                 } else {
                     gChkOut++;
+                    Out++;
                 }
                 gChkBox[0] = (USHORT)(x < gChkBox[0] ? x : gChkBox[0]);
                 gChkBox[1] = (USHORT)(y < gChkBox[1] ? y : gChkBox[1]);
@@ -1331,6 +1339,13 @@ VOID W64DirectCheck(const UCHAR *Ref, ULONG Pitch)
         ULONG k;
 
         gDir.CheckedOff++;                      /* (more than 1/1000 of what was looked at) */
+        gChkOffHow[gShowSlot >= 0 ? gShowHow & 7 : 0]++;
+        if (gChkOffN < ARRAYSIZE(gChkOff)) {
+            gChkOff[gChkOffN].Frame = gShowSlot >= 0 ? gShowFrame : gDir.Frame;
+            gChkOff[gChkOffN].In = In;
+            gChkOff[gChkOffN].Out = Out;
+            gChkOff[gChkOffN++].How = gShowSlot >= 0 ? gShowHow : 8;
+        }
         for (k = 0; k < RPL_BASES; k++) {
             InterlockedExchange(&gTgt[k].Flips, -1);        /* (kept targets start again from the rasterizer's) */
         }
@@ -2787,6 +2802,8 @@ Done:
     if (Swapped) {
         /* the target goes back to its slot; what it holds is that flip's picture when the whole frame was drawn */
         if (!Failed && Res.Stage == W64RJ_S_DONE && (H->Flags & W64RJ_F_WHOLE) != 0) {
+            gTgtHow[Slot] = (TgtValid ? 1u : 0) | (O->SurfWanted != 0 ? 4u : 0);
+            gTgtFrame[Slot] = O->Frame;
             gTgtPic[Slot].Cpu = (const UCHAR *)G->Bo[H->TargetBuffer].Cpu;
             gTgtPic[Slot].Width = H->TargetWidth;
             gTgtPic[Slot].Height = H->TargetHeight;
@@ -3099,6 +3116,13 @@ static VOID LoopSummary(VOID)
             }
         }
         Say(&T, ")\r\n");
+        Say(&T, "  checked frames off, by how the picture came about (+1 target drawn over as it was, +4 surfaces "
+            "read): 0: %u 1: %u 4: %u 5: %u; the first (frame in/out how):", gChkOffHow[0], gChkOffHow[1],
+            gChkOffHow[4], gChkOffHow[5]);
+        for (i = 0; i < gChkOffN; i++) {
+            Say(&T, " %u %u/%u %u", gChkOff[i].Frame, gChkOff[i].In, gChkOff[i].Out, gChkOff[i].How);
+        }
+        Say(&T, "\r\n");
         Say(&T, "  a texture stood in, why (jobs): snap missing %u, own texture unknown %u, other target not "
             "initialised %u, other target dead or its format %u, surface format %u, surface not read %u, no surface "
             "slot %u, its shape or format %u, other target no room %u, S full %u, other target's draw fell out %u, "
