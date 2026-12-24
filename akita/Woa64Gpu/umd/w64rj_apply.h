@@ -111,7 +111,9 @@ static __inline int w64rj_check(const void *Job, ULONG Bytes, W64RJ_VIEW *V)
     const W64RJ_HEADER *H = (const W64RJ_HEADER *)Job;
     ULONG64 Fixed, All = 0;
     const UCHAR *P, *End;
-    ULONG i;
+    const W64RJ_RECORD *Kept[W64RJ_KEPT_MOST];
+    ULONG64 Filled = 0;                 /* buffers a record puts content into (W64RJ_BUFFERS_MOST < 64) */
+    ULONG i, k, NKept = 0;
 
     if (Bytes < sizeof(W64RJ_HEADER) || Bytes > W64RJ_MOST) {
         return W64RJ_E_SIZE;
@@ -212,8 +214,25 @@ static __inline int w64rj_check(const void *Job, ULONG Bytes, W64RJ_VIEW *V)
                                              (ULONG64)R->D * R->C > R->Bytes))) {
                 return W64RJ_E_RECORD;
             }
+        } else if (R->Type == W64RJ_R_KEPT) {
+            /* one buffer whole, not one the job itself needs, named once, as one resource */
+            if (R->Offset != 0 || R->Bytes != V->Buf[R->Buffer].Bytes || V->Buf[R->Buffer].Flags != 0 ||
+                R->Buffer == H->TargetBuffer || R->Buffer == H->StreamBuffer || R->D == 0 ||
+                (R->D & ~(W64RJ_K_NEEDS | W64RJ_K_WRITES)) != 0 || (R->E & 0xFFFF) == 0 || (R->E >> 16) == 0 ||
+                (ULONG64)(R->E & 0xFFFF) * 4 * (R->E >> 16) > R->Bytes || NKept == W64RJ_KEPT_MOST) {
+                return W64RJ_E_RECORD;
+            }
+            for (k = 0; k < NKept; k++) {
+                if (Kept[k]->Buffer == R->Buffer || (Kept[k]->A == R->A && Kept[k]->B == R->B)) {
+                    return W64RJ_E_RECORD;
+                }
+            }
+            Kept[NKept++] = R;
         } else {
             return W64RJ_E_RECORD;
+        }
+        if (R->Type != W64RJ_R_INFO && R->Type != W64RJ_R_KEPT) {
+            Filled |= 1ull << R->Buffer;
         }
         if ((ULONG64)(End - P) < sizeof(*R) + Data) {
             return W64RJ_E_RECORD;
@@ -222,6 +241,17 @@ static __inline int w64rj_check(const void *Job, ULONG Bytes, W64RJ_VIEW *V)
     }
     if (P != End) {
         return W64RJ_E_RECORD;
+    }
+    for (k = 0; k < NKept; k++) {
+        /* nothing else writes a kept buffer before the job: no other record, no relocation */
+        if ((Filled >> Kept[k]->Buffer) & 1) {
+            return W64RJ_E_RECORD;
+        }
+        for (i = 0; i < H->Relocs; i++) {
+            if (V->Rel[i].Buffer == Kept[k]->Buffer) {
+                return W64RJ_E_RECORD;
+            }
+        }
     }
     return 0;
 }
@@ -310,6 +340,10 @@ static __inline void w64rj_load_kept(const W64RJ_VIEW *V, UCHAR *const *Cpu, con
 
         if (R->Type == W64RJ_R_INFO) {
             P += sizeof(*R) + (((ULONG64)R->Bytes + 7) & ~7ull);
+            continue;
+        }
+        if (R->Type == W64RJ_R_KEPT) {
+            P += sizeof(*R);                            /* (its content is the caller's to have there) */
             continue;
         }
         if (R->Type == W64RJ_R_DATA) {

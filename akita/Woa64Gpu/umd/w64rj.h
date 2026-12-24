@@ -88,6 +88,21 @@
                                            the miniport reads (A = the allocation's kernel handle in the sending
                                            process, B = width, C = height, D = row bytes, 32-bit pixels); what it
                                            cannot read: as W64RJ_P_CHECKER with seed E */
+#define W64RJ_R_KEPT            5u      /* Buffer (Offset 0, Bytes its size) is another target of the frame whose
+                                           content lives on between jobs: the miniport keeps the buffer under the
+                                           key (A = the resource's id, B = its serial in the sending process) with
+                                           a generation, and gives the job that very buffer. C = the generation its
+                                           content must have when the job starts, D = W64RJ_K_*, E = width |
+                                           height << 16. No data follows. The sender counts a generation for each
+                                           frame that wrote the resource, whether a job carried the writes or not;
+                                           the miniport's goes to C + 1 only when a job with W64RJ_K_WRITES ran
+                                           whole, so a frame's writes no job carried leave the two apart and the
+                                           content is not used again until a job starts it anew (no K_NEEDS) */
+#define W64RJ_K_NEEDS           1u      /* the job reads what the buffer held before it (its pass preloads it, or a
+                                           draw samples it before any write): without a buffer of generation C the
+                                           job's picture is not the frame's (the miniport does not show it) */
+#define W64RJ_K_WRITES          2u      /* the job carries every write of the frame into it */
+#define W64RJ_KEPT_MOST         8u      /* records of a job, and buffers the miniport keeps */
 
 typedef struct W64RJ_HEADER {
     ULONG   Magic;                      /* 0x00 W64RJ_MAGIC */
@@ -261,7 +276,8 @@ typedef struct W64RJ_A1INFO {
     ULONG   Passes;                     /* 2; 1: nothing stood in, drawn once (Target2Buffer is TargetBuffer; the
                                            buffers no record fills are not used) */
     ULONG   Offscreens;                 /* other targets the frame draws and samples: a buffer each (per pass), a
-                                           pass of their own when drawn into (W64RJ_D_OFFSCREEN) */
+                                           pass of their own when drawn into (W64RJ_D_OFFSCREEN); with those it only
+                                           samples from a kept buffer (W64RJ_R_KEPT) */
     ULONG   Reserved;
     ULONG   Copies, Pad;                /* Pad: why copies into the target are not in Copy[] (bits: 1 no room,
                                            2 no base buffer, 4 after a draw (told only), 8 an update, 0x10 no source noted,
@@ -269,9 +285,11 @@ typedef struct W64RJ_A1INFO {
                                            rectangle) */
     ULONG   PatternWhy;                 /* W64RJ_PW_* */
     ULONG   SnapsDropped, ShadowsRefused;   /* the capture's */
+    ULONG   Kept, KeptNeeds, KeptWrites;    /* W64RJ_R_KEPT records, those with W64RJ_K_NEEDS, with W64RJ_K_WRITES */
+    ULONG   KeptPad;
     W64RJ_A1COPY Copy[W64RJ_A1_COPIES];
     W64RJ_A1DRAW Draw[W64RJ_A1_DRAWS];
-} W64RJ_A1INFO;                         /* 0x54 + 0x200 + 0x300 */
+} W64RJ_A1INFO;                         /* 0x64 + 0x200 + 0x300 */
 
 /* The texture stand-in (a texture whose content was not read): a checkerboard of 16-pixel squares over a gradient,
  * BGRA8 with alpha 0xFF (Seed varies the dark squares' blue; Seed bit 8 inverts red, green and blue). The host model

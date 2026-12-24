@@ -88,6 +88,13 @@ typedef struct W64C_DRAW {
     W64D_RECT Sc[4];
 } W64C_DRAW;
 
+/* a target of the process whose content may live on between jobs (W64RJ_R_KEPT): what names it (the serial is never
+   used again, whatever becomes of the id) and how many frames had written it when this one began */
+#define W64C_KEPT           16u
+typedef struct W64C_KEEP {
+    ULONG   Id, Serial, Gen;
+} W64C_KEEP;
+
 struct W64U_JOB;
 
 typedef struct W64U_CAPTURE {
@@ -100,6 +107,10 @@ typedef struct W64U_CAPTURE {
     ULONG   Direct;                     /* W64UMD_CFG_DIRECT: nothing compares the target (no sentinel fill) */
     ULONG   StepB;                      /* W64UMD_CFG_STEPB: one pass, the target preloaded from the base buffer */
     ULONG   InPlace;                    /* W64UMD_CFG_INPLACE (with StepB): the preload reads the target itself */
+    ULONG   NKept;
+    W64C_KEEP Kept[W64C_KEPT];          /* the targets the frame writes, then those it only samples (their content
+                                           W64C_S_UNKNOWN); left out: those something not in Draw[] wrote in this
+                                           frame, or may write at any time (shared, unordered access, flip buffers) */
     W64C_DRAW Draw[W64C_DRAWS];
     W64C_SNAP Snap[W64C_SNAPS];
     W64UMD_BLEND   Blend[W64C_BLENDS];

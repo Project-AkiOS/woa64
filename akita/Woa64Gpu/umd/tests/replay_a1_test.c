@@ -2039,6 +2039,448 @@ static void TestOffscreen(void)
     printf("other targets: passes of their own before their samplers, the order kept, fallbacks flagged\n");
 }
 
+/* ---------------------------------------------------------------------------------------------------------------- */
+/* targets kept between jobs (W64RJ_R_KEPT): the job run by a model of the GPU's passes on buffers that hold what an
+   earlier job left                                                                                                  */
+
+#define KT_T    300u            /* the kept target drawn over (T), sampled */
+#define KT_U    301u            /* only sampled */
+#define KT_W    100u            /* neither a multiple of the tile blocks nor of the rows' 64 bytes */
+#define KT_H    150u
+#define KT_OLD(x, y)    (0x80000000u | (x) << 12 | (y))     /* what an earlier job left in every kept buffer */
+#define KT_NEW(n)       (0xFF000000u | ((n) + 1) * 0x010101u)   /* what draw n of a pass writes */
+
+typedef struct KRUN {
+    LOADED  L;
+    const W64RJ_A1INFO *Info;
+    const W64RJ_RECORD *Kept[W64RJ_KEPT_MOST];
+    ULONG   NKept, Filled[W64RJ_BUFFERS_MOST];
+    ULONG   Main;                       /* the target's pass: its draws' texture buffers (~0: none) */
+    ULONG   Tex[W64RJ_A1_DRAWS];
+    ULONG   Passes;                     /* of other targets */
+    ULONG   Region[2];                  /* the last of them: what its fragment job ran */
+} KRUN;
+
+static const W64RJ_RECORD *KeptRec(const KRUN *k, ULONG Id)
+{
+    ULONG i;
+
+    for (i = 0; i < k->NKept; i++) {
+        if (k->Kept[i]->A == Id) {
+            return k->Kept[i];
+        }
+    }
+    return NULL;
+}
+
+/* the fragment job of framebuffer Fbd over the region of R[42], R[43]: each tile starts as the clear colour, the
+   draws in their order (a draw that samples the buffer the pass writes copies pixel to pixel, the others a colour of
+   their own), then goes out to the target; nothing outside the region is written */
+static void KeptPass(const char *Name, KRUN *k, const ULONG *R, ULONG N, const ULONG Rect[][2], const ULONG *Tex)
+{
+    const UCHAR *p = At(&k->L, Reg64(R, 40) & ~63ull, 0x100, NULL);
+    ULONG x, y, d, b = ~0u, x0 = R[42] & 0xFFFF, y0 = R[42] >> 16, x1 = (R[43] & 0xFFFF) + 1, y1 = (R[43] >> 16) + 1;
+    ULONG *Px;
+
+    CHECK(p != NULL && N != 0, "%s: a pass without a framebuffer or draws", Name);
+    if (p == NULL) {
+        return;
+    }
+    pan_unpack((const struct mali_framebuffer_parameters_packed *)p, FRAMEBUFFER_PARAMETERS, u);
+    pan_unpack((const struct mali_rgb_render_target_packed *)(p + 0x80), RGB_RENDER_TARGET, t);
+    Px = (ULONG *)At(&k->L, t.writeback_buffer.base, (ULONG64)t.writeback_buffer.row_stride * u.height, &b);
+    CHECK(Px != NULL && (x0 & 31) == 0 && (y0 & 31) == 0 && x1 <= u.width && y1 <= u.height && x0 < x1 && y0 < y1 &&
+          ((x1 & 31) == 0 || x1 == u.width) && ((y1 & 31) == 0 || y1 == u.height), "%s: region %u,%u-%u,%u of %ux%u",
+          Name, x0, y0, x1, y1, (unsigned)u.width, (unsigned)u.height);
+    if (Px == NULL) {
+        return;
+    }
+    if (b == k->L.V.H->TargetBuffer) {
+        k->Main = N;
+        memcpy(k->Tex, Tex, N * sizeof(*Tex));
+    } else {
+        k->Passes++;
+        k->Region[0] = R[42];
+        k->Region[1] = R[43];
+    }
+    for (y = y0; y < y1; y++) {
+        for (x = x0; x < x1; x++) {
+            ULONG *At_ = Px + (size_t)y * (t.writeback_buffer.row_stride / 4) + x, v = t.clear.color_0, New = 0;
+            for (d = 0; d < N; d++) {
+                if (x >= (Rect[d][0] & 0xFFFF) && y >= (Rect[d][0] >> 16) && x <= (Rect[d][1] & 0xFFFF) &&
+                    y <= (Rect[d][1] >> 16)) {
+                    v = Tex[d] == b ? *At_ : KT_NEW(New);
+                }
+                New += Tex[d] != b;
+            }
+            *At_ = v;
+        }
+    }
+}
+
+/* builds, checks, loads (the kept buffers as an earlier job left them) and runs a capture's job: 1 */
+static int KeptRun(const char *Name, const W64U_CAPTURE *Cap, KRUN *k)
+{
+    static UCHAR Job[W64U_REPLAY_BUF];
+    ULONG Why = 0, Bytes = w64u_replay_a1(Cap, Job, sizeof(Job), &Why), i, n, x, y, N = 0, R[96];
+    ULONG Rect[W64RJ_A1_DRAWS][2], Tex[W64RJ_A1_DRAWS];
+    ULONG64 Va = 0x100000000ull;
+    const UCHAR *p;
+    const ULONG64 *S;
+    W64RJ_LOADED Ld;
+
+    memset(k, 0, sizeof(*k));
+    CHECK(Bytes != 0 && w64rj_check(Job, Bytes, &k->L.V) == 0, "%s: no job (why %u)", Name, Why);
+    if (Bytes == 0 || w64rj_check(Job, Bytes, &k->L.V) != 0) {
+        return 0;
+    }
+    k->Info = w64rj_a1info(&k->L.V);
+    CHECK(k->Info != NULL, "%s: info", Name);
+    if (k->Info == NULL) {
+        return 0;
+    }
+    for (i = 0; i < k->L.V.H->Buffers; i++) {
+        k->L.Cpu[i] = (UCHAR *)calloc(1, k->L.V.Buf[i].Bytes);
+        k->L.Va[i] = Va;
+        Va += ((ULONG64)k->L.V.Buf[i].Bytes + 0x1FFFFF) & ~0x1FFFFFull;
+    }
+    for (i = 0, p = k->L.V.Rec; i < k->L.V.H->Records; i++) {
+        const W64RJ_RECORD *r = (const W64RJ_RECORD *)p;
+        if (r->Type == W64RJ_R_KEPT) {
+            ULONG W = r->E & 0xFFFF, H = r->E >> 16, Row = ((W * 4 + 63) & ~63u) / 4;
+            CHECK(r->Bytes == Row * 4 * H, "%s: a kept buffer's rows", Name);
+            k->Kept[k->NKept++] = r;
+            for (y = 0; y < H; y++) {
+                for (x = 0; x < W; x++) {
+                    ((ULONG *)k->L.Cpu[r->Buffer])[y * Row + x] = KT_OLD(x, y);
+                }
+            }
+        } else if (r->Type != W64RJ_R_INFO) {
+            k->Filled[r->Buffer]++;
+        }
+        p += sizeof(*r) + (r->Type == W64RJ_R_DATA || r->Type == W64RJ_R_INFO ? ((r->Bytes + 7) & ~7u) : 0);
+    }
+    CHECK(k->Info->Kept == k->NKept, "%s: info counts %u kept, %u records", Name, k->Info->Kept, k->NKept);
+    k->L.HeapVa = Va;
+    k->L.ChunkVa = Va + 0x200000;
+    memset(&Ld, 0, sizeof(Ld));
+    w64rj_load_kept(&k->L.V, k->L.Cpu, k->L.Va, k->L.HeapVa, k->L.ChunkVa, SurfRead, NULL, NULL, &Ld);
+    for (i = 0; i < k->NKept; i++) {
+        CHECK(Ld.Hi[k->Kept[i]->Buffer] == 0, "%s: the loader wrote a kept buffer", Name);
+    }
+    /* the stream */
+    S = (const ULONG64 *)(k->L.Cpu[k->L.V.H->StreamBuffer] + k->L.V.H->StreamOffset);
+    memset(R, 0, sizeof(R));
+    for (i = 0, n = k->L.V.H->StreamBytes / 8; i < n; i++) {
+        ULONG Op = (ULONG)(S[i] >> 56), r = (ULONG)(S[i] >> 48) & 0xff;
+        if (Op == 1) {
+            R[r] = (ULONG)S[i];
+            R[r + 1] = (ULONG)(S[i] >> 32) & 0xffff;
+        } else if (Op == 2) {
+            R[r] = (ULONG)S[i];
+        } else if (Op == 6 && N < W64RJ_A1_DRAWS) {
+            ULONG64 T;
+            ULONG Nt = 0;
+            Rect[N][0] = R[42];
+            Rect[N][1] = R[43];
+            Tex[N] = ~0u;
+            if (Table(&k->L, Reg64(R, 4) & ~63ull, W64GPUCC_TABLE_TEXTURE, &T, &Nt) == 0 && Nt != 0 &&
+                (p = At(&k->L, T, 32, NULL)) != NULL) {
+                pan_unpack((const struct mali_texture_packed *)p, TEXTURE, u);
+                if ((p = At(&k->L, u.surfaces, 32, NULL)) != NULL) {
+                    pan_unpack((const struct mali_generic_plane_packed *)p, GENERIC_PLANE, v);
+                    CHECK(At(&k->L, v.pointer, (ULONG64)v.row_stride * u.height, &Tex[N]) != NULL, "%s: a texture's "
+                          "bytes", Name);
+                }
+            }
+            N++;
+        } else if (Op == 7) {
+            KeptPass(Name, k, R, N, Rect, Tex);
+            N = 0;
+        }
+    }
+    CHECK(N == 0 && k->Main != 0, "%s: the passes", Name);
+    return 1;
+}
+
+/* the pixels of kept target r that are an earlier job's, those of draw 0 and draw 1 of its pass, any other */
+static void KeptCount(const KRUN *k, const W64RJ_RECORD *r, ULONG Got[4])
+{
+    ULONG W = r->E & 0xFFFF, H = r->E >> 16, Row = ((W * 4 + 63) & ~63u) / 4, x, y;
+
+    memset(Got, 0, 4 * sizeof(ULONG));
+    for (y = 0; y < H; y++) {
+        for (x = 0; x < W; x++) {
+            ULONG v = ((const ULONG *)k->L.Cpu[r->Buffer])[y * Row + x];
+            Got[v == KT_OLD(x, y) ? 0 : v == KT_NEW(0) ? 1 : v == KT_NEW(1) ? 2 : 3]++;
+        }
+    }
+}
+
+/* a capture with nothing drawn yet: Offscreen's classes and content (snapshots 0..4), on the direct path in place */
+static W64U_CAPTURE *KeptCapture(ULONG *T, ULONG *U)
+{
+    USHORT Want[W64C_DRAWS];
+    ULONG NWant;
+    W64U_CAPTURE *c = Offscreen(Want, &NWant, 0, 0);
+
+    memset(c->Draw, 0, sizeof(c->Draw));
+    c->Draws = 0;
+    c->OnePass = c->StepB = c->Direct = c->InPlace = 1;
+    *T = c->Snaps;
+    NewSnap(c, KT_T, W64C_S_UNKNOWN, 3, 87, KT_W, KT_H, 0, 0x28)->Shape = W64C_SHAPE_ONE;
+    *U = c->Snaps;
+    NewSnap(c, KT_U, W64C_S_UNKNOWN, 3, 28, 64, 40, 0, 0x28)->Shape = W64C_SHAPE_ONE;
+    c->NKept = 2;
+    c->Kept[0] = (W64C_KEEP){ KT_T, 71, 5 };
+    c->Kept[1] = (W64C_KEEP){ KT_U, 72, 9 };
+    return c;
+}
+
+/* a draw into T (one that covers x0, y0 - x1, y1) */
+static W64C_DRAW *KeptDraw(W64U_CAPTURE *c, ULONG Tex, LONG x0, LONG y0, LONG x1, LONG y1)
+{
+    W64C_DRAW *d = OtDraw(c, KT_T, KT_W, KT_H, Tex);
+
+    d->Sc[0].left = x0;
+    d->Sc[0].top = y0;
+    d->Sc[0].right = x1;
+    d->Sc[0].bottom = y1;
+    return d;
+}
+
+static ULONG SampleOf(W64U_CAPTURE *c, ULONG Snap)
+{
+    OtDraw(c, OT_MAIN, 1080, 2400, Snap)->Srv[1][0].Format = c->Snap[Snap].Format;
+    return c->Draws;                                    /* (its index in the job: the preload is draw 0) */
+}
+
+/* no record, not the whole frame, the samplers' stand-ins for the reasons Why */
+static void KeptNone(const char *Name, const KRUN *k, ULONG Sampler, ULONG Why)
+{
+    CHECK(k->NKept == 0 && k->Info->KeptNeeds == 0 && k->Info->KeptWrites == 0 && k->Info->PatternWhy == Why &&
+          !(k->L.V.H->Flags & W64RJ_F_WHOLE) && (k->Info->Draw[Sampler].Flags & W64RJ_D_PATTERN),
+          "%s: %u records, why %x (want %x), flags %x, sampler %x", Name, k->NKept, k->Info->PatternWhy, Why,
+          k->L.V.H->Flags, k->Info->Draw[Sampler].Flags);
+}
+
+/* the checker refuses record r changed by one field */
+static void KeptRefused(const W64U_CAPTURE *c)
+{
+    static UCHAR Job[W64U_REPLAY_BUF];
+    static const char *What[] = { "no flags", "a flag not known", "an offset", "fewer bytes", "a size too large",
+                                  "the target", "the stream", "the other's buffer", "the other's key", "filled too" };
+    ULONG Why, Bytes, i, m;
+    W64RJ_VIEW V;
+
+    for (m = 0; m < sizeof(What) / sizeof(What[0]); m++) {
+        W64RJ_RECORD *K[2] = { NULL, NULL }, *Fill = NULL;
+        ULONG n = 0;
+        const UCHAR *p;
+        Bytes = w64u_replay_a1(c, Job, sizeof(Job), &Why);
+        CHECK(Bytes != 0 && w64rj_check(Job, Bytes, &V) == 0, "the record tests' job");
+        if (Bytes == 0) {
+            return;
+        }
+        for (i = 0, p = V.Rec; i < V.H->Records; i++) {
+            W64RJ_RECORD *r = (W64RJ_RECORD *)p;
+            if (r->Type == W64RJ_R_KEPT && n < 2) {
+                K[n++] = r;
+            }
+            Fill = r->Type == W64RJ_R_FILL ? r : Fill;
+            p += sizeof(*r) + (r->Type == W64RJ_R_DATA || r->Type == W64RJ_R_INFO ? ((r->Bytes + 7) & ~7u) : 0);
+        }
+        CHECK(n == 2 && Fill != NULL, "the record tests' records: %u", n);
+        if (n != 2 || Fill == NULL) {
+            return;
+        }
+        switch (m) {
+        case 0: K[0]->D = 0; break;
+        case 1: K[0]->D |= 4; break;
+        case 2: K[0]->Offset = 64; K[0]->Bytes -= 64; break;
+        case 3: K[0]->Bytes -= 64; break;
+        case 4: K[0]->E += 64u << 16; break;
+        case 5: K[0]->Buffer = V.H->TargetBuffer; K[0]->Bytes = V.Buf[K[0]->Buffer].Bytes; break;
+        case 6: K[0]->Buffer = V.H->StreamBuffer; K[0]->Bytes = V.Buf[K[0]->Buffer].Bytes; break;
+        case 7: K[1]->Buffer = K[0]->Buffer; K[1]->Bytes = K[0]->Bytes; K[1]->E = K[0]->E; break;
+        case 8: K[1]->A = K[0]->A; K[1]->B = K[0]->B; break;
+        default: Fill->Buffer = K[0]->Buffer; Fill->Offset = 0; Fill->Bytes = 64; Fill->A = W64RJ_P_WORD; break;
+        }
+        ((W64RJ_HEADER *)Job)->Crc32 = w64rj_crc32(0, Job + sizeof(W64RJ_HEADER), Bytes - sizeof(W64RJ_HEADER));
+        CHECK(w64rj_check(Job, Bytes, &V) == W64RJ_E_RECORD, "a kept record with %s accepted", What[m]);
+    }
+}
+
+static void TestKept(void)
+{
+    const ULONG Tex = 3, Unk = 4, All = KT_W * KT_H;
+    ULONG T, U, i, n, Got[4];
+    W64U_CAPTURE *c;
+    const W64RJ_RECORD *r;
+    KRUN k;
+
+    /* drawn over what an earlier job left: two draws, the box of tile blocks around them, the rest untouched */
+    c = KeptCapture(&T, &U);
+    KeptDraw(c, Tex, 40, 50, 70, 90);
+    KeptDraw(c, Tex, 60, 80, 100, 100);
+    n = SampleOf(c, T);
+    if (KeptRun("kept, drawn over", c, &k)) {
+        r = KeptRec(&k, KT_T);
+        CHECK(k.NKept == 1 && r != NULL && r->B == 71 && r->C == 5 && r->D == (W64RJ_K_NEEDS | W64RJ_K_WRITES) &&
+              r->E == (KT_W | KT_H << 16) && k.Info->KeptNeeds == 1 && k.Info->KeptWrites == 1, "kept: the record");
+        CHECK((k.L.V.H->Flags & W64RJ_F_WHOLE) && k.Info->PatternWhy == 0 && k.Info->Reserved == 0 &&
+              k.Info->Passes == 1 && k.Info->Drawn == 4 && k.Passes == 1, "kept: flags %x, why %x %x, %u drawn, %u "
+              "passes", k.L.V.H->Flags, k.Info->PatternWhy, k.Info->Reserved, k.Info->Drawn, k.Passes);
+        CHECK(k.Info->Draw[1].Flags == (W64RJ_D_DRAWN | W64RJ_D_OFFSCREEN) && k.Info->Draw[n].Flags == W64RJ_D_DRAWN,
+              "kept: draws %x %x", k.Info->Draw[1].Flags, k.Info->Draw[n].Flags);
+        if (r != NULL) {
+            KeptCount(&k, r, Got);
+            CHECK(Got[1] == 30 * 40 - 10 * 10 && Got[2] == 40 * 20 && Got[0] == All - 1100 - 800 && Got[3] == 0,
+                  "kept: pixels %u as before, %u and %u drawn, %u other", Got[0], Got[1], Got[2], Got[3]);
+            CHECK(k.Region[0] == (32 | 32 << 16) && k.Region[1] == (99 | 127 << 16), "kept: the region %x %x",
+                  k.Region[0], k.Region[1]);
+            CHECK(k.Filled[r->Buffer] == 0 && k.Main == 2 && k.Tex[1] == r->Buffer, "kept: sampled from its buffer");
+        }
+        Unload(&k.L);
+    }
+    /* the same frame where nothing may be kept: two passes, a job that is compared, an event cut: as before */
+    c->StepB = c->InPlace = 0;
+    c->Direct = 0;
+    if (KeptRun("kept, two passes", c, &k)) {
+        CHECK(k.Info->Passes == 2, "kept: two passes");
+        KeptNone("kept, two passes", &k, n - 1, W64RJ_PW_OFF_INIT);
+        Unload(&k.L);
+    }
+    c->StepB = c->InPlace = 1;
+    if (KeptRun("kept, not the direct path", c, &k)) {
+        KeptNone("kept, not the direct path", &k, n, W64RJ_PW_OFF_INIT);
+        Unload(&k.L);
+    }
+    c->Direct = c->Cut = 1;
+    if (KeptRun("kept, events cut", c, &k)) {
+        KeptNone("kept, events cut", &k, n, W64RJ_PW_OFF_INIT);
+        Unload(&k.L);
+    }
+    FreeCapture(c);
+
+    /* a draw at the far corner: the box ends with the target */
+    c = KeptCapture(&T, &U);
+    KeptDraw(c, U, 98, 149, 100, 150)->Srv[1][0].Format = 28;       /* (it samples another kept one) */
+    SampleOf(c, T);
+    if (KeptRun("kept, from another kept", c, &k)) {
+        r = KeptRec(&k, KT_T);
+        CHECK(k.NKept == 2 && r != NULL && r->D == (W64RJ_K_NEEDS | W64RJ_K_WRITES) && KeptRec(&k, KT_U) != NULL &&
+              KeptRec(&k, KT_U)->D == W64RJ_K_NEEDS && (k.L.V.H->Flags & W64RJ_F_WHOLE), "kept from kept: records");
+        if (r != NULL) {
+            KeptCount(&k, r, Got);
+            CHECK(Got[0] == All - 2 && Got[1] == 2 && k.Region[0] == (96 | 128 << 16) &&
+                  k.Region[1] == (KT_W - 1 | (KT_H - 1) << 16), "kept, corner: %u as before, %u drawn", Got[0], Got[1]);
+        }
+        Unload(&k.L);
+        KeptRefused(c);
+    }
+    FreeCapture(c);
+
+    /* cleared, then drawn: WRITES only, every pixel the job's, no fill; cleared only: its fill, no record */
+    for (i = 0; i < 2; i++) {
+        c = KeptCapture(&T, &U);
+        OtEvent(c, W64UMD_E_CLEAR_RTV, KT_T, KT_W, KT_H, 0.5f);
+        if (i == 0) {
+            KeptDraw(c, Tex, 40, 50, 70, 90);
+        }
+        n = SampleOf(c, T);
+        if (KeptRun(i == 0 ? "kept, cleared and drawn" : "kept, cleared only", c, &k)) {
+            r = KeptRec(&k, KT_T);
+            CHECK((k.L.V.H->Flags & W64RJ_F_WHOLE) && k.Info->Draw[n].Flags == W64RJ_D_DRAWN && k.NKept == 1 - i &&
+                  k.Main == 2, "cleared: flags %x, %u records", k.L.V.H->Flags, k.NKept);
+            if (i == 0 && r != NULL) {
+                KeptCount(&k, r, Got);
+                CHECK(k.Region[0] == 0 && k.Region[1] == (KT_W - 1 | (KT_H - 1) << 16), "cleared: the region");
+                CHECK(r->C == 5 && r->D == W64RJ_K_WRITES && Got[0] == 0 && Got[1] == 1200 && Got[3] == All - 1200 &&
+                      k.Filled[r->Buffer] == 0 && k.Tex[1] == r->Buffer, "cleared and drawn: %u %u %u %u", Got[0],
+                      Got[1], Got[2], Got[3]);
+            } else if (i == 1) {
+                CHECK(k.Filled[k.Tex[1]] == 1 && k.Passes == 0, "cleared only: filled");
+            }
+            Unload(&k.L);
+        }
+        FreeCapture(c);
+    }
+
+    /* only sampled: NEEDS, no pass, untouched; never written by a frame: not known, as before */
+    for (i = 0; i < 2; i++) {
+        c = KeptCapture(&T, &U);
+        c->Kept[1].Gen = i == 0 ? 9 : 0;
+        n = SampleOf(c, U);
+        if (KeptRun(i == 0 ? "kept, only sampled" : "never written, sampled", c, &k)) {
+            r = KeptRec(&k, KT_U);
+            if (i == 0) {
+                CHECK(k.NKept == 1 && r != NULL && r->B == 72 && r->C == 9 && r->D == W64RJ_K_NEEDS && k.Passes == 0 &&
+                      (k.L.V.H->Flags & W64RJ_F_WHOLE) && k.Info->PatternWhy == 0 && k.Info->KeptWrites == 0 &&
+                      k.Info->Draw[n].Flags == W64RJ_D_DRAWN, "only sampled: flags %x", k.L.V.H->Flags);
+                if (r != NULL) {
+                    KeptCount(&k, r, Got);
+                    CHECK(Got[0] == 64 * 40 && k.Tex[1] == r->Buffer, "only sampled: its buffer");
+                }
+            } else {
+                KeptNone("never written, sampled", &k, n, W64RJ_PW_UNKNOWN);
+            }
+            Unload(&k.L);
+        }
+        FreeCapture(c);
+    }
+
+    /* more of them than records: the rest as before */
+    c = KeptCapture(&T, &U);
+    for (i = 0; i < W64RJ_KEPT_MOST + 2; i++) {
+        n = c->Snaps;
+        NewSnap(c, 400 + i, W64C_S_UNKNOWN, 3, 87, 64, 64, 0, 0x28)->Shape = W64C_SHAPE_ONE;
+        c->Kept[c->NKept++] = (W64C_KEEP){ 400 + i, 80 + i, 1 };
+        SampleOf(c, n);
+    }
+    if (KeptRun("kept, too many", c, &k)) {
+        CHECK(k.NKept == W64RJ_KEPT_MOST && k.Info->PatternWhy == W64RJ_PW_UNKNOWN &&
+              !(k.L.V.H->Flags & W64RJ_F_WHOLE), "too many: %u records, why %x", k.NKept, k.Info->PatternWhy);
+        Unload(&k.L);
+    }
+    FreeCapture(c);
+
+    /* writes the job cannot carry: no record. 0: drawn again after it was sampled; 1: a copy into it first; 2: a copy
+       after; 3: a draw into it from content not known; 4: cleared, drawn, sampled, drawn again (its first draw and
+       sampler as before) */
+    for (i = 0; i < 5; i++) {
+        static const char *Name[] = { "kept, sampled then drawn", "kept, a copy first", "kept, a copy after",
+                                      "kept, from a stand-in", "cleared, sampled then drawn" };
+        c = KeptCapture(&T, &U);
+        if (i == 1) {
+            OtEvent(c, W64UMD_E_COPY, KT_T, KT_W, KT_H, 0);
+        } else if (i == 4) {
+            OtEvent(c, W64UMD_E_CLEAR_RTV, KT_T, KT_W, KT_H, 0.5f);
+        }
+        KeptDraw(c, i == 3 ? Unk : Tex, 40, 50, 70, 90);
+        n = SampleOf(c, T);
+        if (i == 0 || i == 4) {
+            KeptDraw(c, Tex, 0, 0, 10, 10);
+            SampleOf(c, Tex);                           /* (the last draw's target is the frame's) */
+        } else if (i == 2) {
+            OtEvent(c, W64UMD_E_COPY, KT_T, KT_W, KT_H, 0);
+        }
+        if (KeptRun(Name[i], c, &k)) {
+            if (i < 4) {
+                KeptNone(Name[i], &k, n, W64RJ_PW_OFF_INIT);
+                CHECK(k.Passes == 0 && k.Info->Draw[n - 1].Flags == W64RJ_W_ORDER << 8, "%s: %u passes, the draw %x",
+                      Name[i], k.Passes, k.Info->Draw[n - 1].Flags);
+            } else {
+                CHECK(k.NKept == 0 && k.Info->Draw[n].Flags == W64RJ_D_DRAWN && k.Filled[k.Tex[1]] == 1 &&
+                      k.Info->Draw[n + 1].Flags == W64RJ_W_ORDER << 8, "%s: %u records", Name[i], k.NKept);
+            }
+            Unload(&k.L);
+        }
+        FreeCapture(c);
+    }
+    printf("kept targets: drawn over in place, started anew, only sampled; no record where a write is not the job's\n");
+}
+
 int main(int argc, char **argv)
 {
     const char *Report = argc > 1 ? argv[1] : "/mnt/c/AkiWP/re/r152-umd1.bin";
@@ -2057,6 +2499,7 @@ int main(int argc, char **argv)
     TestCompare();
     CHECK(w64u_cc_ready() == 0, "compiler");
     TestOffscreen();
+    TestKept();
 
     f = fopen(Report, "rb");
     if (f == NULL) {

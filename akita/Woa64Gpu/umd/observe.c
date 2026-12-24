@@ -61,6 +61,10 @@ typedef struct OBJ {
     ULONG   Pitch;                      /* an opened surface's (the miniport's), 0: not known */
     ULONG   Km;                         /* a created resource's one allocation (its kernel handle), 0: not known */
     UCHAR   KmState;                    /* of Km: 0 not asked, 1 the miniport reads it (Pitch), 2 it does not */
+    UCHAR   NoKeep;                     /* a resource something we do not see may write (never in a capture's Kept) */
+    ULONG   ResAt;                      /* a view's resource: its index + 1 (good while its id is Info) */
+    ULONG   Serial, Gen;                /* a resource's: its creation's number, the frames that wrote it */
+    ULONG   Wrote, Unlisted;            /* gEpoch when last written; by something a capture does not list */
     ULONG   NextFree;
 } OBJ;
 
@@ -68,7 +72,8 @@ typedef struct VBS { ULONG Id, Stride, Offset; } VBS;
 typedef struct CBS { ULONG Id, First, Num; } CBS;
 
 /* a bound object with what draws need of it (Res: a view's resource) */
-typedef struct BOUND { ULONG Id; USHORT Cls, Format; USHORT W, Hgt; UCHAR Samples, Pad[3]; ULONG Res; } BOUND;
+typedef struct BOUND { ULONG Id; USHORT Cls, Format; USHORT W, Hgt; UCHAR Samples, Pad[3]; ULONG Res, ResAt; }
+    BOUND;
 
 typedef struct STATE {
     BOUND   Vs, Ps, Gs, Hs, Ds, Cs, Layout, Blend, Depth, Raster;
@@ -110,6 +115,8 @@ static ULONG            gOffCode, gOffCount;
 static OBJ              gObj[MAX_OBJ];
 static ULONG            gMap[MAP_SIZE];
 static ULONG            gFreeHead = NIL;
+static ULONG            gNextSerial = 1;
+static ULONG            gEpoch = 1;     /* the captured device's frame (a write counts once in each: Wrote) */
 static ULONG            gDead, gLive, gPeak, gNextId = 1, gCreated, gUntracked, gClassOverflow, gUnknown;
 
 static W64UMD_RESCLASS  gRes[MAX_RESCLS];
@@ -437,8 +444,50 @@ static BOUND Bind(const void *h)
         b.Hgt = o->Hgt;
         b.Samples = o->Samples;
         b.Res = o->Kind >= K_SRV && o->Kind <= K_UAV ? o->Info : 0;
+        b.ResAt = b.Res != 0 ? o->ResAt : 0;
     }
     return b;
+}
+
+/* a resource written on the GPU (a target drawn into, cleared or discarded, the destination of a copy or an update):
+   At its index + 1, Id its id (a view may outlive its resource). Its generation goes up once a frame, captured or
+   not. Listed: a capture has the write among its events, so a job can carry it */
+static void WroteAt(ULONG At, ULONG Id, int Listed)
+{
+    OBJ *o = At != 0 && At <= MAX_OBJ ? &gObj[At - 1] : NULL;
+
+    if (o == NULL || o->H == NULL || o->Id != Id || o->Kind != K_RES) {
+        return;
+    }
+    if (o->Wrote != gEpoch) {
+        o->Wrote = gEpoch;
+        o->Gen++;
+    }
+    if (!Listed) {
+        o->Unlisted = gEpoch;
+    }
+}
+
+/* the same, by the handle of the resource or of a view of it */
+static void WroteTo(const void *h, int Listed)
+{
+    OBJ *o = Find(h);
+
+    if (o != NULL && o->Kind == K_RES) {
+        WroteAt((ULONG)(o - gObj) + 1, o->Id, Listed);
+    } else if (o != NULL && o->Kind >= K_SRV && o->Kind <= K_UAV) {
+        WroteAt(o->ResAt, o->Info, Listed);
+    }
+}
+
+/* a draw writes the targets bound: a capture's draw names the first only */
+static void WroteTargets(const STATE *s, int Listed)
+{
+    ULONG i;
+
+    for (i = 0; i < s->Rtvs && i < 8; i++) {
+        WroteAt(s->Rtv[i].ResAt, s->Rtv[i].Res, Listed && i == 0);
+    }
 }
 
 static OBJ *ObjById(ULONG Id)
@@ -489,6 +538,8 @@ static UCHAR Clamp8(ULONG v)
 
 /* bind flags of resources the GPU writes (stream output, render target, depth stencil, unordered access) */
 #define BIND_GPU_WRITES 0xF0u
+#define BIND_RENDER_TARGET 0x20u
+#define MISC_SHARED     0x02u           /* MiscFlags: other processes may open it */
 
 static void ShadowCreate(ULONG i, const W64D_CREATERESOURCE *a, ULONG W, ULONG H)
 {
@@ -805,6 +856,8 @@ static void CreateResource(const W64D_CREATERESOURCE *a, const void *h)
         o->Info = a->BindFlags;
         o->Extra = ((ULONG)r.Usage << 24) | ((ULONG)r.Samples << 16) | ((ULONG)Clamp8(a->MipLevels) << 8) |
                    Clamp8(a->ArraySize);
+        o->Serial = gNextSerial++;
+        o->NoKeep = (a->MiscFlags & MISC_SHARED) != 0 || a->pPrimaryDesc != NULL;
         if (gO.KmNote != NULL) {
             gO.KmNote(&o->Km);          /* (the rasterizer's CreateResource follows) */
         }
@@ -843,6 +896,8 @@ static void OpenResource(void *hDev, const W64D_OPENRESOURCE *a, const void *h)
     if (o != NULL) {
         o->Cls = c;
         o->Dim = 0xFF;
+        o->Serial = gNextSerial++;
+        o->NoKeep = 1;                  /* (written by its owner) */
         if (Km != 0) {
             o->W = (USHORT)W;
             o->Hgt = (USHORT)H;
@@ -883,6 +938,10 @@ static void CreateView(UCHAR Kind, const void *Res, ULONG Format, ULONG Dim, ULO
             o->Hgt = r->Hgt;
             o->Samples = r->Samples;
             o->Extra = r->Extra;
+            o->ResAt = (ULONG)(r - gObj) + 1;
+            if (Kind == K_UAV) {
+                r->NoKeep = 1;          /* (what a shader writes through the view is not seen) */
+            }
         }
     }
 }
@@ -1426,6 +1485,7 @@ static void CountDraw(DEV *d, UCHAR Kind, ULONG A, ULONG B, ULONG C, ULONG D)
     W64UMD_EVENT *e;
     ULONG i;
 
+    WroteTargets(s, 1);
     gDraws++;
     d->Draws++;
     if (Kind == W64UMD_E_DRAW_INDEXED || Kind == W64UMD_E_DRAW_INDEXED_INSTANCED) {
@@ -1812,6 +1872,59 @@ static void CaptureFree(void)
     gCapt = NULL;
 }
 
+/* resource Id into the capture's Kept, with its generation before this frame, when all that writes it is seen */
+static void CaptureKeep(W64U_CAPTURE *c, ULONG Id)
+{
+    const OBJ *o;
+    W64C_KEEP *q;
+    ULONG i;
+
+    for (i = 0; i < c->NKept; i++) {
+        if (c->Kept[i].Id == Id) {
+            return;
+        }
+    }
+    o = c->NKept < W64C_KEPT ? ObjById(Id) : NULL;
+    if (o == NULL || o->Kind != K_RES || o->Dim != 3 || !(o->Info & BIND_RENDER_TARGET) || o->NoKeep ||
+        o->Unlisted == gEpoch || (o->Extra & 0xFFFFFFu) != W64C_SHAPE_ONE) {
+        return;
+    }
+    q = &c->Kept[c->NKept++];
+    q->Id = Id;
+    q->Serial = o->Serial;
+    q->Gen = o->Gen - (o->Wrote == gEpoch);
+}
+
+/* the targets the frame wrote, then the textures its pixel shaders sample whose content nothing holds */
+static void CaptureKept(W64U_CAPTURE *c)
+{
+    ULONG i, k, m;
+
+    for (i = 0; i < c->Draws; i++) {
+        for (k = 0; k < i && c->Draw[k].RtId != c->Draw[i].RtId; k++) {
+        }
+        if (k == i && c->Draw[i].RtId != 0) {
+            CaptureKeep(c, c->Draw[i].RtId);
+        }
+    }
+    for (m = 0; m < c->Snaps; m++) {
+        const W64C_SNAP *p = &c->Snap[m];
+        int Sampled = 0;
+
+        if (p->Status != W64C_S_UNKNOWN || p->Dim != 3 || !(p->Bind & BIND_RENDER_TARGET)) {
+            continue;
+        }
+        for (i = 0; i < c->Draws && !Sampled; i++) {
+            for (k = 0; k < 16 && !Sampled && c->Draw[i].Kind <= W64UMD_E_DRAW_INSTANCED; k++) {
+                Sampled = c->Draw[i].Srv[1][k].Snap == m;
+            }
+        }
+        if (Sampled) {
+            CaptureKeep(c, p->Id);
+        }
+    }
+}
+
 /* a present of the captured device while capturing: the frame is complete (or empty: the next one, then) */
 static void CaptureEnd(void *hDev)
 {
@@ -1878,6 +1991,7 @@ static void CaptureEnd(void *hDev)
             p->Pitch = o->Pitch;
         }
     }
+    CaptureKept(c);
     /* the surfaces the frame read, for the miniport to copy now (step A2) */
     for (i = 0; i < c->Snaps; i++) {
         if (c->Snap[i].Status != W64C_S_SURFACE) {
@@ -1947,17 +2061,23 @@ static void LoopSend(void *hDev)
 
 static void Present(void *hDev)
 {
+    int Captured;
+
     gFrames++;
     if (gCapDev == NULL || gCapDev != hDev) {
         return;
     }
-    if (gRp == W64U_RP_CAPTURING && gCaptDev == hDev) {
+    Captured = gRp == W64U_RP_CAPTURING && gCaptDev == hDev;
+    if (Captured) {
         ULONG64 t = Now();
         CaptureEnd(hDev);
         if (gCapt != NULL) {
             gCaptUs += Now() - t;
             gCapt->CaptureUs = (ULONG)gCaptUs;
         }
+    }
+    gEpoch++;                           /* (before the lock is let go below: writes from then on: the next frame's) */
+    if (Captured) {
         if (gDirect && gRp == W64U_RP_ARMED && gO.BuiltWait != NULL) {
             /* the direct path: the compile thread builds the job now (after the frame's shaders), this present
                waits for it and sends it below; the lock is not held meanwhile (the builder takes it) */
@@ -1985,6 +2105,7 @@ static void Present(void *hDev)
                 gCaptDev = hDev;
                 gCaptUs = 0;
                 gRp = W64U_RP_CAPTURING;
+                gEpoch++;               /* (what another thread wrote since the present is not in the capture) */
             } else {
                 gRpWhy = 9;
                 gRp = W64U_RP_FAILED;
@@ -2329,7 +2450,22 @@ static void ObserveDevice(ULONG s, const ULONG64 *Args)
     case W64D_DRAW_INSTANCED:
         CountDraw(d, W64UMD_E_DRAW_INSTANCED, U(1), U(3), 0, U(2));
         break;
+    case W64D_DRAW_AUTO:
+    case W64D_DRAW_INDEXED_INDIRECT:
+    case W64D_DRAW_INDIRECT:
+        WroteTargets(st, 0);
+        break;
+    case W64D_GEN_MIPS:
+    case W64D_RESOLVE:
+    case W64D_CONVERT:
+    case W64D_CONVERT_REGION:
+        WroteTo(A(1), 0);
+        break;
+    case W64D_CLEAR_VIEW:                           /* (hDevice, the view's type, hView, ...) */
+        WroteTo(A(2), 0);
+        break;
     case W64D_CLEAR_RTV:
+        WroteTo(A(1), 1);
         Event(hDev, W64UMD_E_CLEAR_RTV, IdOf(A(1), NULL), 0, 0, 0);
         if (gRp == W64U_RP_CAPTURING && gCaptDev == hDev) {
             ULONG64 t = Now();
@@ -2341,6 +2477,7 @@ static void ObserveDevice(ULONG s, const ULONG64 *Args)
         Event(hDev, W64UMD_E_CLEAR_DSV, IdOf(A(1), NULL), U(2), 0, 0);
         break;
     case W64D_COPY:
+        WroteTo(A(1), 1);
         Event(hDev, W64UMD_E_COPY, IdOf(A(1), NULL), IdOf(A(2), NULL), 0, 0);
         if (gRp == W64U_RP_CAPTURING && gCaptDev == hDev) {
             CaptureCopyFrom(CaptureWrite(W64UMD_E_COPY, A(1), 0), A(2), 0, 0, 0, NULL);
@@ -2350,6 +2487,7 @@ static void ObserveDevice(ULONG s, const ULONG64 *Args)
         }
         break;
     case W64D_COPY_REGION:
+        WroteTo(A(1), 1);
         Event(hDev, W64UMD_E_COPY_REGION, IdOf(A(1), NULL), IdOf(A(6), NULL), U(2), U(7));
         if (gRp == W64U_RP_CAPTURING && gCaptDev == hDev) {
             CaptureCopyFrom(CaptureWrite(W64UMD_E_COPY_REGION, A(1), 0), A(6), U(2) | U(5) | U(7), U(3), U(4),
@@ -2361,6 +2499,7 @@ static void ObserveDevice(ULONG s, const ULONG64 *Args)
         break;
     case 0:                                         /* DefaultConstantBufferUpdateSubresourceUP */
     case W64D_UPDATE_UP:
+        WroteTo(A(1), 1);
         Event(hDev, W64UMD_E_UPDATE, IdOf(A(1), NULL), U(2), s, 0);
         if (gRp == W64U_RP_CAPTURING && gCaptDev == hDev) {
             CaptureWrite(W64UMD_E_UPDATE, A(1), 0);
@@ -2385,6 +2524,7 @@ static void ObserveDevice(ULONG s, const ULONG64 *Args)
         Event(hDev, W64UMD_E_MAP_DISCARD, IdOf(A(1), NULL), U(2), s, 0);
         break;
     case W64D_DISCARD:
+        WroteTo(A(2), 1);
         Event(hDev, W64UMD_E_DISCARD, IdOf(A(2), NULL), U(1), 0, 0);
         if (gRp == W64U_RP_CAPTURING && gCaptDev == hDev) {
             CaptureWrite(W64UMD_E_DISCARD, A(2), A(3) != NULL ? U(4) : 0);
@@ -2410,6 +2550,11 @@ void w64u_observe(ULONG Slot, const ULONG64 *Args)
         /* DXGI_DDI_ARG_PRESENT / PRESENT1: hDevice first */
         if (A(0) != NULL) {
             Present(*(void *const *)A(0));
+        }
+    } else if (Slot == W64U_OBS_DXGI + W64D_DXGI_BLT || Slot == W64U_OBS_DXGI + W64D_DXGI_BLT1) {
+        /* DXGI_DDI_ARG_BLT / BLT1: hDevice, hDstResource first */
+        if (A(0) != NULL) {
+            WroteTo(((void *const *)A(0))[1], 0);
         }
     } else if (Slot == W64U_OBS_DXGI + W64D_DXGI_ROTATE) {
         /* DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES { hDevice, pResources, Resources }: after a flip the swap chain's
@@ -2439,6 +2584,7 @@ void w64u_observe(ULONG Slot, const ULONG64 *Args)
                 if (q[i] == NULL) {
                     continue;
                 }
+                q[i]->NoKeep = 1;                       /* (its content is another buffer's after each flip) */
                 if (i + 1 == r->Resources) {
                     q[i]->Km = q[0] != NULL ? Km0 : W64U_KM_NONE;
                     q[i]->KmState = q[0] != NULL ? St0 : 2;

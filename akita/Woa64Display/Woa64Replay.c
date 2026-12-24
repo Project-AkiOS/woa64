@@ -289,7 +289,27 @@ typedef struct _RPL_GPU {
     BOOLEAN     Fresh[W64RJ_BUFFERS_MOST];      /* made, not yet cleaned whole (its zeroes may be in the caches) */
     W64CSF_BO   Tgt[4];                         /* W64RJ_F_INPLACE: one target for each flip buffer (gBase's slot);
                                                    it is in Bo[] while a job into that buffer runs */
+    W64CSF_BO   Off[W64RJ_KEPT_MOST];           /* W64RJ_R_KEPT: the frames' other targets, kept between jobs
+                                                   (gOff's slot); in Bo[] while a job that names it runs */
 } RPL_GPU;
+
+/* W64RJ_R_KEPT: what RPL_GPU.Off[slot] holds: the content of the sending process's resource (Id, Serial) as the
+   jobs drew it, of generation Gen (-1: none, or a job is writing it). The sender counts a generation for every
+   frame that wrote the resource; ours follows only through whole jobs that carried the writes */
+#define RPL_OFF_BYTES_MOST  0x2000000u          /* of all of them (the space holds the jobs' buffers too) */
+static struct {
+    ULONG   Id, Serial, Bytes;
+    LONG    Gen;
+    ULONG64 Us;                                 /* last named by a job */
+} gOff[W64RJ_KEPT_MOST];
+static PEPROCESS gOffProcess;                   /* whose resources they are (a key only) */
+static LONGLONG  gOffProcessTime, gSurfProcessTime;    /* ... with its creation time (an address comes again) */
+static volatile LONG gOffDrop;                  /* a shown frame was found off: none of them is trusted any more */
+static struct {
+    ULONG   Records, Needs, Valid, NoSlot, GenOff, Fresh, Started, Advanced, Lost, Evicted, Jobs, JobsMissing;
+    LONG    GenSeen[8];                         /* the first generations apart: ours, the job's */
+    ULONG   Sent, SentNeeds, SentWrites;        /* as the jobs' INFO counts them */
+} gOffStat;
 
 static RPL_GPU          gKeep;
 
@@ -981,6 +1001,7 @@ NTSTATUS W64ReplayMark(const DXGKARG_ESCAPE *p, ULONG Size, BOOLEAN User, ULONG6
         gSurf[i].PinStatus = STATUS_PENDING;
     }
     gSurfProcess = PsGetCurrentProcess();
+    gSurfProcessTime = PsGetProcessCreateTimeQuadPart(gSurfProcess);
     gSurfProcessId = PsGetCurrentProcessId();
     /* their pages, from the addresses the UMD's locks gave (the cycle was reset: no reader, nothing pinned) */
     KeEnterCriticalRegion();
@@ -1349,6 +1370,7 @@ VOID W64DirectCheck(const UCHAR *Ref, ULONG Pitch)
         for (k = 0; k < RPL_BASES; k++) {
             InterlockedExchange(&gTgt[k].Flips, -1);        /* (kept targets start again from the rasterizer's) */
         }
+        InterlockedExchange(&gOffDrop, 1);      /* (and the other targets from their next clear: the next job) */
     }
     if (Different > gDir.CheckedWorst) {
         RtlCopyMemory(gChkWorstBox, gChkBox, sizeof(gChkBox));
@@ -2155,6 +2177,10 @@ static VOID GpuClose(RPL_GPU *G)
             }
             gTgtPic[k].Cpu = NULL;
         }
+        for (k = 0; k < W64RJ_KEPT_MOST; k++) {
+            RtlZeroMemory(&gOff[k], sizeof(gOff[k]));   /* (the other targets' buffers go with the space too) */
+            gOff[k].Gen = -1;
+        }
     }
     if (G == &gKeep && G->Vm != NULL) {
         ULONG i;
@@ -2391,6 +2417,11 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
     ULONG i, Files = 0, TargetBytes = 0, Verdict = 0, Bb = ~0u;
     LONG Slot = -1, HeldFlips = 0, TgtFlipsWas = -1;
     BOOLEAN InPlace = FALSE, Swapped = FALSE, TgtValid = FALSE;
+    const W64RJ_RECORD *KRec[W64RJ_KEPT_MOST];
+    ULONG KSlot[W64RJ_KEPT_MOST], NK = 0, KMissing = 0;
+    BOOLEAN KValid[W64RJ_KEPT_MOST];
+    ULONG64 KVa[W64RJ_KEPT_MOST];
+    W64CSF_BO KTmp;
     PVOID SlotAlloc = NULL;
     ULONG64 TgtVa = 0;
     W64CSF_BO TgtTmp;
@@ -2551,6 +2582,126 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
         Res.Status = STATUS_NOT_SUPPORTED;
         goto Done;
     }
+    /* the frame's other targets that live on between jobs (W64RJ_R_KEPT): their kept buffers into the job's */
+    if (Keep && G == &gKeep) {
+        const UCHAR *P = V.Rec;
+        ULONG k, s;
+
+        if (gOffProcess != gSurfProcess || gOffProcessTime != gSurfProcessTime ||
+            InterlockedExchange(&gOffDrop, 0) != 0) {
+            for (s = 0; s < W64RJ_KEPT_MOST; s++) {
+                gOff[s].Gen = -1;                   /* (another process's resources: none of these) */
+                gOff[s].Id = gOff[s].Serial = 0;
+            }
+            gOffProcess = gSurfProcess;
+            gOffProcessTime = gSurfProcessTime;
+        }
+        for (k = 0; k < H->Records; k++) {
+            const W64RJ_RECORD *Kr = (const W64RJ_RECORD *)P;
+
+            P += sizeof(*Kr) + (Kr->Type == W64RJ_R_DATA || Kr->Type == W64RJ_R_INFO ? (((ULONG64)Kr->Bytes + 7) & ~7ull) : 0);
+            if (Kr->Type != W64RJ_R_KEPT) {
+                continue;
+            }
+            if (!Direct || NK == W64RJ_KEPT_MOST || Kr->Buffer >= H->Buffers || Kr->Buffer == H->TargetBuffer ||
+                Kr->Buffer == H->StreamBuffer) {
+                /* (not the direct path after all, or not a record of ours: its buffer is the job's own, without
+                   the earlier content) */
+                KMissing += (Kr->D & W64RJ_K_NEEDS) != 0;
+                continue;
+            }
+            gOffStat.Records++;
+            gOffStat.Needs += (Kr->D & W64RJ_K_NEEDS) != 0;
+            for (s = 0; s < W64RJ_KEPT_MOST && (gOff[s].Id != Kr->A || gOff[s].Serial != Kr->B); s++) {
+            }
+            if (s == W64RJ_KEPT_MOST && !(Kr->D & W64RJ_K_NEEDS)) {
+                /* started by this job: the slot longest not named, none of this job's */
+                ULONG q, j, Total = 0;
+
+                for (q = 0; q < W64RJ_KEPT_MOST; q++) {
+                    for (j = 0; j < NK && KSlot[j] != q; j++) {
+                    }
+                    if (j == NK && (s == W64RJ_KEPT_MOST || gOff[q].Us < gOff[s].Us)) {
+                        s = q;
+                    }
+                }
+                if (s != W64RJ_KEPT_MOST) {
+                    gOffStat.Evicted += gOff[s].Id != 0;
+                    gOff[s].Id = Kr->A;
+                    gOff[s].Serial = Kr->B;
+                    gOff[s].Gen = -1;
+                    /* (room: the others longest not named go while all of them are too much) */
+                    for (;;) {
+                        ULONG Old = W64RJ_KEPT_MOST;
+
+                        Total = Kr->Bytes;
+                        for (q = 0; q < W64RJ_KEPT_MOST; q++) {
+                            for (j = 0; j < NK && KSlot[j] != q; j++) {
+                            }
+                            if (j != NK) {
+                                Total += KRec[j]->Bytes;    /* (this job's: its buffer is in Bo[] now) */
+                                continue;
+                            }
+                            if (q == s || G->Off[q].Bytes == 0) {
+                                continue;
+                            }
+                            Total += (ULONG)G->Off[q].Bytes;
+                            if (j == NK && (Old == W64RJ_KEPT_MOST || gOff[q].Us < gOff[Old].Us)) {
+                                Old = q;
+                            }
+                        }
+                        if (Total <= RPL_OFF_BYTES_MOST || Old == W64RJ_KEPT_MOST) {
+                            break;
+                        }
+                        (VOID)w64csf_bo_free(&G->If, G->Vm, G->Off[Old].GpuVa);
+                        RtlZeroMemory(&G->Off[Old], sizeof(G->Off[Old]));
+                        RtlZeroMemory(&gOff[Old], sizeof(gOff[Old]));
+                        gOff[Old].Gen = -1;
+                        gOffStat.Evicted++;
+                    }
+                }
+            }
+            if (s == W64RJ_KEPT_MOST) {
+                gOffStat.NoSlot++;
+                KMissing += (Kr->D & W64RJ_K_NEEDS) != 0;
+                continue;
+            }
+            for (i = 0; i < NK && KSlot[i] != s; i++) {
+            }
+            if (i != NK) {
+                KMissing++;                         /* (one resource named twice: not a job of ours) */
+                continue;
+            }
+            KRec[NK] = Kr;
+            KSlot[NK] = s;
+            KValid[NK] = gOff[s].Gen >= 0 && gOff[s].Gen == (LONG)Kr->C && G->Off[s].Bytes >= Kr->Bytes;
+            KVa[NK] = G->Off[s].GpuVa;
+            if (Kr->D & W64RJ_K_NEEDS) {
+                if (KValid[NK]) {
+                    gOffStat.Valid++;
+                } else {
+                    if (gOffStat.GenOff < 4) {
+                        gOffStat.GenSeen[gOffStat.GenOff * 2] = gOff[s].Gen;
+                        gOffStat.GenSeen[gOffStat.GenOff * 2 + 1] = (LONG)Kr->C;
+                    }
+                    gOffStat.GenOff++;
+                    KMissing++;
+                }
+            }
+            gOff[s].Gen = -1;                       /* (written from here, or its buffer made anew) */
+            gOff[s].Us = Us();
+            KTmp = G->Bo[Kr->Buffer];
+            G->Bo[Kr->Buffer] = G->Off[s];
+            G->Off[s] = KTmp;
+            NK++;
+        }
+        gOffStat.Jobs += NK != 0 || KMissing != 0;
+        if (A1 != NULL) {
+            gOffStat.Sent += A1->Kept;
+            gOffStat.SentNeeds += A1->KeptNeeds;
+            gOffStat.SentWrites += A1->KeptWrites;
+        }
+    }
     for (i = 0; i < H->Buffers; i++) {
         /* (a kept buffer not used by this job stays for the next: B0 r161, one-pass and two-pass replays freeing
            and making each other's 18 MB buffers took much of the set-up) */
@@ -2578,6 +2729,23 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
         Wc[i] = (Snap && Surf[i] != NULL && i != H->TargetBuffer && i != H->StreamBuffer) || i == Bb;
         Ld.Kept[i] = Keep && G->Bo[i].Bytes != 0;
         Status = GpuBuffer(G, i, V.Buf[i].Bytes, (V.Buf[i].Flags & W64RJ_B_EXECUTE) ? W64CSF_BO_EXECUTE : 0, !Wc[i]);
+        if (Status == STATUS_QUOTA_EXCEEDED || Status == STATUS_INSUFFICIENT_RESOURCES || Status == STATUS_NO_MEMORY) {
+            ULONG q, j;
+
+            /* no room: the other targets no record of this job names go, and once more */
+            for (q = 0; q < W64RJ_KEPT_MOST; q++) {
+                for (j = 0; j < NK && KSlot[j] != q; j++) {
+                }
+                if (j == NK && G->Off[q].Bytes != 0) {
+                    (VOID)w64csf_bo_free(&G->If, G->Vm, G->Off[q].GpuVa);
+                    RtlZeroMemory(&G->Off[q], sizeof(G->Off[q]));
+                    RtlZeroMemory(&gOff[q], sizeof(gOff[q]));
+                    gOff[q].Gen = -1;
+                    gOffStat.Evicted++;
+                }
+            }
+            Status = GpuBuffer(G, i, V.Buf[i].Bytes, (V.Buf[i].Flags & W64RJ_B_EXECUTE) ? W64CSF_BO_EXECUTE : 0, !Wc[i]);
+        }
         Ld.Kept[i] = Ld.Kept[i] && !G->Fresh[i];
         O->BuffersUs += (ULONG)(Us() - Tq);
         if (!NT_SUCCESS(Status)) {
@@ -2589,6 +2757,13 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
         }
         Cpu[i] = (UCHAR *)G->Bo[i].Cpu;
         Va[i] = G->Bo[i].GpuVa;
+    }
+    for (i = 0; i < NK; i++) {
+        if (KValid[i] && (G->Bo[KRec[i]->Buffer].GpuVa != KVa[i] || G->Fresh[KRec[i]->Buffer])) {
+            KValid[i] = FALSE;                      /* (made anew: what it held is gone) */
+            gOffStat.Fresh++;
+            KMissing += (KRec[i]->D & W64RJ_K_NEEDS) != 0;
+        }
     }
     for (i = 0; i < H->Buffers; i++) {
         if (Alias[i]) {
@@ -2799,9 +2974,35 @@ static VOID RplRun(UCHAR *Job, ULONG Bytes, BOOLEAN Loop, RPL_OUT *O)
     O->ReadUs = (ULONG)(Us() - T1);
 
 Done:
+    for (i = 0; i < NK; i++) {
+        /* the other targets go back to their slots, a generation on when the job carried the frame's writes */
+        const W64RJ_RECORD *Kr = KRec[i];
+        /* (a surface not read, or one that moved under the GPU, gave a draw into it something else: not the
+           frame's content either; a job with a target missing may have drawn from that one into this) */
+        BOOLEAN Good = !Failed && Res.Stage == W64RJ_S_DONE && (KValid[i] || !(Kr->D & W64RJ_K_NEEDS)) &&
+                       G->Bo[Kr->Buffer].Bytes >= Kr->Bytes && KMissing == 0 && O->SurfRead >= O->SurfWanted &&
+                       O->ImportMoved == 0;
+
+        if (KValid[i] && !Failed && G->Bo[Kr->Buffer].Bytes >= Kr->Bytes &&
+            (T1 == 0 || !(Kr->D & W64RJ_K_WRITES))) {
+            gOff[KSlot[i]].Gen = (LONG)Kr->C;   /* (not written: never submitted, or only read: as it was) */
+        } else if (Good && (Kr->D & W64RJ_K_WRITES)) {
+            gOff[KSlot[i]].Gen = (LONG)((Kr->C + 1) & 0x7FFFFFFF);
+            gOffStat.Advanced++;
+            gOffStat.Started += !(Kr->D & W64RJ_K_NEEDS);
+        } else {
+            gOff[KSlot[i]].Gen = -1;
+            gOffStat.Lost++;
+        }
+        gOff[KSlot[i]].Bytes = Kr->Bytes;
+        KTmp = G->Bo[Kr->Buffer];
+        G->Bo[Kr->Buffer] = G->Off[KSlot[i]];
+        G->Off[KSlot[i]] = KTmp;
+    }
+    gOffStat.JobsMissing += KMissing != 0;
     if (Swapped) {
         /* the target goes back to its slot; what it holds is that flip's picture when the whole frame was drawn */
-        if (!Failed && Res.Stage == W64RJ_S_DONE && (H->Flags & W64RJ_F_WHOLE) != 0) {
+        if (!Failed && Res.Stage == W64RJ_S_DONE && (H->Flags & W64RJ_F_WHOLE) != 0 && KMissing == 0) {
             gTgtHow[Slot] = (TgtValid ? 1u : 0) | (O->SurfWanted != 0 ? 4u : 0);
             gTgtFrame[Slot] = O->Frame;
             gTgtPic[Slot].Cpu = (const UCHAR *)G->Bo[H->TargetBuffer].Cpu;
@@ -2828,7 +3029,9 @@ Done:
     Tp = Us();
     if (Direct) {
         /* the direct path: the target is the frame's picture, or the rasterizer's stays; nothing is compared */
-        BOOLEAN Ok = !Failed && Res.Stage == W64RJ_S_DONE && Target != NULL && (H->Flags & W64RJ_F_WHOLE) != 0;
+        /* (a kept other target that was not there: the picture is not the frame's) */
+        BOOLEAN Ok = !Failed && Res.Stage == W64RJ_S_DONE && Target != NULL && (H->Flags & W64RJ_F_WHOLE) != 0 &&
+                     KMissing == 0;
 
         gDir.Target = Target;
         gDir.Width = H->TargetWidth;
@@ -3116,6 +3319,14 @@ static VOID LoopSummary(VOID)
             }
         }
         Say(&T, ")\r\n");
+        Say(&T, "  other targets kept between jobs: records %u (reading their earlier content %u: there %u, another "
+            "generation %u, buffer made anew %u; no slot %u), started by a job %u, a generation on %u, lost %u, "
+            "put out for room %u; jobs with them %u, of them not the frame's picture %u; first generations apart "
+            "(ours/the job's): %d/%d %d/%d %d/%d %d/%d; the jobs' own counts %u, reading %u, writing %u\r\n", gOffStat.Records, gOffStat.Needs, gOffStat.Valid,
+            gOffStat.GenOff, gOffStat.Fresh, gOffStat.NoSlot, gOffStat.Started, gOffStat.Advanced, gOffStat.Lost,
+            gOffStat.Evicted, gOffStat.Jobs, gOffStat.JobsMissing, gOffStat.GenSeen[0], gOffStat.GenSeen[1],
+            gOffStat.GenSeen[2], gOffStat.GenSeen[3], gOffStat.GenSeen[4], gOffStat.GenSeen[5], gOffStat.GenSeen[6],
+            gOffStat.GenSeen[7], gOffStat.Sent, gOffStat.SentNeeds, gOffStat.SentWrites);
         Say(&T, "  checked frames off, by how the picture came about (+1 target drawn over as it was, +4 surfaces "
             "read): 0: %u 1: %u 4: %u 5: %u; the first (frame in/out how):", gChkOffHow[0], gChkOffHow[1],
             gChkOffHow[4], gChkOffHow[5]);

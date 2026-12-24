@@ -127,6 +127,11 @@ SLOT(pfnDynamicIABufferUnmap, W64D_DYN_IA_UNMAP);           SLOT(pfnDynamicConst
 SLOT(pfnDynamicResourceUnmap, W64D_DYN_RES_UNMAP);          SLOT(pfnStagingResourceMap, W64D_STAGING_MAP);
 SLOT(pfnStagingResourceUnmap, W64D_STAGING_UNMAP);          SLOT(pfnResourceMap, W64D_RESOURCE_MAP);
 SLOT(pfnResourceUnmap, W64D_RESOURCE_UNMAP);
+SLOT(pfnDrawAuto, W64D_DRAW_AUTO);                          SLOT(pfnGenMips, W64D_GEN_MIPS);
+SLOT(pfnResourceResolveSubresource, W64D_RESOLVE);          SLOT(pfnResourceConvert, W64D_CONVERT);
+SLOT(pfnResourceConvertRegion, W64D_CONVERT_REGION);        SLOT(pfnClearView, W64D_CLEAR_VIEW);
+SLOT(pfnDrawIndexedInstancedIndirect, W64D_DRAW_INDEXED_INDIRECT);
+SLOT(pfnDrawInstancedIndirect, W64D_DRAW_INDIRECT);
 _Static_assert(sizeof(D3DWDDM1_3DDI_DEVICEFUNCS) / 8 >= W64D_SLOTS_OBSERVED, "observed slots");
 _Static_assert(offsetof(D3DWDDM2_2DDI_DEVICEFUNCS, pfnDefaultConstantBufferUpdateSubresourceUP) == 0, "slot 0");
 _Static_assert(offsetof(DXGI1_3_DDI_BASE_FUNCTIONS, pfnPresent) / 8 == W64D_DXGI_PRESENT, "Present");
@@ -134,6 +139,7 @@ _Static_assert(offsetof(DXGI1_3_DDI_BASE_FUNCTIONS, pfnPresent1) / 8 == W64D_DXG
 _Static_assert(offsetof(DXGI1_3_DDI_BASE_FUNCTIONS, pfnRotateResourceIdentities) / 8 == W64D_DXGI_ROTATE, "Rotate");
 _Static_assert(offsetof(DXGI1_3_DDI_BASE_FUNCTIONS, pfnBlt) / 8 == W64D_DXGI_BLT, "Blt");
 _Static_assert(offsetof(DXGI1_3_DDI_BASE_FUNCTIONS, pfnBlt1) / 8 == W64D_DXGI_BLT1, "Blt1");
+_Static_assert(offsetof(DXGI_DDI_ARG_BLT, hDstResource) == 8 && offsetof(DXGI_DDI_ARG_BLT1, hDstResource) == 8, "BLT");
 _Static_assert(offsetof(DXGI_DDI_ARG_PRESENT, hDevice) == 0, "PRESENT");
 _Static_assert(offsetof(DXGI_DDI_ARG_PRESENT1, hDevice) == 0, "PRESENT1");
 

@@ -14,7 +14,8 @@
  *  5. the replay's capture (step A1): shadows of what the process gives the rasterizer (initial data, a Map seen
  *     after it returns and copied at its Unmap, UpdateSubresourceUP whole and in a box, CopyRegion with its box on
  *     the stack, Copy), the frame after the arming one captured draw by draw with a snapshot per resource version,
- *     the compiled shaders' sources kept for the build, the miniport told which frame it was.
+ *     the compiled shaders' sources kept for the build, the miniport told which frame it was;
+ *  7. ("kept") the generations of the targets kept between jobs, over frames captured and not.
  */
 #define _GNU_SOURCE
 #include <pthread.h>
@@ -485,6 +486,150 @@ static int LoopMain(void)
     return gFail != 0;
 }
 
+/* -------------------------------------------------------------------------------------------------------------- */
+/* 7: the targets kept between jobs (run as "observe_test kept"): some frames captured; what each capture's Kept
+   says of a target against the frames that wrote it, by every kind of write, before it                             */
+
+#define KEPT_FRAMES 40u
+static ULONG gKeptN, gKeptWant[KEPT_FRAMES], gKeptIn[KEPT_FRAMES], gKeptSerial[2], gKeptId[2], gKeptOther[4];
+
+static ULONG KeptBuild(const W64U_CAPTURE *Cap, void *Out, ULONG Size, ULONG *Why)
+{
+    ULONG i, k, f = Cap->Frame, New = f >= KEPT_FRAMES / 2, Found = 0;
+
+    for (i = 0; i < Cap->NKept; i++) {
+        for (k = 0; k < 4; k++) {
+            CHECK(Cap->Kept[i].Id != gKeptOther[k], "frame %u: resource %u must not be kept", f, k);
+        }
+        if (Cap->Kept[i].Id == gKeptId[New]) {
+            Found++;
+            CHECK(f < KEPT_FRAMES && Cap->Kept[i].Gen == gKeptWant[f], "frame %u: generation %u, want %u", f,
+                  Cap->Kept[i].Gen, gKeptWant[f]);
+            CHECK(gKeptSerial[New] == 0 || gKeptSerial[New] == Cap->Kept[i].Serial, "frame %u: serial %u", f,
+                  Cap->Kept[i].Serial);
+            gKeptSerial[New] = Cap->Kept[i].Serial;
+        }
+    }
+    CHECK(f < KEPT_FRAMES && Found == gKeptIn[f], "frame %u: %u entries of the target, want %u", f, Found, gKeptIn[f]);
+    __atomic_add_fetch(&gKeptN, 1, __ATOMIC_RELAXED);
+    *Why = 0;
+    memset(Out, 0xA5, 64);
+    return Size >= 64 ? 64 : 0;
+}
+
+static LONG KeptSend(void *hDevice, const void *Job, ULONG Bytes, ULONG Why, ULONG Frame, ULONG CaptureUs,
+                     ULONG BuildUs, ULONG SendUs)
+{
+    (void)hDevice; (void)Job; (void)Bytes; (void)Why; (void)Frame; (void)CaptureUs; (void)BuildUs; (void)SendUs;
+    return W64UMD_JOB_ACCEPTED;
+}
+
+static int KeptMain(void)
+{
+    W64U_OBS_PLATFORM O;
+    W64D_MIPINFO Mip = { 1080, 2400, 1, 0, 0, 0 }, TMip = { 256, 128, 1, 0, 0, 0 };
+    W64D_CREATERESOURCE Rt, Off, Shared, Uav;
+    W64D_CREATEVIEW V;
+    char hRt[8], hRtv[8], hT[8], hTRtv[8], hTSrv[8], hS[8], hSRtv[8], hA[8], hAUav[8], hARtv[8], hM[8], hMRtv[8];
+    float Colour[4] = { 0, 0, 0, 1 };
+    ULONG f, i, Gen = 0;
+    struct { void *hDevice; } Present = { gDevA };
+
+    memset(&O, 0, sizeof(O));
+    O.Micros = Micros;
+    O.Alloc = Alloc;
+    O.Free = Free;
+    O.StartWorker = StartWorker;
+    O.Wake = Wake;
+    O.Wait = Wait;
+    O.Compile = Compile;
+    O.UptimeMs = UptimeMs;
+    O.Build = KeptBuild;
+    O.ReplayAfterMs = 1000;
+    O.SendJob = KeptSend;
+    O.Config = W64UMD_CFG_REPLAY_LOOP | W64UMD_CFG_REPLAY_KEEP | (2u << 8);
+    w64u_observe_init(&O);
+    for (i = 0; i < DEV_SLOTS; i++) {
+        gTable[i] = (void *)Fake;
+    }
+    for (i = 0; i < W64U_DXGI_WRAP; i++) {
+        gDxgi[i] = (void *)Fake;
+    }
+    CHECK(w64u_wrap_device(IFACE, gTable, DEV_SLOTS, 99) == 0 && w64u_wrap_dxgi(gDxgi, W64U_DXGI_WRAP) == 0, "wrap");
+    CHECK(w64u_device_add(gDevA, (void *)1, (void *)2, (void *)3), "device A");
+    memset(&Rt, 0, sizeof(Rt));
+    Rt.pMipInfoList = &Mip; Rt.ResourceDimension = 3; Rt.BindFlags = 0x28; Rt.Format = 87;
+    Rt.SampleCount = 1; Rt.MipLevels = 1; Rt.ArraySize = 1;
+    Off = Rt; Off.pMipInfoList = &TMip;
+    Shared = Off; Shared.MiscFlags = 2;
+    Uav = Off; Uav.BindFlags = 0xA8;
+    memset(&V, 0, sizeof(V));
+    V.Format = 87; V.ResourceDimension = 3;
+#define VIEW(slot, res, view) (V.hDrvResource = (res), C(slot, gDevA, &V, (view), 0))
+    C(W64D_CREATE_RESOURCE, gDevA, &Rt, hRt, 0);        VIEW(W64D_CREATE_RTV, hRt, hRtv);
+    C(W64D_CREATE_RESOURCE, gDevA, &Shared, hS, 0);     VIEW(W64D_CREATE_RTV, hS, hSRtv);
+    C(W64D_CREATE_RESOURCE, gDevA, &Uav, hA, 0);        VIEW(W64D_CREATE_RTV, hA, hARtv);
+    VIEW(W64D_CREATE_UAV, hA, hAUav);
+    C(W64D_CREATE_RESOURCE, gDevA, &Off, hM, 0);        VIEW(W64D_CREATE_RTV, hM, hMRtv);
+    gKeptOther[0] = w64u_object_id(hS);                 /* shared, with a view a shader writes through ... */
+    gKeptOther[1] = w64u_object_id(hA);
+    gKeptOther[2] = w64u_object_id(hM);                 /* ... bound second in every frame (no draw names it) */
+    gKeptOther[3] = w64u_object_id(hRtv);
+    gUptime = 5000;
+    for (f = 0; f < KEPT_FRAMES; f++) {
+        ULONG Kind = f % 10;                            /* 0, 7: not written */
+        if (f == 0 || f == KEPT_FRAMES / 2) {
+            /* created, and half way again on the same handles */
+            if (f != 0) {
+                C(W64D_DESTROY_SRV, gDevA, hTSrv, 0, 0);
+                C(W64D_DESTROY_RTV, gDevA, hTRtv, 0, 0);
+                C(W64D_DESTROY_RESOURCE, gDevA, hT, 0, 0);
+            }
+            C(W64D_CREATE_RESOURCE, gDevA, &Off, hT, 0);
+            VIEW(W64D_CREATE_RTV, hT, hTRtv);
+            VIEW(W64D_CREATE_SRV, hT, hTSrv);
+            gKeptId[f != 0] = w64u_object_id(hT);
+            Gen = 0;
+        }
+        gKeptWant[f] = Gen;
+        gKeptIn[f] = Kind != 6 && Kind != 9;            /* (writes a capture does not list) */
+        C(W64D_CLEAR_RTV, gDevA, hSRtv, Colour, 0);
+        C(W64D_CLEAR_RTV, gDevA, hARtv, Colour, 0);
+        C(W64D_CLEAR_RTV, gDevA, hMRtv, Colour, 0);
+        switch (Kind) {
+        case 1:
+        case 8:
+            CALL8(W64D_SET_RENDER_TARGETS, gDevA, (void *[]){ hTRtv }, 1, 0, 0, 0, 0, 0);
+            C(W64D_DRAW, gDevA, 3, 0, 0);
+            C(W64D_DRAW, gDevA, 3, 0, 0);
+            break;
+        case 2: C(W64D_CLEAR_RTV, gDevA, hTRtv, Colour, 0); break;
+        case 3: C(W64D_COPY, gDevA, hT, hRt, 0); break;
+        case 4: CALL8(W64D_UPDATE_UP, gDevA, hT, 0, NULL, gMapMem, 0, 0, 0); break;
+        case 5: C(W64D_DISCARD, gDevA, 1, hT, 0); break;
+        case 6: CALL8(W64D_RESOLVE, gDevA, hT, 0, hRt, 0, 87, 0, 0); break;
+        case 9: C(W64D_CLEAR_VIEW, gDevA, 1, hTRtv, Colour); break;
+        default: break;
+        }
+        Gen += Kind != 0 && Kind != 7;
+        /* the frame's target, sampling it */
+        CALL8(W64D_SET_RENDER_TARGETS, gDevA, ((void *[]){ hRtv, hMRtv }), 2, 0, 0, 0, 0, 0);
+        C(W64D_PS_SET_SRV, gDevA, 0, 1, (void *[]){ hTSrv });
+        C(W64D_DRAW, gDevA, 3, 0, 0);
+        ((FN)gDxgi[W64D_DXGI_PRESENT])((ULONG64)(uintptr_t)&Present, 0, 0, 0, 0, 0, 0, 0);
+        for (i = 0; i < 2000 && w64u_replay_state() == W64U_RP_ARMED; i++) {
+            usleep(1000);
+        }
+    }
+#undef VIEW
+    CHECK(gKeptN >= KEPT_FRAMES / 5 && gKeptSerial[0] != 0 && gKeptSerial[1] > gKeptSerial[0], "kept: %u captures, "
+          "serials %u %u", gKeptN, gKeptSerial[0], gKeptSerial[1]);
+    printf("kept targets: %u captures of %u frames, generations as the frames wrote them, serials %u %u\n", gKeptN,
+           KEPT_FRAMES, gKeptSerial[0], gKeptSerial[1]);
+    printf("observe kept test %s\n", gFail ? "FAILED" : "passed");
+    return gFail != 0;
+}
+
 int main(int argc, char **argv)
 {
     static UCHAR Report[W64UMD_REPORT_MAX];
@@ -497,6 +642,9 @@ int main(int argc, char **argv)
     w64u_init(&gPlatform);
     if (argc > 1 && strcmp(argv[1], "loop") == 0) {
         return LoopMain();
+    }
+    if (argc > 1 && strcmp(argv[1], "kept") == 0) {
+        return KeptMain();
     }
     memset(&O, 0, sizeof(O));
     O.Micros = Micros;
