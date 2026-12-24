@@ -1905,6 +1905,12 @@ static void CaptureEnd(void *hDev)
         }
         gO.Mark(hDev, c->Frame, Km, Surfaces, Target);  /* the miniport keeps the presented image of this frame */
     }
+    if (gDirect && gO.BuiltWait != NULL) {
+        /* a signal left by a build that came after its present's wait had run out (w11-192): it would end this
+           frame's wait at once, before its job is built, and so every wait after it; each job then goes out a
+           present late and only every other frame is captured */
+        gO.BuiltWait(0);
+    }
     gO.Wake();
 }
 
